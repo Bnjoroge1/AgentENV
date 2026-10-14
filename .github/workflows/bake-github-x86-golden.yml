@@ -1,0 +1,141 @@
+name: Bake GitHub x86_64 AgentENV golden
+
+# Dispatch-only and self-hosted: the job must reach the private AgentENV API/R2
+# repository and must cold-boot with the operator-installed guest kernel. The
+# command never activates a pool or overwrites an alias.
+on:
+  workflow_dispatch:
+    inputs:
+      preloop_ref:
+        description: "Pinned Preloop commit/ref containing official-image.toml"
+        required: true
+        default: main
+        type: string
+      rootfs_image:
+        description: "Optional digest-pinned runner-images mirror reference"
+        required: false
+        type: string
+      rootfs_source_ref:
+        description: "Official amd64 pin authorizing the mirror rootfs"
+        required: false
+        type: string
+      kernel_image:
+        description: "Installed guest kernel image path on the bake host"
+        required: true
+        type: string
+      expected_kernel:
+        description: "Exact uname -r expected in restored guests"
+        required: true
+        default: 6.1.175-preloop3
+        type: string
+      firecracker_binary:
+        description: "Firecracker binary used by AgentENV"
+        required: true
+        default: /var/lib/aenv/deps/firecracker/1.15.1-patch-v1/firecracker
+        type: string
+      repository_config:
+        description: "Readable AgentENV config proving the OSS/R2 snapshot backend"
+        required: true
+        type: string
+      candidate_alias:
+        description: "Optional versioned candidate alias"
+        required: false
+        type: string
+      aenv_url:
+        description: "AgentENV API URL (prefer repository secret AGENTENV_URL)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  bake:
+    name: Bake and validate candidate
+    runs-on: [self-hosted, linux, x86_64, agentenv-bake]
+    timeout-minutes: 180
+    env:
+      AENV_URL: ${{ inputs.aenv_url || secrets.AGENTENV_URL }}
+      AENV_API_KEY: ${{ secrets.AGENTENV_API_KEY }}
+      AENV_GITHUB_X86_ROOTFS_IMAGE: ${{ inputs.rootfs_image }}
+      AENV_GITHUB_X86_ROOTFS_SOURCE_REF: ${{ inputs.rootfs_source_ref }}
+      AENV_GITHUB_X86_KERNEL_IMAGE: ${{ inputs.kernel_image }}
+      AENV_GITHUB_X86_EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
+      AENV_FIRECRACKER_BINARY: ${{ inputs.firecracker_binary }}
+      AENV_GITHUB_X86_REPOSITORY_CONFIG: ${{ inputs.repository_config }}
+      AENV_GITHUB_X86_CANDIDATE_ALIAS: ${{ inputs.candidate_alias }}
+      AENV_GITHUB_X86_PROVENANCE_OUTPUT: ${{ runner.temp }}/agentenv-github-x86.provenance.json
+    steps:
+      - name: Check out AgentENV
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Preloop source
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: preloopdev/preloop
+          ref: ${{ inputs.preloop_ref }}
+          path: preloop-src
+          persist-credentials: false
+
+      - name: Check host prerequisites
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -r /dev/kvm
+          test -s "$AENV_GITHUB_X86_KERNEL_IMAGE"
+          test -x "$AENV_FIRECRACKER_BINARY"
+          test -r "$AENV_GITHUB_X86_REPOSITORY_CONFIG"
+          test -n "$AENV_URL"
+          test -n "$AENV_API_KEY"
+
+      - name: Build AgentENV and Preloop CLIs
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p aenv
+          cargo build --release --manifest-path preloop-src/Cargo.toml \
+            -p preloop-cli -p preloop-runner \
+            --target x86_64-unknown-linux-gnu
+
+      - name: Build nested KVM ioctl probe
+        run: |
+          set -euo pipefail
+          cc -O2 -static scripts/nested-kvm-probe.c -o "$RUNNER_TEMP/nested-kvm-probe" \
+            || cc -O2 scripts/nested-kvm-probe.c -o "$RUNNER_TEMP/nested-kvm-probe"
+          test -x "$RUNNER_TEMP/nested-kvm-probe"
+
+      - name: Run build-golden, R2 publication, restore validation, and retention
+        run: |
+          set -euo pipefail
+          args=(
+            --preloop "$GITHUB_WORKSPACE/preloop-src/target/release/preloop"
+            --aenv "$GITHUB_WORKSPACE/target/release/aenv"
+            --runner-bundle "$GITHUB_WORKSPACE/preloop-src/target/x86_64-unknown-linux-gnu/release"
+            --official-image-toml "$GITHUB_WORKSPACE/preloop-src/official-image.toml"
+            --kernel-image "$AENV_GITHUB_X86_KERNEL_IMAGE"
+            --expected-kernel "$AENV_GITHUB_X86_EXPECTED_KERNEL"
+            --firecracker-binary "$AENV_FIRECRACKER_BINARY"
+            --repository-config "$AENV_GITHUB_X86_REPOSITORY_CONFIG"
+            --kvm-probe "$RUNNER_TEMP/nested-kvm-probe"
+          )
+          if [[ -n "${AENV_GITHUB_X86_ROOTFS_IMAGE:-}" ]]; then
+            args+=(--rootfs-image "$AENV_GITHUB_X86_ROOTFS_IMAGE")
+          fi
+          if [[ -n "${AENV_GITHUB_X86_ROOTFS_SOURCE_REF:-}" ]]; then
+            args+=(--rootfs-source-ref "$AENV_GITHUB_X86_ROOTFS_SOURCE_REF")
+          fi
+          if [[ -n "${AENV_GITHUB_X86_CANDIDATE_ALIAS:-}" ]]; then
+            args+=(--candidate-alias "$AENV_GITHUB_X86_CANDIDATE_ALIAS")
+          fi
+          scripts/bake-github-x86-golden.sh "${args[@]}"
+
+      - name: Retain provenance
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agentenv-github-x86-golden-provenance
+          path: ${{ runner.temp }}/agentenv-github-x86.provenance.json
+          if-no-files-found: warn
+          retention-days: 90

@@ -94,6 +94,7 @@
 - [Persistence Artifact Inventory](./internals/persistence-artifact-inventory.md)
 - [Proxy Design](./internals/proxy-design.md)
 - [Distributed Control Plane](./internals/services.md)
+- [GitHub x86_64 Golden Bake](./internals/github-x86-golden-bake.md)
 - [P2P Artifact Transport](./internals/p2p-design.md)
 - [Sandbox Load & Chaos Testing](./internals/load-testing.md)
 - [ComputeSDK Benchmark Comparison](./internals/computesdk-benchmarks.md)
