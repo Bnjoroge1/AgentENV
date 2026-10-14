@@ -186,7 +186,7 @@ verify_rootfs_manifest() {
     [[ -n "$REGCTL_BIN" ]] || REGCTL_BIN="$(command -v regctl || true)"
     [[ -n "$REGCTL_BIN" && -x "$REGCTL_BIN" ]] || fail 'regctl is required for rootfs source/architecture verification'
     local manifest config architecture os source version
-    manifest="$("$REGCTL_BIN" image manifest "$ROOTFS_IMAGE")" || fail 'could not read rootfs manifest'
+    manifest="$("$REGCTL_BIN" image manifest --format raw-body "$ROOTFS_IMAGE")" || fail 'could not read rootfs manifest'
     config="$("$REGCTL_BIN" image config "$ROOTFS_IMAGE")" || fail 'could not read rootfs config'
     architecture="$(jq -r '.architecture // empty' <<<"$config")"
     os="$(jq -r '.os // empty' <<<"$config")"

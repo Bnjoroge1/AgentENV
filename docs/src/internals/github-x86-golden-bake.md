@@ -98,6 +98,6 @@ explicit `productionPoolSwitched: false` result.
 self-hosted `agentenv-bake` x86_64 runner. It checks out the requested Preloop
 ref, builds the existing Preloop CLI/runner and AgentENV CLI, runs the same
 command, and uploads provenance as a 90-day artifact. Supply the installed
-kernel path, Firecracker path, readable R2 config, and expected `uname -r`; set
+kernel path, Firecracker and regctl paths, readable R2 config, and expected `uname -r`; set
 repository secrets `AGENTENV_URL` and `AGENTENV_API_KEY`. An optional mirror
 reference can be supplied as `rootfs_image`.

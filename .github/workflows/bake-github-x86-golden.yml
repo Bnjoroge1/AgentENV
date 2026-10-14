@@ -45,6 +45,10 @@ on:
         description: "AgentENV API URL (prefer repository secret AGENTENV_URL)"
         required: false
         type: string
+      regctl_binary:
+        description: "Installed regctl binary for rootfs provenance verification"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -63,6 +67,7 @@ jobs:
       AENV_GITHUB_X86_KERNEL_IMAGE: ${{ inputs.kernel_image }}
       AENV_GITHUB_X86_EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
       AENV_FIRECRACKER_BINARY: ${{ inputs.firecracker_binary }}
+      AENV_REGCTL: ${{ inputs.regctl_binary }}
       AENV_GITHUB_X86_REPOSITORY_CONFIG: ${{ inputs.repository_config }}
       AENV_GITHUB_X86_CANDIDATE_ALIAS: ${{ inputs.candidate_alias }}
       AENV_GITHUB_X86_PROVENANCE_OUTPUT: ${{ runner.temp }}/agentenv-github-x86.provenance.json
@@ -87,6 +92,7 @@ jobs:
           test -r /dev/kvm
           test -s "$AENV_GITHUB_X86_KERNEL_IMAGE"
           test -x "$AENV_FIRECRACKER_BINARY"
+          test -x "$AENV_REGCTL"
           test -r "$AENV_GITHUB_X86_REPOSITORY_CONFIG"
           test -n "$AENV_URL"
           test -n "$AENV_API_KEY"
@@ -95,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked -p aenv
-          cargo build --release --manifest-path preloop-src/Cargo.toml \
+          cargo build --release --locked --manifest-path preloop-src/Cargo.toml \
             -p preloop-cli -p preloop-runner \
             --target x86_64-unknown-linux-gnu
 
@@ -110,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           args=(
-            --preloop "$GITHUB_WORKSPACE/preloop-src/target/release/preloop"
+            --preloop "$GITHUB_WORKSPACE/preloop-src/target/x86_64-unknown-linux-gnu/release/preloop"
             --aenv "$GITHUB_WORKSPACE/target/release/aenv"
             --runner-bundle "$GITHUB_WORKSPACE/preloop-src/target/x86_64-unknown-linux-gnu/release"
             --official-image-toml "$GITHUB_WORKSPACE/preloop-src/official-image.toml"
