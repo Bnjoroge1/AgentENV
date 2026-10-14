@@ -62,7 +62,13 @@ After `build-golden` returns, the command starts the descriptor's restored
 clone, verifies the selected kernel, `git`/`gh`/`curl`/`jq`, Docker service
 binaries, the Linux Preloop runner (`preloop-runner --version`, uploaded only
 for this temporary check), and nested KVM (`/dev/kvm` plus `vmx`/`svm`). It
-then captures a versioned snapshot alias, deletes the temporary clones, starts
+also checks nested-AgentENV readiness: the guest kernel config must set
+`CONFIG_BLK_DEV_UBLK` and `/dev/ublk-control` must exist after
+`modprobe ublk_drv`, because a CI guest that hosts sandboxes is itself an
+AgentENV host. A kernel without ublk fails the bake; pass
+`--allow-non-dogfood` only for a candidate that will never host nested
+sandboxes (the verdict is recorded as `validation.nestedAgentENV` in
+provenance). The command then captures a versioned snapshot alias, deletes the temporary clones, starts
 that candidate alias once more, and repeats the restore checks. The runner
 binary is removed before candidate capture; the normal Preloop runtime mounts
 the bundle when it provisions a job.

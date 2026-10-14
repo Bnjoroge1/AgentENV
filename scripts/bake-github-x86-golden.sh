@@ -18,7 +18,7 @@ FIRECRACKER_BINARY="${AENV_FIRECRACKER_BINARY:-}"
 REGCTL_BIN="${AENV_REGCTL:-}"
 REPOSITORY_CONFIG="${AENV_GITHUB_X86_REPOSITORY_CONFIG:-${AENV_CONFIG_PATH:-}}"
 KVM_PROBE="${AENV_GITHUB_X86_KVM_PROBE:-}"
-CANDIDATE_ALIAS="${AENV_GITHUB_X86_CANDIDATE_ALIAS:-}"
+ALLOW_NON_DOGFOOD="${AENV_GITHUB_X86_ALLOW_NON_DOGFOOD:-0}"
 PROVENANCE_OUTPUT="${AENV_GITHUB_X86_PROVENANCE_OUTPUT:-}"
 FAMILY_PREFIX="${AENV_GITHUB_X86_GOLDEN_FAMILY_PREFIX:-preloop-x86-github24-}"
 PROTECTED_ALIASES="${AENV_GITHUB_X86_PROTECTED_ALIASES:-preloop-x86-24-04-16g}"
@@ -42,6 +42,7 @@ SERVER_ROOTFS_DIGEST=""
 KERNEL_SHA256=""
 FIRECRACKER_SHA256=""
 FIRECRACKER_VERSION=""
+NESTED_AGENTENV="unchecked"
 ROOTFS_SOURCE_LABEL=""
 ROOTFS_VERSION_LABEL=""
 R2_ENDPOINT=""
@@ -80,8 +81,8 @@ Optional:
   --timeout SECONDS              Sandbox TTL (default: 3600)
   --provenance-output PATH       Provenance JSON output path
   --kvm-probe PATH               Static KVM ioctl probe executable
-  --regctl PATH                  regctl for OCI manifest/config provenance
-  -h, --help                     Show this help
+  --allow-non-dogfood            Skip the guest ublk check (candidate cannot
+                                 host nested AgentENV; KVM probe still runs)
 
 AENV_URL/AENV_API_KEY may be supplied for a temporary 0600 aenv credential
 file; otherwise the existing `aenv auth` credentials are used.
@@ -121,7 +122,7 @@ parse_args() {
             --timeout) TIMEOUT_SECS="$2"; shift 2 ;;
             --provenance-output) PROVENANCE_OUTPUT="$2"; shift 2 ;;
             --kvm-probe) KVM_PROBE="$2"; shift 2 ;;
-            --regctl) REGCTL_BIN="$2"; shift 2 ;;
+            --allow-non-dogfood) ALLOW_NON_DOGFOOD=1; shift ;;
             --lock-file) LOCK_FILE="$2"; shift 2 ;;
             -h|--help) usage; exit 0 ;;
             *) fail "unknown argument: $1 (use --help)" ;;
@@ -330,6 +331,29 @@ validate_clone() {
         || fail 'could not upload nested KVM ioctl probe'
     guest_exec "$sandbox" /bin/bash -lc "chmod 0755 $(shell_quote "$guest_probe") && $(shell_quote "$guest_probe") && rm -f $(shell_quote "$guest_probe")" \
         || fail 'nested KVM ioctl probe failed'
+    assert_ublk "$sandbox"
+}
+
+assert_ublk() {
+    # Nested AgentENV means the CI guest becomes a host: it needs the ublk
+    # block backend (CONFIG_BLK_DEV_UBLK) and /dev/ublk-control, not just KVM.
+    local sandbox="$1" ublk_config ublk_dev
+    if [[ "$ALLOW_NON_DOGFOOD" == "1" ]]; then
+        NESTED_AGENTENV="skipped-non-dogfood"
+        log "guest ublk check skipped (--allow-non-dogfood): candidate is not nested-AgentENV capable"
+        return
+    fi
+    ublk_config="$(guest_capture "$sandbox" /bin/bash -c \
+        'zcat /proc/config.gz 2>/dev/null || cat "/boot/config-$(uname -r)" 2>/dev/null' \
+        | grep -c '^CONFIG_BLK_DEV_UBLK=[ym]' || true)"
+    [[ "$ublk_config" -ge 1 ]] || fail \
+        'guest kernel lacks CONFIG_BLK_DEV_UBLK (nested AgentENV needs /dev/ublk-control); rebuild the kernel or pass --allow-non-dogfood'
+    ublk_dev="$(guest_capture "$sandbox" /bin/bash -c \
+        'modprobe ublk_drv 2>/dev/null; test -c /dev/ublk-control && echo yes' | tr -d '[:space:]')"
+    [[ "$ublk_dev" == "yes" ]] || fail \
+        'guest has CONFIG_BLK_DEV_UBLK but /dev/ublk-control is missing; nested AgentENV sandboxes cannot start'
+    NESTED_AGENTENV="ublk-capable"
+    log "guest ublk check passed: CONFIG_BLK_DEV_UBLK set and /dev/ublk-control present"
 }
 
 verify_server_metadata() {
@@ -390,8 +414,8 @@ write_provenance() {
       --arg config "$REPOSITORY_CONFIG" --arg config_sha256 "$cfg_hash" --arg family "$FAMILY_PREFIX" \
       --arg rootfs_source_label "$ROOTFS_SOURCE_LABEL" --arg rootfs_version_label "$ROOTFS_VERSION_LABEL" \
       --arg server_kernel "$SERVER_KERNEL_VERSION" --arg server_kernel_digest "$SERVER_KERNEL_DIGEST" --arg server_rootfs_digest "$SERVER_ROOTFS_DIGEST" \
-      --argjson deleted "$deleted" --argjson skipped "$skipped" \
-      '{schemaVersion:1,generatedAt:$generated_at,candidate:{alias:$alias,snapshotID:$id},rootfs:{image:$rootfs,digest:$digest,officialAmd64Pin:$pin,officialImageToml:$toml,officialImageTomlSha256:$toml_sha256,sourceLabel:$rootfs_source_label,versionLabel:$rootfs_version_label},kernel:{image:$kernel,sha256:$kernel_sha256,expectedUnameRelease:$expected_kernel,serverKernelVersion:$server_kernel,serverKernelDigest:$server_kernel_digest,serverRootfsDigest:$server_rootfs_digest},firecracker:{binary:$firecracker,sha256:$firecracker_sha256,version:$firecracker_version},snapshotRepository:{backendDeclared:$backend,endpoint:$endpoint,bucket:$bucket,config:$config,configSha256:$config_sha256,backendEvidence:"operator-supplied active-config path; AgentENV API does not expose backend identity"},retention:{familyPrefix:$family,deletedSnapshotIDs:$deleted,skippedSnapshotIDs:$skipped,managedLayersGarbageCollected:false},validation:{coldBoot:true,restoredClone:true,serverKernelMetadataVerified:true,productionPoolSwitched:false}}' > "$PROVENANCE_OUTPUT"
+      --argjson deleted "$deleted" --argjson skipped "$skipped" --arg nested "$NESTED_AGENTENV" \
+      '{schemaVersion:1,generatedAt:$generated_at,candidate:{alias:$alias,snapshotID:$id},rootfs:{image:$rootfs,digest:$digest,officialAmd64Pin:$pin,officialImageToml:$toml,officialImageTomlSha256:$toml_sha256,sourceLabel:$rootfs_source_label,versionLabel:$rootfs_version_label},kernel:{image:$kernel,sha256:$kernel_sha256,expectedUnameRelease:$expected_kernel,serverKernelVersion:$server_kernel,serverKernelDigest:$server_kernel_digest,serverRootfsDigest:$server_rootfs_digest},firecracker:{binary:$firecracker,sha256:$firecracker_sha256,version:$firecracker_version},snapshotRepository:{backendDeclared:$backend,endpoint:$endpoint,bucket:$bucket,config:$config,configSha256:$config_sha256,backendEvidence:"operator-supplied active-config path; AgentENV API does not expose backend identity"},retention:{familyPrefix:$family,deletedSnapshotIDs:$deleted,skippedSnapshotIDs:$skipped,managedLayersGarbageCollected:false},validation:{coldBoot:true,restoredClone:true,serverKernelMetadataVerified:true,productionPoolSwitched:false,nestedAgentENV:$nested}}' > "$PROVENANCE_OUTPUT"
 }
 
 main() {
