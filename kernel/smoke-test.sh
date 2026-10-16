@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Boot a guest kernel under Firecracker with a busybox initramfs and check the
-# GitHub-runner parity features from configs/preloop-x86_64-<series>.fragment.
-# Needs /dev/kvm access, a static busybox, gzip, and mkfs.{minix,vfat,exfat,
-# btrfs}. Exits non-zero when any required check fails.
+# GitHub-runner parity features. Every option in FRAGMENT (default
+# configs/preloop-x86_64-6.1.fragment) must be in the booted kernel's
+# /proc/config.gz, and the new features must work. Needs /dev/kvm access, a
+# static busybox, gzip, and mkfs.{minix,vfat,exfat,btrfs}. Exits non-zero when
+# any required check fails.
 #
 # Usage: kernel/smoke-test.sh <vmlinux.bin> <firecracker binary>
 set -euo pipefail
@@ -10,6 +12,8 @@ set -euo pipefail
 KERNEL=$(realpath "$1")
 FIRECRACKER=$(realpath "$2")
 BUSYBOX=${BUSYBOX:-$(command -v busybox)}
+HERE=$(cd "$(dirname "$0")" && pwd)
+FRAGMENT=${FRAGMENT:-$HERE/configs/preloop-x86_64-6.1.fragment}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -21,6 +25,22 @@ for applet in sh mount umount uname cat echo mkdir grep sysctl unshare su id reb
 done
 printf 'root:x:0:0::/root:/bin/sh\nrunner:x:1001:1001::/tmp:/bin/sh\n' > "$root/etc/passwd"
 printf 'root:x:0:\nrunner:x:1001:\n' > "$root/etc/group"
+cp "$FRAGMENT" "$root/etc/parity.fragment"
+cat > "$root/bin/fragment-check" <<'EOF'
+#!/bin/sh
+# Lists each fragment option the running kernel lacks. IKCONFIG_PROC exposes its .config.
+zcat /proc/config.gz > /tmp/running.config || exit 1
+missing=0
+while IFS= read -r line; do
+	case $line in
+	CONFIG_*=* | "# CONFIG_"*" is not set")
+		grep -qxF "$line" /tmp/running.config || { echo "missing: $line"; missing=$((missing + 1)); } ;;
+	esac
+done < /etc/parity.fragment
+echo "fragment options missing from the running kernel: $missing"
+[ "$missing" -eq 0 ]
+EOF
+chmod +x "$root/bin/fragment-check"
 for fs in minix vfat exfat btrfs; do truncate -s 128M "$root/img/$fs.img"; done
 mkfs.minix "$root/img/minix.img" > /dev/null
 mkfs.vfat "$root/img/vfat.img" > /dev/null
@@ -47,10 +67,21 @@ done
 for fs in ntfs3 udf erofs f2fs hfs hfsplus jfs nilfs2 zonefs 9p nfsd overlay fuse; do
 	check "registered_\$fs" "grep -qw \$fs /proc/filesystems"
 done
+for fs in affs bfs omfs qnx4 qnx6 ufs cramfs romfs ntfs adfs befs efs hpfs vxfs ecryptfs; do
+	check "registered_\$fs" "grep -qw \$fs /proc/filesystems"
+done
 # ss -x / -0 / -f netlink need the sock_diag modules built in; IKCONFIG_PROC
 # exposes the config, so check the options rather than an unrelated proc file.
 check sock_diag_built 'test "\$(zcat /proc/config.gz | grep -cxE "CONFIG_(UNIX|PACKET|NETLINK)_DIAG=y")" = 3'
+check fragment_options_built 'fragment-check'
+check pfkey_registered 'test -e /proc/net/pfkey'
+check tcp_cong_dctcp_listed 'grep -qw dctcp /proc/sys/net/ipv4/tcp_available_congestion_control'
+check sctp_proc_dir 'test -d /proc/net/sctp'
+check mpls_sysctl_present 'test -e /proc/sys/net/mpls/platform_labels'
+check aesni_crypto_driver 'grep -q aesni /proc/crypto'
+check nls_codepage_850_mount 'mkdir -p /mnt/cp850 && mount -o loop,codepage=850,iocharset=utf8 -t vfat /img/vfat.img /mnt/cp850 && umount /mnt/cp850'
 echo "SMOKE INFO damon_reclaim=\$(cat /sys/module/damon_reclaim/parameters/enabled)"
+echo "SMOKE INFO uptime_s=\$(cut -d' ' -f1 /proc/uptime)"
 reboot -f
 EOF
 chmod +x "$root/init"
