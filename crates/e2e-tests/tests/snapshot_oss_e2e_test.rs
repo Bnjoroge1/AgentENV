@@ -14,7 +14,7 @@ use agentenv::snapshot::{
     SNAPSHOT_ARTIFACT_LAYOUT,
 };
 use agentenv::types::SandboxResources;
-use agentenv_test_support::minio::{MinioFixture, MINIO_PASS, MINIO_USER};
+use agentenv_test_support::rustfs::{RustfsFixture, RUSTFS_PASS, RUSTFS_USER};
 use anyhow::{Context, Result};
 use overlaybd::backend::local::LocalFile;
 use overlaybd::backend::switch::new_switch_file;
@@ -179,14 +179,14 @@ fn ensure_test_config() -> Result<()> {
     Ok(())
 }
 
-fn test_oss_config(fixture: &MinioFixture, prefix: &str) -> OssBackendConfig {
+fn test_oss_config(fixture: &RustfsFixture, prefix: &str) -> OssBackendConfig {
     OssBackendConfig {
         endpoint: fixture.endpoint.clone(),
         bucket: fixture.bucket.clone(),
         prefix: Some(prefix.to_string()),
         credential_process: None,
-        access_key_id: Some(MINIO_USER.to_string()),
-        access_key_secret: Some(MINIO_PASS.to_string()),
+        access_key_id: Some(RUSTFS_USER.to_string()),
+        access_key_secret: Some(RUSTFS_PASS.to_string()),
         security_token: None,
         region: Some(fixture.region.clone()),
         addressing_style: None,
@@ -201,7 +201,7 @@ fn prefixed_key(prefix: &str, relative: &str) -> String {
 #[tokio::test]
 #[ignore = "requires docker"]
 async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
+    let fixture = RustfsFixture::start().await?;
     let workspace = TempDir::new()?;
     let prefix = "snapshots/e2e";
     let oss = test_oss_config(&fixture, prefix);
@@ -332,7 +332,7 @@ async fn snapshot_oss_publish_and_resolve_remote_managed_layers() -> Result<()> 
 #[tokio::test]
 #[ignore = "requires docker"]
 async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
+    let fixture = RustfsFixture::start().await?;
     let workspace = TempDir::new()?;
     let prefix = "snapshots/e2e-publish-compression";
     let oss = test_oss_config(&fixture, prefix);
@@ -457,7 +457,7 @@ async fn snapshot_oss_publish_compresses_raw_layers_when_enabled() -> Result<()>
 #[tokio::test]
 #[ignore = "requires docker"]
 async fn snapshot_oss_resolve_alias_cleans_up_stale_binding() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
+    let fixture = RustfsFixture::start().await?;
     let workspace = TempDir::new()?;
     let prefix = "snapshots/stale-alias";
     let oss = test_oss_config(&fixture, prefix);
@@ -521,7 +521,7 @@ async fn snapshot_oss_resolve_alias_cleans_up_stale_binding() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires docker"]
 async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
+    let fixture = RustfsFixture::start().await?;
     let workspace = TempDir::new()?;
     let prefix = "snapshots/missing-managed-layer";
     let oss = test_oss_config(&fixture, prefix);
@@ -588,7 +588,7 @@ async fn snapshot_oss_resolve_reports_missing_managed_layer() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires docker"]
 async fn snapshot_oss_delete_by_alias_removes_manifest_and_listing() -> Result<()> {
-    let fixture = MinioFixture::start().await?;
+    let fixture = RustfsFixture::start().await?;
     let workspace = TempDir::new()?;
     let prefix = "snapshots/delete-alias";
     let oss = test_oss_config(&fixture, prefix);
