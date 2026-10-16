@@ -68,10 +68,13 @@ readelf -S "$OUT/vmlinux.bin" | grep -q '\.BTF' || { echo "vmlinux.bin has no .B
 # Built-in feature list. In the guest, modprobe treats a name listed in
 # modules.builtin as loaded, and depmod turns modules.builtin.modinfo into the
 # alias index. Without these files, built-in features look missing. Kbuild
-# writes both while linking vmlinux; the targets below make that explicit.
-make -j"$JOBS" modules.builtin modules.builtin.modinfo
+# writes both while it links vmlinux, so copy them from the tree. Requesting
+# them as make targets here runs the built-in object build a second time
+# (need-modorder=1): the preloop4 build took 633 s that way, against 272 s.
+for f in modules.builtin modules.builtin.modinfo; do
+	[ -s "$f" ] || { echo "$f was not written by the vmlinux build" >&2; exit 1; }
+done
 cp modules.builtin modules.builtin.modinfo "$OUT/"
-[ -s "$OUT/modules.builtin" ] || { echo "modules.builtin is empty" >&2; exit 1; }
 for m in ublk_drv overlay tun fuse nbd veth bridge; do
 	grep -q "/$m\.ko\$" "$OUT/modules.builtin" || { echo "modules.builtin lacks $m.ko" >&2; exit 1; }
 done
