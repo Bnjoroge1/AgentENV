@@ -826,7 +826,10 @@ mod tests {
             "socket path too long: {}",
             instance.socket_path.display()
         );
-        assert_eq!(instance.socket_path.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(
+            instance.socket_path.parent(),
+            Some(std::env::temp_dir().as_path())
+        );
     }
 
     #[test]
