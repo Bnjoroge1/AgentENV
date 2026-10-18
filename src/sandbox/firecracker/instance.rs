@@ -112,7 +112,13 @@ impl FirecrackerInstance {
         cmd.current_dir(&self.work_dir);
 
         let stdout = open_log_stdio(stdout_path)?;
-        let stderr = open_log_stdio(stderr_path)?;
+        // With no stderr log configured, keep a pipe instead of discarding
+        // stderr: a Firecracker that dies before creating its API socket is
+        // only diagnosable from what it printed there.
+        let stderr = match stderr_path {
+            Some(path) => open_log_stdio(Some(path))?,
+            None => Stdio::piped(),
+        };
         self.stderr_path = stderr_path.map(Path::to_path_buf);
 
         cmd.stdout(stdout).stderr(stderr);
@@ -159,24 +165,27 @@ impl FirecrackerInstance {
         );
         let start = Instant::now();
         while !self.socket_path.exists() {
-            if let Some(process) = self.process.as_mut() {
-                if let Some(status) = process
+            let exited = match self.process.as_mut() {
+                Some(process) => process
                     .try_wait()
-                    .context("check firecracker process status")?
-                {
-                    bail!(
-                        "firecracker exited before its API socket appeared at {} (status: {status}); stderr: {}",
-                        self.socket_path.display(),
-                        self.stderr_summary()
-                    );
-                }
+                    .context("check firecracker process status")?,
+                None => None,
+            };
+            if let Some(status) = exited {
+                let stderr = self.stderr_summary(false).await;
+                bail!(
+                    "firecracker exited before its API socket appeared at {} (status: {status}); stderr: {}",
+                    self.socket_path.display(),
+                    stderr
+                );
             }
             if start.elapsed() > timeout {
+                let stderr = self.stderr_summary(true).await;
                 bail!(
                     "firecracker api socket did not appear at {} within {} ms; stderr: {}",
                     self.socket_path.display(),
                     timeout.as_millis(),
-                    self.stderr_summary()
+                    stderr
                 );
             }
             time::sleep(poll_interval).await;
@@ -185,15 +194,38 @@ impl FirecrackerInstance {
         Ok(())
     }
 
-    fn stderr_summary(&self) -> String {
-        let Some(path) = self.stderr_path.as_deref() else {
+    async fn stderr_summary(&mut self, process_running: bool) -> String {
+        if let Some(path) = self.stderr_path.as_deref() {
+            return match Self::read_stderr_tail(path) {
+                Ok(stderr) if stderr.is_empty() => "empty".to_string(),
+                Ok(stderr) => stderr,
+                Err(err) => format!("unavailable ({err})"),
+            };
+        }
+        if process_running {
+            // Reading the pipe while Firecracker is still alive would block.
+            return "not captured (firecracker is still running)".to_string();
+        }
+        // No log file was configured, so the child kept a stderr pipe. It has
+        // exited, so draining the pipe cannot block; keep the tail so panics
+        // and startup errors survive into the error message.
+        let Some(process) = self.process.as_mut() else {
             return "not captured".to_string();
         };
-        match Self::read_stderr_tail(path) {
-            Ok(stderr) if stderr.is_empty() => "empty".to_string(),
-            Ok(stderr) => stderr,
-            Err(err) => format!("unavailable ({err})"),
+        let Some(mut pipe) = process.stderr.take() else {
+            return "not captured".to_string();
+        };
+        let mut bytes = Vec::new();
+        if let Err(err) = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut bytes).await {
+            return format!("unavailable ({err})");
         }
+        let text = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if text.is_empty() {
+            return "empty".to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let start = chars.len().saturating_sub(4096);
+        chars[start..].iter().collect()
     }
 
     fn read_stderr_tail(path: &Path) -> std::io::Result<String> {
@@ -735,6 +767,30 @@ mod tests {
             .status()?;
         assert!(status.success());
         assert_eq!(fs::read_to_string(&log_path)?, "firstsecond");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_failure_reports_piped_stderr_when_no_log_path_is_configured() -> Result<()> {
+        let temp = tempdir()?;
+        let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
+        // `sh` rejects the Firecracker arguments on stderr and exits before any
+        // API socket exists; with no log path configured that output must still
+        // reach the error instead of being discarded.
+        instance
+            .spawn_with_netns(Path::new("/bin/sh"), None, None, None)
+            .await?;
+
+        let err = instance
+            .wait_for_ready(Duration::from_secs(1), Duration::from_millis(1))
+            .await
+            .expect_err("sh exits without creating an API socket");
+        let text = format!("{err:#}");
+        assert!(text.contains("stderr: "), "{text}");
+        assert!(!text.contains("not captured"), "{text}");
+        assert!(!temp.path().join("firecracker-stderr.log").exists());
+        assert!(!temp.path().join("firecracker-stdout.log").exists());
 
         Ok(())
     }
