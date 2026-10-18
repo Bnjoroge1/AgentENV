@@ -34,6 +34,29 @@ PORTS_RAW="${PORTS_RAW//,/ }"
 READY_PORT="${ENVD_READY_PORT:-49983}"
 START_TIMEOUT_SECS="${ENVD_START_TIMEOUT_SECS:-120}"
 
+# Probe whether something already listens on 127.0.0.1:$1 (same mechanism as
+# the readiness check below).
+port_owned() {
+    timeout 1 bash -c "echo > /dev/tcp/127.0.0.1/$1" 2>/dev/null
+}
+
+# Inside an AgentENV guest the guest's own envd already owns the control port,
+# so the container cannot publish the same host port. Publish the control port
+# on the first free host port in that case and point the tests at it.
+HOST_READY_PORT="$READY_PORT"
+if port_owned "$READY_PORT"; then
+    for candidate in $(seq 15000 15099); do
+        if ! port_owned "$candidate"; then
+            HOST_READY_PORT="$candidate"
+            break
+        fi
+    done
+    if [[ "$HOST_READY_PORT" == "$READY_PORT" ]]; then
+        die "Host port ${READY_PORT} is already in use and no free replacement was found in 15000-15099."
+    fi
+    warn "Host port ${READY_PORT} is already in use; publishing envd's control port on ${HOST_READY_PORT} instead."
+fi
+
 cleanup() {
     log "Stopping envd container..."
     "${DOCKER_CMD[@]}" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -57,7 +80,13 @@ docker_args=(
 IFS=$' \t\n' read -r -a PORTS <<< "$PORTS_RAW"
 for port in "${PORTS[@]}"; do
     [[ -n "$port" ]] || continue
-    docker_args+=(-p "${port}:${port}")
+    if [[ "$port" == "$READY_PORT" ]]; then
+        docker_args+=(-p "${HOST_READY_PORT}:${port}")
+    elif port_owned "$port"; then
+        warn "Host port ${port} is already in use; not publishing it."
+    else
+        docker_args+=(-p "${port}:${port}")
+    fi
 done
 
 docker_args+=("$IMAGE" /usr/bin/envd -isnotfc)
@@ -66,7 +95,7 @@ log "Starting envd container..."
 "${DOCKER_CMD[@]}" run "${docker_args[@]}"
 
 # Wait for envd to start
-log "Waiting for envd to be ready on port ${READY_PORT}..."
+log "Waiting for envd to be ready on port ${HOST_READY_PORT}..."
 ready=0
 for ((i=1; i<=START_TIMEOUT_SECS; i++)); do
     if ! "${DOCKER_CMD[@]}" ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
@@ -75,7 +104,7 @@ for ((i=1; i<=START_TIMEOUT_SECS; i++)); do
         exit 1
     fi
 
-    if timeout 1 bash -c "echo > /dev/tcp/127.0.0.1/${READY_PORT}" 2>/dev/null; then
+    if timeout 1 bash -c "echo > /dev/tcp/127.0.0.1/${HOST_READY_PORT}" 2>/dev/null; then
         ready=1
         break
     fi
@@ -90,4 +119,4 @@ if [[ "$ready" -ne 1 ]]; then
 fi
 
 log "envd is ready. Running tests..."
-cargo test -p envd
+ENVD_TEST_ADDR="http://127.0.0.1:${HOST_READY_PORT}" cargo test -p envd
