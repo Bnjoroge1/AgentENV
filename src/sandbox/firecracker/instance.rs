@@ -39,9 +39,31 @@ pub(crate) struct FirecrackerInstance {
     process: Option<Child>,
 }
 
+/// Maximum byte length of a unix socket path (`sun_path` is 108 bytes and must
+/// keep room for the terminating NUL).
+const MAX_UNIX_SOCKET_PATH: usize = 107;
+
+/// Resolve the Firecracker API socket path inside `work_dir`.
+///
+/// The preferred location is `<work_dir>/firecracker.socket`, but unix sockets
+/// cannot bind paths longer than `MAX_UNIX_SOCKET_PATH`. The CI harness nests
+/// `firecracker-work/` under a run-scoped home (`/tmp/aenv-test-<run-id>/home`),
+/// and a UUID-shaped run id pushes the preferred path past the limit, which
+/// makes Firecracker exit before it creates the socket. Fall back to a short
+/// per-process path in the system temp directory when that happens.
+fn api_socket_path(work_dir: &Path) -> PathBuf {
+    let preferred = work_dir.join("firecracker.socket");
+    if preferred.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH {
+        return preferred;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("aenv-fc-{}-{index}.sock", std::process::id()))
+}
+
 impl FirecrackerInstance {
     pub fn new(work_dir: PathBuf) -> Self {
-        let socket_path = work_dir.join("firecracker.socket");
+        let socket_path = api_socket_path(&work_dir);
         Self {
             client: UnixSocketClient::new(socket_path.clone()),
             work_dir,
@@ -793,6 +815,18 @@ mod tests {
         assert!(!temp.path().join("firecracker-stdout.log").exists());
 
         Ok(())
+    }
+
+    #[test]
+    fn long_work_dirs_fall_back_to_a_short_api_socket_path() {
+        let long = PathBuf::from("/tmp").join("x".repeat(160));
+        let instance = FirecrackerInstance::new(long);
+        assert!(
+            instance.socket_path.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH,
+            "socket path too long: {}",
+            instance.socket_path.display()
+        );
+        assert_eq!(instance.socket_path.parent(), Some(std::env::temp_dir().as_path()));
     }
 
     #[test]
