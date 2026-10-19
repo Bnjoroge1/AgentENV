@@ -16,6 +16,7 @@ on:
       - "scripts/tests/verify-install-service.sh"
       - "deploy/docker-compose.yml"
       - "scripts/tests/verify-compose-pid-host.sh"
+      - "scripts/tests/verify-integration-buildkit-client.sh"
       - ".github/actions/**"
       - ".github/workflows/ci.yml"
   push:
@@ -32,6 +33,7 @@ on:
       - "scripts/tests/verify-install-service.sh"
       - "deploy/docker-compose.yml"
       - "scripts/tests/verify-compose-pid-host.sh"
+      - "scripts/tests/verify-integration-buildkit-client.sh"
       - ".github/actions/**"
       - ".github/workflows/ci.yml"
 

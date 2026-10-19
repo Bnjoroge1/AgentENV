@@ -114,10 +114,18 @@ jobs:
           python-version: "3.12"
       - name: Install e2b Python SDK
         run: python3 -m pip install --upgrade e2b e2b-code-interpreter
+      # The client path comes from `runner.temp` here and in both test steps
+      # below. `$RUNNER_TEMP` is not interchangeable with that context on every
+      # runner: the preloop guest exports RUNNER_TEMP as `<workspace>/../../_temp`
+      # while the context is the OS temp directory, which made the compose leg
+      # fail with "run /tmp/buildkit/buildctl: ... No such file or directory".
+      # The `runner` context is not available to a job-level `env:`, so the
+      # expression is repeated and `make test-unit` guards the three copies.
       - name: Prepare BuildKit test client
         run: |
           make build-aenv
-          bash scripts/buildkit/install-buildctl.sh "$RUNNER_TEMP/buildkit"
+          bash scripts/buildkit/install-buildctl.sh "${{ runner.temp }}/buildkit"
+          test -x "${{ runner.temp }}/buildkit/buildctl"
       - name: Single-node E2E tests
         if: ${{ matrix.e2e_name == 'single-node' }}
         env:
