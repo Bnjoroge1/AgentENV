@@ -14,6 +14,8 @@ on:
       - "scripts/tests/setup-ublk-access.sh"
       - "scripts/tests/verify-capability-runner.sh"
       - "scripts/tests/verify-install-service.sh"
+      - "deploy/docker-compose.yml"
+      - "scripts/tests/verify-compose-pid-host.sh"
       - ".github/actions/**"
       - ".github/workflows/ci.yml"
   push:
@@ -28,6 +30,8 @@ on:
       - "scripts/tests/setup-ublk-access.sh"
       - "scripts/tests/verify-capability-runner.sh"
       - "scripts/tests/verify-install-service.sh"
+      - "deploy/docker-compose.yml"
+      - "scripts/tests/verify-compose-pid-host.sh"
       - ".github/actions/**"
       - ".github/workflows/ci.yml"
 
