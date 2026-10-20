@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -59,6 +60,29 @@ fn api_socket_path(work_dir: &Path) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::env::temp_dir().join(format!("aenv-fc-{}-{index}.sock", std::process::id()))
+}
+
+/// Whether `path` is a Unix socket that is already accepting connections.
+///
+/// Firecracker creates the socket file before it binds the listener, so
+/// `Path::exists` alone races the first `PUT /machine-config` and the client
+/// sees `ECONNREFUSED`. A regular file is treated as ready: unit tests use a
+/// marker file to stand in for the socket.
+async fn api_socket_is_listening(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            matches!(
+                time::timeout(
+                    Duration::from_millis(50),
+                    tokio::net::UnixStream::connect(path)
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 impl FirecrackerInstance {
@@ -186,7 +210,10 @@ impl FirecrackerInstance {
             "waiting for firecracker api socket"
         );
         let start = Instant::now();
-        while !self.socket_path.exists() {
+        loop {
+            if api_socket_is_listening(&self.socket_path).await {
+                break;
+            }
             let exited = match self.process.as_mut() {
                 Some(process) => process
                     .try_wait()
@@ -706,6 +733,34 @@ mod tests {
         instance
             .wait_for_ready(Duration::from_millis(100), Duration::from_millis(10))
             .await?;
+        Ok(())
+    }
+
+    /// Firecracker creates the socket file before it binds the listener.
+    /// Readiness must wait for a connection to succeed, not merely for the
+    /// path to exist, or the first API call races `ECONNREFUSED`.
+    #[tokio::test]
+    async fn wait_for_ready_waits_for_a_listening_socket() -> Result<()> {
+        let temp = tempdir()?;
+        let socket_path = temp.path().join("firecracker.socket");
+        // A bound-then-dropped listener leaves a socket file that refuses
+        // connections, exactly the window the old check accepted.
+        let stale = std::os::unix::net::UnixListener::bind(&socket_path)?;
+        drop(stale);
+        let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
+        assert_eq!(instance.socket_path, socket_path);
+        let path = instance.socket_path.clone();
+        let listener = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = fs::remove_file(&path);
+            let _listener = tokio::net::UnixListener::bind(&path).expect("bind listening socket");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        instance
+            .wait_for_ready(Duration::from_millis(150), Duration::from_millis(10))
+            .await?;
+        listener.await?;
         Ok(())
     }
 
