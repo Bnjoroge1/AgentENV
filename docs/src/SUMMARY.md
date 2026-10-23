@@ -87,3 +87,6 @@
 - [Proxy Design](./internals/proxy-design.md)
 - [Distributed Control Plane](./internals/services.md)
 - [P2P Artifact Transport](./internals/p2p-design.md)
+- [Sandbox Load & Chaos Testing](./internals/load-testing.md)
+- [ComputeSDK Benchmark Comparison](./internals/computesdk-benchmarks.md)
+
