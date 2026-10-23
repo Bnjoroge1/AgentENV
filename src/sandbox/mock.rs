@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{sync::Mutex, thread};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use tokio::time::sleep;
 
@@ -38,13 +38,28 @@ impl PausedSandboxState for MockSnapshot {
     }
 }
 
+/// Payload captured by [`MockSandboxBackend::snapshot`].
+///
+/// Carries a synthetic artifact set so publishing a mock capture still
+/// exercises the real repository rather than failing on a type mismatch.
 #[derive(Debug)]
-pub struct MockCapturedSnapshot;
+pub struct MockCapturedSnapshot {
+    inner: crate::sandbox::firecracker::FirecrackerCapturedSnapshot,
+}
+
+impl MockCapturedSnapshot {
+    pub fn manifest(&self) -> &crate::sandbox::firecracker::FirecrackerSnapshotManifest {
+        self.inner.manifest()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MockOperation {
     Build,
     BuildFromSnapshot,
+    /// Rebuilding a backend from paused state (resume), distinct from a
+    /// snapshot launch so fault injection can target either phase.
+    BuildFromPausedState,
     Start,
     StartNowait,
     WaitForReady,
@@ -57,6 +72,221 @@ pub enum MockOperation {
     ForkChild,
     Stop,
     UpdateNetwork,
+}
+/// Synthetic capture artifacts, written once per process.
+///
+/// Every snapshot must hand the publisher a real artifact set, but rewriting it
+/// per capture measured ~15 file opens each and dominated the snapshot path
+/// (load-testing §8.4) - benchmarking the mock's own bookkeeping rather than
+/// the repository publish it is meant to exercise. The artifacts are
+/// process-lifetime, so the guard is kept alive here instead of dropping with
+/// the first capture.
+fn mock_snapshot_artifacts() -> Result<(
+    crate::sandbox::firecracker::FirecrackerSnapshotManifest,
+    Arc<crate::sandbox::firecracker::config::PersistentSnapshotRootGuard>,
+)> {
+    static ARTIFACTS: std::sync::OnceLock<
+        Option<(
+            crate::sandbox::firecracker::FirecrackerSnapshotManifest,
+            Arc<crate::sandbox::firecracker::config::PersistentSnapshotRootGuard>,
+        )>,
+    > = std::sync::OnceLock::new();
+    ARTIFACTS
+        .get_or_init(|| {
+            let root = std::env::temp_dir().join(format!("aenv-mock-snap-{}", std::process::id()));
+            let (_, _, manifest) = crate::snapshot::mock::write_mock_built_artifacts(&root).ok()?;
+            let guard = crate::sandbox::firecracker::config::PersistentSnapshotRootGuard::new(root);
+            Some((manifest, Arc::new(guard)))
+        })
+        .clone()
+        .ok_or_else(|| anyhow!("failed to prepare mock snapshot artifacts"))
+}
+
+// ── Chaos policy ────────────────────────────────────────────────────────────
+
+/// One weighted action choice from a [`ChaosPolicy`].
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ChaosActionSpec {
+    /// Relative weight among sibling choices.
+    #[serde(default = "chaos_default_weight")]
+    pub weight: f64,
+    #[serde(flatten)]
+    pub action: ChaosActionKind,
+}
+
+fn chaos_default_weight() -> f64 {
+    1.0
+}
+
+/// A sampled action shape; delay ranges resolve uniformly per draw.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ChaosActionKind {
+    Succeed,
+    SucceedAfter {
+        min_ms: u64,
+        max_ms: u64,
+    },
+    Fail {
+        message: String,
+    },
+    FailTerminal {
+        message: String,
+    },
+    FailAfter {
+        min_ms: u64,
+        max_ms: u64,
+        message: String,
+    },
+}
+
+fn chaos_parse_operation(name: &str) -> Option<MockOperation> {
+    Some(match name {
+        "build" => MockOperation::Build,
+        "buildFromSnapshot" => MockOperation::BuildFromSnapshot,
+        "buildFromPausedState" => MockOperation::BuildFromPausedState,
+        "start" => MockOperation::Start,
+        "startNowait" => MockOperation::StartNowait,
+        "waitForReady" => MockOperation::WaitForReady,
+        "pause" => MockOperation::Pause,
+        "resume" => MockOperation::Resume,
+        "snapshot" => MockOperation::Snapshot,
+        "snapshotVolumes" => MockOperation::SnapshotVolumes,
+        "thawVolumes" => MockOperation::ThawVolumes,
+        "fork" => MockOperation::Fork,
+        "forkChild" => MockOperation::ForkChild,
+        "stop" => MockOperation::Stop,
+        "updateNetwork" => MockOperation::UpdateNetwork,
+        _ => return None,
+    })
+}
+
+/// xorshift64* — small deterministic RNG; avoids pulling rand just for chaos.
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Uniform u64 in `[0, n)`; `n` must be > 0.
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    /// Uniform u64 in `[lo, hi]` inclusive (hi >= lo).
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        if lo == 0 && hi == u64::MAX {
+            return self.next();
+        }
+        lo + self.below(hi - lo + 1)
+    }
+}
+
+/// Stochastic fault policy consulted when `MockBehavior`'s scripted queue is
+/// empty. Loaded from JSON; seeded so a failing run reproduces exactly.
+pub struct ChaosPolicy {
+    entries: HashMap<MockOperation, Vec<ChaosActionSpec>>,
+    rng: Mutex<XorShift>,
+}
+
+impl ChaosPolicy {
+    /// Parse `{ "seed": 42, "ops": { "start": [{"weight":9,"kind":"succeed"}, …] } }`.
+    /// Unknown op names and all-zero weights are rejected.
+    pub fn from_json(json: &str) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            #[serde(default)]
+            seed: Option<u64>,
+            #[serde(default)]
+            ops: HashMap<String, Vec<ChaosActionSpec>>,
+        }
+        let doc: Doc = serde_json::from_str(json).context("parse chaos policy JSON")?;
+        const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut entries = HashMap::new();
+        for (name, specs) in doc.ops {
+            let op = chaos_parse_operation(&name)
+                .ok_or_else(|| anyhow!("unknown chaos operation '{name}'"))?;
+            anyhow::ensure!(
+                specs
+                    .iter()
+                    .all(|spec| spec.weight.is_finite() && spec.weight >= 0.0),
+                "invalid weight for '{name}'"
+            );
+            let total: f64 = specs.iter().map(|spec| spec.weight).sum();
+            anyhow::ensure!(
+                specs.iter().any(|spec| spec.weight > 0.0) && total.is_finite(),
+                "no finite positive weight for '{name}'"
+            );
+            for spec in &specs {
+                let range = match &spec.action {
+                    ChaosActionKind::SucceedAfter { min_ms, max_ms }
+                    | ChaosActionKind::FailAfter { min_ms, max_ms, .. } => Some((*min_ms, *max_ms)),
+                    _ => None,
+                };
+                if let Some((min_ms, max_ms)) = range {
+                    anyhow::ensure!(
+                        min_ms <= max_ms,
+                        "invalid delay range for '{name}': min_ms {min_ms} exceeds max_ms {max_ms}"
+                    );
+                }
+            }
+            entries.insert(op, specs);
+        }
+        let seed = doc.seed.filter(|seed| *seed != 0).unwrap_or(DEFAULT_SEED);
+        Ok(Self {
+            entries,
+            rng: Mutex::new(XorShift(seed)),
+        })
+    }
+
+    /// Draw one action for `op`; `Succeed` when the op has no entry.
+    fn draw(&self, op: MockOperation) -> MockAction {
+        let Some(specs) = self.entries.get(&op) else {
+            return MockAction::Succeed;
+        };
+        let total: f64 = specs.iter().map(|s| s.weight).sum();
+        if total <= 0.0 {
+            return MockAction::Succeed;
+        }
+        let mut rng = self.rng.lock().expect("chaos rng mutex poisoned");
+        let target = (rng.next() as f64) / (u64::MAX as f64) * total;
+        let mut acc = 0.0;
+        let mut chosen = &specs[specs.len() - 1];
+        for spec in specs {
+            acc += spec.weight;
+            if target < acc {
+                chosen = spec;
+                break;
+            }
+        }
+        let delay = |lo: u64, hi: u64, rng: &mut XorShift| Duration::from_millis(rng.range(lo, hi));
+        match &chosen.action {
+            ChaosActionKind::Succeed => MockAction::Succeed,
+            ChaosActionKind::SucceedAfter { min_ms, max_ms } => {
+                MockAction::SucceedAfter(delay(*min_ms, *max_ms, &mut rng))
+            }
+            ChaosActionKind::Fail { message } => MockAction::Fail {
+                message: message.clone(),
+            },
+            ChaosActionKind::FailTerminal { message } => MockAction::FailTerminal {
+                message: message.clone(),
+            },
+            ChaosActionKind::FailAfter {
+                min_ms,
+                max_ms,
+                message,
+            } => MockAction::FailAfter {
+                delay: delay(*min_ms, *max_ms, &mut rng),
+                message: message.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +306,8 @@ pub struct MockBehavior {
     source_config_paths: Mutex<Vec<std::path::PathBuf>>,
     stop_calls: AtomicUsize,
     update_network_calls: AtomicUsize,
+    /// Optional stochastic policy consulted when the scripted queue is empty.
+    policy: std::sync::OnceLock<Arc<ChaosPolicy>>,
 }
 
 impl MockBehavior {
@@ -133,10 +365,20 @@ impl MockBehavior {
 
     fn pop_action(&self, operation: MockOperation) -> MockAction {
         let mut actions = self.actions.lock().expect("mock behavior mutex poisoned");
-        actions
-            .get_mut(&operation)
-            .and_then(VecDeque::pop_front)
+        if let Some(action) = actions.get_mut(&operation).and_then(VecDeque::pop_front) {
+            return action;
+        }
+        drop(actions);
+        self.policy
+            .get()
+            .map(|policy| policy.draw(operation))
             .unwrap_or(MockAction::Succeed)
+    }
+
+    /// Attach a stochastic policy used whenever the scripted queue is empty.
+    /// Scripted actions always take precedence, preserving test determinism.
+    pub fn set_policy(&self, policy: Arc<ChaosPolicy>) {
+        let _ = self.policy.set(policy);
     }
 
     fn run_operation_hook(&self, operation: MockOperation) {
@@ -310,7 +552,17 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior
             .apply_capture_result(MockOperation::Snapshot)
             .await?;
-        Ok(CapturedSandboxSnapshot::new(MockCapturedSnapshot))
+        // Publish a real Firecracker-shaped captured snapshot so the
+        // orchestrator's `publish_captured` exercises the durable repository
+        // instead of bailing on a backend-typed downcast.
+        let (manifest, guard) =
+            mock_snapshot_artifacts().map_err(SandboxCaptureError::recoverable)?;
+        Ok(CapturedSandboxSnapshot::new(MockCapturedSnapshot {
+            inner: crate::sandbox::firecracker::FirecrackerCapturedSnapshot::new(
+                manifest.clone(),
+                Arc::clone(&guard),
+            ),
+        }))
     }
 
     async fn snapshot_volumes(&mut self) -> SandboxCaptureResult<()> {
@@ -442,7 +694,7 @@ impl SandboxBackendFactory for MockBackendFactory {
         _snapshot: &RunnableSnapshot,
         _launch_config: SandboxLaunchConfig,
     ) -> Result<Box<dyn SandboxBackend>> {
-        self.behavior.apply_sync(MockOperation::Build)?;
+        self.behavior.apply_sync(MockOperation::BuildFromSnapshot)?;
         Ok(Box::new(MockSandboxBackend::new_with_host_ip(
             Arc::clone(&self.behavior),
             self.host_ip,
@@ -455,7 +707,8 @@ impl SandboxBackendFactory for MockBackendFactory {
         _state: &dyn PausedSandboxState,
         _envd_access_token: Option<super::EnvdAccessToken>,
     ) -> Result<Box<dyn SandboxBackend>> {
-        self.behavior.apply_sync(MockOperation::BuildFromSnapshot)?;
+        self.behavior
+            .apply_sync(MockOperation::BuildFromPausedState)?;
         Ok(Box::new(MockSandboxBackend::new_with_host_ip(
             Arc::clone(&self.behavior),
             self.host_ip,
@@ -468,5 +721,92 @@ impl SandboxBackendFactory for MockBackendFactory {
         _state: serde_json::Value,
     ) -> Result<Arc<dyn PausedSandboxState>> {
         Ok(Arc::new(MockSnapshot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_from_snapshot_uses_its_own_chaos_operation() {
+        let behavior = Arc::new(MockBehavior::new());
+        behavior.push_action(
+            MockOperation::BuildFromSnapshot,
+            MockAction::Fail {
+                message: "snapshot build failed".to_string(),
+            },
+        );
+        let factory = MockBackendFactory::with_behavior(behavior);
+
+        let error = match factory
+            .build_from_snapshot(&RunnableSnapshot::mock(), SandboxLaunchConfig::default())
+        {
+            Ok(_) => panic!("snapshot build policy should apply"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("snapshot build failed"));
+    }
+
+    #[test]
+    fn chaos_policy_rejects_inverted_delay_ranges() {
+        let error = match ChaosPolicy::from_json(
+            r#"{
+                "ops": {
+                    "start": [
+                        {"kind":"succeedAfter","min_ms":10,"max_ms":1}
+                    ]
+                }
+            }"#,
+        ) {
+            Ok(_) => panic!("inverted delay range should fail"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("start"));
+    }
+
+    #[test]
+    fn zero_seed_still_produces_a_nonconstant_sequence() {
+        let policy = ChaosPolicy::from_json(
+            r#"{
+                "seed": 0,
+                "ops": {
+                    "start": [
+                        {"weight":1,"kind":"succeed"},
+                        {"weight":1,"kind":"fail","message":"boom"}
+                    ]
+                }
+            }"#,
+        )
+        .expect("policy");
+
+        let actions = (0..32)
+            .map(|_| matches!(policy.draw(MockOperation::Start), MockAction::Fail { .. }))
+            .collect::<Vec<_>>();
+
+        assert!(actions.iter().any(|failed| *failed));
+        assert!(actions.iter().any(|failed| !*failed));
+    }
+
+    #[test]
+    fn chaos_policy_handles_the_full_u64_delay_range() {
+        let policy = ChaosPolicy::from_json(
+            r#"{
+                "seed": 42,
+                "ops": {
+                    "start": [
+                        {"kind":"succeedAfter","min_ms":0,"max_ms":18446744073709551615}
+                    ]
+                }
+            }"#,
+        )
+        .expect("policy");
+
+        assert!(matches!(
+            policy.draw(MockOperation::Start),
+            MockAction::SucceedAfter(_)
+        ));
     }
 }

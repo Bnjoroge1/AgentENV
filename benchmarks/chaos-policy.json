@@ -1,0 +1,83 @@
+{
+  "seed": 42,
+  "ops": {
+    "build": [
+      { "weight": 78, "kind": "succeed" },
+      { "weight": 10, "kind": "succeedAfter", "min_ms": 5, "max_ms": 80 },
+      { "weight": 8, "kind": "fail", "message": "transient image pull failure" },
+      { "weight": 3, "kind": "failAfter", "min_ms": 20, "max_ms": 400, "message": "slow build failure" },
+      { "weight": 1, "kind": "failTerminal", "message": "corrupt layer store" }
+    ],
+    "buildFromSnapshot": [
+      { "weight": 82, "kind": "succeed" },
+      { "weight": 10, "kind": "succeedAfter", "min_ms": 5, "max_ms": 60 },
+      { "weight": 5, "kind": "fail", "message": "runtime resolve raced cache eviction" },
+      { "weight": 3, "kind": "failAfter", "min_ms": 20, "max_ms": 300, "message": "layer pin timeout" }
+    ],
+    "start": [
+      { "weight": 84, "kind": "succeed" },
+      { "weight": 8, "kind": "succeedAfter", "min_ms": 10, "max_ms": 120 },
+      { "weight": 5, "kind": "fail", "message": "firecracker socket refused" },
+      { "weight": 2, "kind": "failAfter", "min_ms": 50, "max_ms": 800, "message": "vm boot hang" },
+      { "weight": 1, "kind": "failTerminal", "message": "kernel panic" }
+    ],
+    "waitForReady": [
+      { "weight": 80, "kind": "succeed" },
+      { "weight": 12, "kind": "succeedAfter", "min_ms": 20, "max_ms": 400 },
+      { "weight": 5, "kind": "failAfter", "min_ms": 200, "max_ms": 2000, "message": "envd never came up" },
+      { "weight": 3, "kind": "fail", "message": "envd connect refused" }
+    ],
+    "pause": [
+      { "weight": 86, "kind": "succeed" },
+      { "weight": 8, "kind": "succeedAfter", "min_ms": 5, "max_ms": 50 },
+      { "weight": 4, "kind": "fail", "message": "memory write interrupted" },
+      { "weight": 2, "kind": "failTerminal", "message": "vm state corruption" }
+    ],
+    "resume": [
+      { "weight": 86, "kind": "succeed" },
+      { "weight": 8, "kind": "succeedAfter", "min_ms": 5, "max_ms": 60 },
+      { "weight": 4, "kind": "fail", "message": "state restore raced" },
+      { "weight": 2, "kind": "failTerminal", "message": "paused state missing" }
+    ],
+    "snapshot": [
+      { "weight": 82, "kind": "succeed" },
+      { "weight": 10, "kind": "succeedAfter", "min_ms": 10, "max_ms": 120 },
+      { "weight": 5, "kind": "fail", "message": "disk flush timeout" },
+      { "weight": 2, "kind": "failAfter", "min_ms": 30, "max_ms": 400, "message": "layer write slow" },
+      { "weight": 1, "kind": "failTerminal", "message": "manifest write failed" }
+    ],
+    "snapshotVolumes": [
+      { "weight": 90, "kind": "succeed" },
+      { "weight": 7, "kind": "succeedAfter", "min_ms": 5, "max_ms": 40 },
+      { "weight": 3, "kind": "fail", "message": "volume snapshot reservation conflict" }
+    ],
+    "thawVolumes": [
+      { "weight": 92, "kind": "succeed" },
+      { "weight": 5, "kind": "succeedAfter", "min_ms": 5, "max_ms": 40 },
+      { "weight": 3, "kind": "fail", "message": "thaw raced remount" }
+    ],
+    "fork": [
+      { "weight": 80, "kind": "succeed" },
+      { "weight": 10, "kind": "succeedAfter", "min_ms": 5, "max_ms": 80 },
+      { "weight": 6, "kind": "fail", "message": "cgroup limit" },
+      { "weight": 3, "kind": "failAfter", "min_ms": 20, "max_ms": 300, "message": "snapshot parent hold" },
+      { "weight": 1, "kind": "failTerminal", "message": "paused parent unrecoverable" }
+    ],
+    "forkChild": [
+      { "weight": 86, "kind": "succeed" },
+      { "weight": 8, "kind": "succeedAfter", "min_ms": 5, "max_ms": 60 },
+      { "weight": 4, "kind": "fail", "message": "child driver attach failed" },
+      { "weight": 2, "kind": "failTerminal", "message": "child state half-written" }
+    ],
+    "stop": [
+      { "weight": 88, "kind": "succeed" },
+      { "weight": 8, "kind": "succeedAfter", "min_ms": 2, "max_ms": 30 },
+      { "weight": 4, "kind": "fail", "message": "graceful stop timeout" }
+    ],
+    "updateNetwork": [
+      { "weight": 90, "kind": "succeed" },
+      { "weight": 7, "kind": "succeedAfter", "min_ms": 2, "max_ms": 30 },
+      { "weight": 3, "kind": "fail", "message": "iptables rule conflict" }
+    ]
+  }
+}

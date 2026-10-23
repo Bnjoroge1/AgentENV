@@ -338,6 +338,44 @@ pub trait SandboxBackendFactory: Send + Sync + 'static {
     ) -> Result<Box<dyn SandboxBackend>>;
 }
 
+/// Blanket impl so `Arc<dyn SandboxBackendFactory>` satisfies `F` — lets the
+/// server swap between the real and mock backend at runtime without making
+/// `Orchestrator`/`ApiImpl` generic over the backend.
+impl SandboxBackendFactory for Arc<dyn SandboxBackendFactory> {
+    fn build(
+        &self,
+        build_spec: FreshSandboxBuildSpec,
+        launch_config: SandboxLaunchConfig,
+    ) -> Result<Box<dyn SandboxBackend>> {
+        (**self).build(build_spec, launch_config)
+    }
+
+    fn build_from_snapshot(
+        &self,
+        snapshot: &RunnableSnapshot,
+        launch_config: SandboxLaunchConfig,
+    ) -> Result<Box<dyn SandboxBackend>> {
+        (**self).build_from_snapshot(snapshot, launch_config)
+    }
+
+    fn decode_paused_state(
+        &self,
+        artifact_root: PathBuf,
+        state: Value,
+    ) -> Result<Arc<dyn PausedSandboxState>> {
+        (**self).decode_paused_state(artifact_root, state)
+    }
+
+    fn build_from_paused_state(
+        &self,
+        sandbox_id: crate::types::SandboxId,
+        state: &dyn PausedSandboxState,
+        envd_access_token: Option<EnvdAccessToken>,
+    ) -> Result<Box<dyn SandboxBackend>> {
+        (**self).build_from_paused_state(sandbox_id, state, envd_access_token)
+    }
+}
+
 /// Process execution capability of a running sandbox.
 ///
 /// Implement [`executor`][Self::executor] to provide a [`ProcessClient`][envd::process::ProcessClient]-backed

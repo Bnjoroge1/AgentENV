@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# dm-thin job-disk helper for the raw-drive benchmarks.
+#
+#   aenv-thindisk provision            create the pool + base volume (host setup)
+#   aenv-thindisk deprovision          tear the pool down
+#   aenv-thindisk fresh <name>         new empty ext4 thin volume
+#   aenv-thindisk snap  <name>         thin snapshot of the base volume
+#   aenv-thindisk rm    <name>         detach one volume
+#   aenv-thindisk ls                   show devices + pool usage
+#
+# Every volume is 40 GiB (thin, so only written blocks are allocated). The pool
+# is a 512 MiB metadata / 80 GiB data pair backed by sparse files, which is
+# enough for the CI job-disk workloads these benchmarks exercise.
+#
+# `provision` is idempotent. Device-mapper state does not survive a reboot, so
+# re-run it after one; the backing files stay in /var/lib/aenv/thinpool.
+set -euo pipefail
+POOL=aenv-thinpool
+# `mkdev` prepends the `aenv-` prefix, so this name is unprefixed.
+BASE=thinbase
+BASE_DEV="/dev/mapper/aenv-$BASE"
+POOL_DIR=/var/lib/aenv/thinpool
+DATA_IMG="$POOL_DIR/data.img"
+META_IMG="$POOL_DIR/meta.img"
+IDF="$POOL_DIR/next-id"
+VSECTORS=$((40*1024*1024*1024/512))          # 40 GiB per volume
+DATA_SECTORS=$((80*1024*1024*1024/512))      # 80 GiB pool data
+META_SECTORS=$((512*1024*1024/512))          # 512 MiB pool metadata
+
+nextid() { local id; id=$(cat "$IDF"); echo $((id + 1)) > "$IDF"; echo "$id"; }
+
+mkdev() {
+  dmsetup create "aenv-$2" --table "0 $VSECTORS thin /dev/mapper/$POOL $1"
+  chown root:aenv "/dev/mapper/aenv-$2" 2>/dev/null || true
+  chmod 0660 "/dev/mapper/aenv-$2"
+}
+
+provision() {
+  mkdir -p "$POOL_DIR"
+  [ -f "$DATA_IMG" ] || truncate -s 80G "$DATA_IMG"
+  [ -f "$META_IMG" ] || truncate -s 512M "$META_IMG"
+  [ -f "$IDF" ] || echo 1 > "$IDF"
+
+  # Query kernel state, not node presence: a detached pool leaves no node, and a
+  # reattached one can exist without the node being (re)created yet.
+  if ! dmsetup info "$POOL" >/dev/null 2>&1; then
+    DATA_LOOP=$(losetup -f --show "$DATA_IMG")
+    META_LOOP=$(losetup -f --show "$META_IMG")
+    dmsetup create "$POOL" --table \
+      "0 $DATA_SECTORS thin-pool $META_LOOP $DATA_LOOP 128 32768 1 skip_block_zeroing"
+  fi
+  # Volume id 0 is the base every `snap` clones from. Its metadata lives in the
+  # pool's meta image, so it can already exist after a detach/reattach cycle.
+  if ! dmsetup info "aenv-$BASE" >/dev/null 2>&1; then
+    dmsetup message "$POOL" 0 "create_thin 0" 2>/dev/null || true
+    mkdev 0 "$BASE"
+  fi
+  echo "pool /dev/mapper/$POOL ready (base $BASE_DEV)"
+}
+
+deprovision() {
+  dmsetup ls | awk '$1 ~ /^aenv-/ {print $1}' | while read -r dev; do
+    dmsetup remove "$dev" 2>/dev/null || true
+  done
+  losetup -j "$DATA_IMG" -O NAME --noheadings 2>/dev/null | xargs -r losetup -d
+  losetup -j "$META_IMG" -O NAME --noheadings 2>/dev/null | xargs -r losetup -d
+  echo "pool torn down"
+}
+
+case "${1:-}" in
+  provision) provision ;;
+  deprovision) deprovision ;;
+  snap)  id=$(nextid); dmsetup message "$POOL" 0 "create_snap $id 0"; mkdev "$id" "$2"; echo "/dev/mapper/aenv-$2 id=$id" ;;
+  fresh) id=$(nextid); dmsetup message "$POOL" 0 "create_thin $id"; mkdev "$id" "$2"; mkfs.ext4 -q -F "/dev/mapper/aenv-$2"; echo "/dev/mapper/aenv-$2 id=$id" ;;
+  rm)    dmsetup remove "aenv-$2" 2>/dev/null || true ;;
+  ls)    dmsetup ls | grep aenv || true; dmsetup status "$POOL" 2>/dev/null || echo "$POOL not provisioned" ;;
+  *) echo "usage: $0 provision|deprovision|snap <n>|fresh <n>|rm <n>|ls" >&2; exit 1 ;;
+esac

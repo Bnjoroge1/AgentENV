@@ -1,5 +1,7 @@
 use std::sync::{Arc, RwLock};
 
+use anyhow::Context;
+
 use agentenv::api::{server, ApiImpl};
 use agentenv::api_key::ApiKey;
 use agentenv::identity::NodeIdentity;
@@ -51,6 +53,17 @@ struct ServerCli {
     /// Path to config file (same as AENV_CONFIG_PATH).
     #[arg(long)]
     config: Option<std::path::PathBuf>,
+
+    /// Sandbox backend to use: `firecracker` (default) or `mock` for
+    /// load/chaos testing without real VMs. Mock mode also requires
+    /// `AGENTENV_ALLOW_MOCK_BACKEND=1`.
+    #[arg(long, default_value = "firecracker", value_parser = ["firecracker", "mock"])]
+    backend: String,
+
+    /// JSON chaos policy file; only used with `--backend mock`. See
+    /// `src/sandbox/mock.rs` (`ChaosPolicy`) for the schema.
+    #[arg(long)]
+    chaos_policy: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -78,12 +91,38 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    agentenv::privileges::require_runtime_capabilities()?;
-    agentenv::privileges::clear_ambient_capabilities()?;
+    // Mock mode skips host-level provisioning entirely — no KVM, no ublk, no
+    // capability checks. Same HTTP surface, fake backends. It is a load/chaos
+    // testing tool, not a production backend, so it requires an explicit
+    // acknowledgement in addition to the flag.
+    let is_mock = cli.backend == "mock";
+    if is_mock && std::env::var("AGENTENV_ALLOW_MOCK_BACKEND").ok().as_deref() != Some("1") {
+        anyhow::bail!(
+            "--backend mock runs the fake sandbox backend used for load/chaos testing; \
+             set AGENTENV_ALLOW_MOCK_BACKEND=1 to enable it"
+        );
+    }
+    if !is_mock && cli.chaos_policy.is_some() {
+        anyhow::bail!("--chaos-policy requires --backend mock");
+    }
+    if !is_mock {
+        agentenv::privileges::require_runtime_capabilities()?;
+        agentenv::privileges::clear_ambient_capabilities()?;
+    } else {
+        info!(target: "agentenv", "running with mock sandbox backend; host provisioning skipped");
+    }
 
     let api_key = ApiKey::resolve(config)?;
 
     let addr = std::env::var("API_ADDR").unwrap_or_else(|_| "0.0.0.0:8000".to_string());
+    if is_mock {
+        warn!(
+            target: "agentenv",
+            addr = %addr,
+            "MOCK SANDBOX BACKEND ENABLED: no VMs are created and sandbox state is synthetic; \
+             this server is for load/chaos testing only, not production"
+        );
+    }
     let identity = NodeIdentity::from_config(&config.node_identity);
     let p2p_transport = agentenv::p2p::transport_from_config(config, &identity).await?;
     let p2p_local_endpoint = p2p_transport.local_endpoint();
@@ -91,46 +130,48 @@ async fn main() -> anyhow::Result<()> {
     let overlaybd_p2p =
         OverlaybdP2pRuntime::start_from_app_config(config, Arc::clone(&p2p_transport)).await;
 
-    agentenv::setup::ensure_environment(config, overlaybd_p2p.read_facade_address()).await?;
+    if !is_mock {
+        agentenv::setup::ensure_environment(config, overlaybd_p2p.read_facade_address()).await?;
 
-    // Initialize the global ublk device manager (spawns daemon if configured).
-    UblkDeviceManager::init_global_from_config_with_p2p_publish_url(
-        config,
-        overlaybd_p2p.publish_address(),
-    )
-    .await?;
+        // Initialize the global ublk device manager (spawns daemon if configured).
+        UblkDeviceManager::init_global_from_config_with_p2p_publish_url(
+            config,
+            overlaybd_p2p.publish_address(),
+        )
+        .await?;
 
-    // Reconcile managed drive metadata with the dm-thin pool before accepting
-    // traffic. A drive failure must not take down unrelated sandbox features:
-    // drive endpoints fail closed per request when the manager is unavailable.
-    if config.drive.enabled() {
-        match agentenv::drive::DriveManager::global() {
-            Ok(manager) => match manager.reconcile().await {
-                Ok(_) => {
-                    info!(target: "agentenv", "managed drive reconciliation complete");
-                }
+        // Reconcile managed drive metadata with the dm-thin pool before accepting
+        // traffic. A drive failure must not take down unrelated sandbox features:
+        // drive endpoints fail closed per request when the manager is unavailable.
+        if config.drive.enabled() {
+            match agentenv::drive::DriveManager::global() {
+                Ok(manager) => match manager.reconcile().await {
+                    Ok(_) => {
+                        info!(target: "agentenv", "managed drive reconciliation complete");
+                    }
+                    Err(error) => {
+                        warn!(
+                            target: "agentenv",
+                            error = %error.detail(),
+                            "managed drive reconciliation failed; drive operations will fail closed"
+                        );
+                    }
+                },
                 Err(error) => {
+                    // The public API text stays sanitized; the operator needs the
+                    // actual cause here, otherwise the node is silently unusable.
                     warn!(
                         target: "agentenv",
                         error = %error.detail(),
-                        "managed drive reconciliation failed; drive operations will fail closed"
+                        "managed drives are configured but unavailable; drive operations will fail closed"
                     );
                 }
-            },
-            Err(error) => {
-                // The public API text stays sanitized; the operator needs the
-                // actual cause here, otherwise the node is silently unusable.
-                warn!(
-                    target: "agentenv",
-                    error = %error.detail(),
-                    "managed drives are configured but unavailable; drive operations will fail closed"
-                );
             }
         }
-    }
 
-    if let Err(err) = FirecrackerPool::prime(std::time::Duration::from_secs(10)).await {
-        warn!(target: "agentenv", error = %err, "firecracker pool prime failed; continuing startup");
+        if let Err(err) = FirecrackerPool::prime(std::time::Duration::from_secs(10)).await {
+            warn!(target: "agentenv", error = %err, "firecracker pool prime failed; continuing startup");
+        }
     }
 
     let snapshot_p2p_transport = config
@@ -154,12 +195,82 @@ async fn main() -> anyhow::Result<()> {
         )
         .await?,
     );
-    let factory = FirecrackerSandboxFactory::with_cpu_config(Arc::clone(&cluster_cpu_arc));
+    let factory: Arc<dyn agentenv::sandbox::SandboxBackendFactory> = if is_mock {
+        let behavior = Arc::new(agentenv::sandbox::MockBehavior::new());
+        if let Some(path) = cli.chaos_policy.as_ref() {
+            let json = std::fs::read_to_string(path)
+                .with_context(|| format!("read chaos policy {}", path.display()))?;
+            let policy = agentenv::sandbox::ChaosPolicy::from_json(&json)
+                .with_context(|| format!("parse chaos policy {}", path.display()))?;
+            behavior.set_policy(Arc::new(policy));
+            info!(target: "agentenv", policy = %path.display(), "chaos policy active");
+        }
+        Arc::new(agentenv::sandbox::MockBackendFactory::with_behavior(
+            behavior,
+        )) as Arc<dyn agentenv::sandbox::SandboxBackendFactory>
+    } else {
+        Arc::new(FirecrackerSandboxFactory::with_cpu_config(Arc::clone(
+            &cluster_cpu_arc,
+        ))) as Arc<dyn agentenv::sandbox::SandboxBackendFactory>
+    };
     let orchestrator = Orchestrator::with_file_backed_store_factory_and_volumes(
         factory,
         Arc::clone(&volume_manager),
     )
     .await?;
+
+    // Mock mode needs at least one resolvable template — `create` resolves
+    // `templateID` to a snapshot alias via the repository. Seed a mock
+    // manifest under the `bench-mock` alias so `POST /sandboxes` works
+    // without a prior `aenv pull`.
+    if is_mock {
+        if snapshot_manager.get("bench-mock").await?.is_some() {
+            info!(target: "agentenv", alias = "bench-mock", "reusing existing mock template");
+        } else {
+            let artifacts_root = config.home_path.join("mock-snap-artifacts");
+            match std::fs::remove_dir_all(&artifacts_root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "remove stale mock snapshot artifacts {}",
+                            artifacts_root.display()
+                        )
+                    });
+                }
+            }
+            let (_, _, manifest) =
+                agentenv::snapshot::mock::write_mock_built_artifacts(&artifacts_root)
+                    .context("write mock snapshot artifacts")?;
+            let metadata = agentenv::snapshot::SnapshotPublishMetadata {
+                id: agentenv::snapshot::SnapshotId::generate(),
+                alias: Some(
+                    agentenv::snapshot::SnapshotAlias::parse("bench-mock")
+                        .context("parse mock template alias")?,
+                ),
+                source: agentenv::snapshot::SnapshotPublishSource::Template,
+                context: agentenv::snapshot::CommandContext::default(),
+                startup: None,
+                resources: agentenv::types::SandboxResources::default(),
+                runtime_versions: agentenv::snapshot::SnapshotRuntimeVersions {
+                    kernel_version: "mock".into(),
+                    firecracker_version: "mock".into(),
+                    envd_version: "mock".into(),
+                    tools_drive_version: "mock".into(),
+                },
+                virtualization_mode: config.virtualization_mode,
+                image_configs: agentenv::types::ImageConfigs::new(),
+                volume_snapshots: Vec::new(),
+                custom_extension_params: None,
+            };
+            snapshot_manager
+                .publish(metadata, manifest)
+                .await
+                .context("publish mock template snapshot")?;
+            info!(target: "agentenv", alias = "bench-mock", "mock template seeded");
+        }
+    }
     let observability_config = &config.observability;
     let observability = if observability_config.enabled {
         Some(Arc::new(
@@ -209,7 +320,22 @@ async fn main() -> anyhow::Result<()> {
     // envd streams a command's lifecycle as a burst of tiny Connect-RPC frames.
     // With Nagle left on, the frame after the first one waits for the client's
     // delayed ACK, adding a ~40ms floor to every short-lived command.
-    let listener = tokio::net::TcpListener::bind(&addr).await?.tap_io(|stream| {
+    // Tokio's `TcpListener::bind` uses backlog 1024, which overflows under a
+    // burst of concurrent connects (measured: 14k ListenOverflows at 10k
+    // concurrent clients, each costing a SYN retransmit). Re-issue `listen`
+    // with a deeper accept queue; the kernel caps it at net.core.somaxconn.
+    // `listen` on an already-listening socket updates the backlog.
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let rc = unsafe { libc::listen(listener.as_raw_fd(), 65_535) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            warn!(target: "agentenv", error = %err, "failed to raise TCP accept backlog; keeping the default");
+        }
+    }
+    let listener = listener.tap_io(|stream| {
         if let Err(err) = stream.set_nodelay(true) {
             warn!(target: "agentenv", error = %err, "failed to set TCP_NODELAY on incoming connection");
         }
@@ -237,9 +363,11 @@ async fn main() -> anyhow::Result<()> {
                     warn!(target: "agentenv", error = %err, "error occurred while shutting down firecracker pool");
                 }
             }
-            info!(target: "agentenv", "shutting down ublk daemon");
-            if let Err(err) = UblkDeviceManager::global().shutdown_daemon().await {
-                warn!(target: "agentenv", error = %err, "error occurred while shutting down ublk daemon");
+            if !is_mock {
+                info!(target: "agentenv", "shutting down ublk daemon");
+                if let Err(err) = UblkDeviceManager::global().shutdown_daemon().await {
+                    warn!(target: "agentenv", error = %err, "error occurred while shutting down ublk daemon");
+                }
             }
             info!(target: "agentenv", "shutting down overlaybd p2p runtime");
             if let Err(err) = overlaybd_p2p.shutdown().await {
