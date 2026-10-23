@@ -248,13 +248,28 @@ components:
     AttachedDriveSource:
       type: object
       description: >
-        Source for a sandbox attached drive. `image` must be provided.
-      required:
-        - image
+        Source for a sandbox attached drive. Exactly one of `image` or
+        `hostPath` must be provided.
       properties:
         image:
           type: string
           description: OCI image reference to resolve into an OverlayBD drive.
+        hostPath:
+          type: string
+          description: >
+            Absolute path to a file or block device on the host, attached
+            directly to Firecracker bypassing OverlayBD/ublk. Node-local: the
+            path is meaningful only on the worker running the sandbox and is
+            excluded from snapshot manifests.
+
+            This is an operator-only escape hatch, not a per-job isolation
+            mechanism: AgentENV does not copy the backing file, does not own
+            its lifecycle, and does not prevent another caller from naming the
+            same path. Raw drives are rejected unless the server sets
+            `firecracker.rawDriveRoot` (`AENV_FIRECRACKER_RAW_DRIVE_ROOT`) and
+            the path's canonical form is strictly inside that root; the target
+            must be a regular file or block device. The caller is responsible
+            for creating, cleaning up, and exclusively owning the backing file.
 
     AttachedDrive:
       type: object
@@ -291,6 +306,15 @@ components:
             colons, and must not start with `/`.
         diskSizeMB:
           $ref: "#/components/schemas/DiskSizeMB"
+        cacheType:
+          type: string
+          enum: [Unsafe, Writeback]
+          description: >
+            Firecracker cache policy for a `hostPath` (raw) drive. Defaults to
+            `Unsafe` (no host flush propagation) — correct for a disposable job
+            disk. Use `Writeback` when the drive must survive a host crash.
+            Ignored for `image` (OverlayBD) drives, which run under the daemon's
+            own policy.
         source:
           $ref: "#/components/schemas/AttachedDriveSource"
 
@@ -597,6 +621,10 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SandboxVolumeMount"
+        attachedDrives:
+          allOf:
+            - $ref: "#/components/schemas/AttachedDrives"
+          description: Additional attached drives for this snapshot-launched sandbox. These are merged with any drives captured in the snapshot, letting each fork attach its own host-local disk (e.g. a per-job raw or dm-thin volume) instead of sharing the snapshot's baked-in drive path.
 
     NewSandboxV2:
       description: >-

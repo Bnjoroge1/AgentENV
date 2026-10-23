@@ -699,12 +699,17 @@ impl Sandboxes<()> for ApiImpl {
             Ok(resources) => resources,
             Err(err) => return Ok(SandboxesColdPostResponse::Status400_BadRequest(err)),
         };
+        let raw_drive_root = crate::cfg::ConfigManager::global_config()
+            .firecracker
+            .raw_drive_root
+            .clone();
         let resolved_attached = match timer
             .time(
                 "resolve_attached_drives",
                 resolve_attached_drives(
                     body.attached_drives.as_deref().unwrap_or_default(),
                     image_resolver.as_ref(),
+                    raw_drive_root.as_deref(),
                 ),
             )
             .await
@@ -980,9 +985,43 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
+        // Caller-supplied attached drives (for example a raw hostPath job disk)
+        // merge with the snapshot's captured drives. Raw drives are an
+        // operator-gated escape hatch: AgentENV neither copies them nor owns
+        // their lifecycle, so this does not by itself provide per-job isolation.
+        let raw_drive_root = crate::cfg::ConfigManager::global_config()
+            .firecracker
+            .raw_drive_root
+            .clone();
+        let image_resolver = self.image_resolver();
+        let resolved_attached = match timer
+            .time(
+                "resolve_attached_drives",
+                resolve_attached_drives(
+                    body.attached_drives.as_deref().unwrap_or_default(),
+                    image_resolver.as_ref(),
+                    raw_drive_root.as_deref(),
+                ),
+            )
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                warn!(error = %err.message, "failed to resolve attached drives");
+                cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
+                return Ok(Self::client_or_server_response(
+                    err,
+                    SandboxesPostResponse::Status400_BadRequest,
+                    SandboxesPostResponse::Status500_ServerError,
+                ));
+            }
+        };
+        let mut extra_drives: Vec<_> = resolved_attached.into_iter().map(|r| r.drive).collect();
+        extra_drives.extend(volume_drives);
+
         let request = CreateSandboxRequest {
             source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
-            extra_drives: volume_drives,
+            extra_drives,
             extra_drives_in_snapshot,
             timeout: duration_from_secs(body.timeout),
             timeout_action: match body.auto_pause {

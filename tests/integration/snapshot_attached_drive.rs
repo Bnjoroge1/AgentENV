@@ -305,7 +305,10 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
         .extra_drives
         .iter_mut()
         .find(|drive| drive.mount_path() == Path::new("/archive"))
-        .ok_or_else(|| anyhow!("archive drive missing"))?;
+        .ok_or_else(|| anyhow!("archive drive missing"))?
+    else {
+        anyhow::bail!("archive drive should be OverlayBD-backed");
+    };
     *sub_path = Some(PathBuf::from("nested"));
     config.common.stdout_path = Some(root.path().join("replacement-serial"));
     config.common.default_user = Some("nobody".to_owned());

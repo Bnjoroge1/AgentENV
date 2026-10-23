@@ -183,6 +183,19 @@ pub struct FirecrackerConfig {
     /// When set (non-empty), enables stdout/stderr capture and Firecracker logging
     /// to `firecracker.log` in the same directory. Unset/empty disables all three.
     pub log_level: Option<String>,
+    /// Operator-owned directory that raw (`hostPath`) attached drives must
+    /// live under.
+    ///
+    /// Raw drives are an escape hatch for node-local job disks: the caller
+    /// supplies a host path that is attached to Firecracker without copying,
+    /// and the caller owns that path's lifecycle. To keep the trust boundary
+    /// explicit, raw drives are rejected unless this root is configured and
+    /// the canonical host path is inside it. Unset disables raw drives.
+    #[config(
+        env = "AENV_FIRECRACKER_RAW_DRIVE_ROOT",
+        parse_env = parse_required_path
+    )]
+    pub raw_drive_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Config, Clone)]

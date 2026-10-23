@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::image::ImageResolver;
 use crate::sandbox::{validate_drive_id, validate_mount_path, validate_sub_path, ExtraDrive};
@@ -21,13 +21,25 @@ struct PendingAttachedDrive {
     mount_path: PathBuf,
     sub_path: Option<PathBuf>,
     virtual_size: Option<u64>,
-    image: String,
+    source: PendingSource,
+}
+
+/// A drive source that still needs resolution into an `ExtraDrive`.
+enum PendingSource {
+    /// OCI image ref → resolved into an OverlayBD image config by the resolver.
+    Image(String),
+    /// Absolute host path → attached raw, no resolution needed.
+    Raw {
+        host_path: PathBuf,
+        cache_type: Option<firecracker_client::models::drive::CacheType>,
+    },
 }
 
 /// Resolves attached drive declarations into `ResolvedAttachedDrive` values ready for sandbox launch.
 pub(super) async fn resolve_attached_drives(
     drives: &[models::AttachedDrive],
     image_resolver: &ImageResolver,
+    raw_drive_root: Option<&Path>,
 ) -> Result<Vec<ResolvedAttachedDrive>, models::Error> {
     let mut pending = Vec::with_capacity(drives.len());
     let mut drive_ids = HashSet::new();
@@ -71,16 +83,27 @@ pub(super) async fn resolve_attached_drives(
         // ublk daemon because prepare_extra_drives(Fresh) passes known=None.
         let virtual_size = virtual_size_from_disk_size_mb(drive.disk_size_mb)?;
 
-        let image = drive.source.image.trim().to_string();
-        if image.is_empty() {
-            return Err(models::Error::new(
-                400,
-                format!(
-                    "attached drive '{}' source requires exactly one image",
-                    drive_id
-                ),
-            ));
-        }
+        let image = drive.source.image.as_deref().unwrap_or("").trim();
+        let host_path = drive.source.host_path.as_deref().unwrap_or("").trim();
+        let source = match (image.is_empty(), host_path.is_empty()) {
+            (false, true) => PendingSource::Image(image.to_string()),
+            (true, false) => {
+                let cache_type = parse_cache_type(drive.cache_type.as_deref(), drive_id)?;
+                let host_path = validate_raw_host_path(host_path, raw_drive_root, drive_id)?;
+                PendingSource::Raw {
+                    host_path,
+                    cache_type,
+                }
+            }
+            _ => {
+                return Err(models::Error::new(
+                    400,
+                    format!(
+                        "attached drive '{drive_id}' source requires exactly one of image or hostPath"
+                    ),
+                ));
+            }
+        };
 
         pending.push(PendingAttachedDrive {
             drive_id: drive_id.to_string(),
@@ -88,45 +111,73 @@ pub(super) async fn resolve_attached_drives(
             mount_path,
             sub_path,
             virtual_size,
-            image,
+            source,
         });
     }
 
+    // Resolve only the OCI-image drives; raw host-path drives need no
+    // resolution and are attached verbatim.
     let resolved_images = futures::future::try_join_all(pending.iter().map(|drive| async move {
-        image_resolver
-            .resolve(&drive.image)
-            .await
-            .map(|resolved| (resolved.overlaybd_config_path, resolved.raw_config))
-            .map_err(|err| {
-                models::Error::new(
-                    if err.is_user_error() { 400 } else { 500 },
-                    format!(
-                        "resolve attached drive '{}' image '{}': {err:#}",
-                        drive.drive_id, drive.image
-                    ),
-                )
-            })
+        match &drive.source {
+            PendingSource::Image(image) => image_resolver
+                .resolve(image)
+                .await
+                .map(|resolved| Some((resolved.overlaybd_config_path, resolved.raw_config)))
+                .map_err(|err| {
+                    models::Error::new(
+                        if err.is_user_error() { 400 } else { 500 },
+                        format!(
+                            "resolve attached drive '{}' image '{}': {err:#}",
+                            drive.drive_id, image
+                        ),
+                    )
+                }),
+            PendingSource::Raw { .. } => Ok(None),
+        }
     }))
     .await?;
 
     let mut resolved = Vec::with_capacity(pending.len());
-    for (drive, (image_config_path, raw_config)) in pending.into_iter().zip(resolved_images) {
-        let mut extra_drive = ExtraDrive::try_new_overlaybd_with_mount_path(
-            drive.drive_id,
-            image_config_path,
-            drive.read_only,
-            drive.mount_path,
-            drive.sub_path,
-        )
-        .map_err(bad_request)?;
-        if let Some(virtual_size) = drive.virtual_size {
-            extra_drive = extra_drive
-                .try_with_virtual_size(virtual_size)
+    for (drive, resolved_image) in pending.into_iter().zip(resolved_images) {
+        let extra_drive = match drive.source {
+            PendingSource::Raw {
+                host_path,
+                cache_type,
+            } => ExtraDrive::try_new_raw(
+                drive.drive_id,
+                host_path,
+                drive.read_only,
+                drive.mount_path,
+                drive.sub_path,
+                cache_type,
+            )
+            .map_err(bad_request)?,
+            PendingSource::Image(_) => {
+                let (image_config_path, raw_config) =
+                    resolved_image.expect("image drives always resolve");
+                let mut extra_drive = ExtraDrive::try_new_overlaybd_with_mount_path(
+                    drive.drive_id,
+                    image_config_path,
+                    drive.read_only,
+                    drive.mount_path,
+                    drive.sub_path,
+                )
                 .map_err(bad_request)?;
-        }
+                if let Some(virtual_size) = drive.virtual_size {
+                    extra_drive = extra_drive
+                        .try_with_virtual_size(virtual_size)
+                        .map_err(bad_request)?;
+                }
+                resolved.push(ResolvedAttachedDrive {
+                    drive: extra_drive,
+                    raw_config,
+                });
+                continue;
+            }
+        };
         resolved.push(ResolvedAttachedDrive {
             drive: extra_drive,
-            raw_config,
+            raw_config: None,
         });
     }
 
@@ -153,6 +204,117 @@ fn virtual_size_from_disk_size_mb(disk_size_mb: Option<u32>) -> Result<Option<u6
         .ok_or_else(|| {
             models::Error::new(400, "attached drive diskSizeMB overflows bytes".to_string())
         })
+}
+
+/// Validate a caller-supplied raw `hostPath` against the operator allowlist.
+///
+/// Raw drives are an operator-only escape hatch: the API caller names a host
+/// file or block device, and AgentENV attaches it to Firecracker without
+/// copying it or owning its lifecycle. Requiring an explicit, configured root
+/// keeps that trust boundary from becoming "attach any file on the node":
+///
+/// - the path must be absolute and resolvable;
+/// - its canonical form must be strictly inside `raw_drive_root` (so `..` and
+///   symlinks cannot escape the allowlist);
+/// - it must be a regular file or a block device, not a directory or socket.
+///
+/// Lifecycle ownership (marker/TTL or a managed-drive API with teardown) is
+/// intentionally not implemented here; see the raw-drive PR's blocker notes.
+fn validate_raw_host_path(
+    host_path: &str,
+    raw_drive_root: Option<&Path>,
+    drive_id: &str,
+) -> Result<PathBuf, models::Error> {
+    let Some(root) = raw_drive_root else {
+        return Err(models::Error::new(
+            400,
+            format!(
+                "attached drive '{drive_id}' uses hostPath, but raw drives are disabled: \
+                 set firecracker.rawDriveRoot (AENV_FIRECRACKER_RAW_DRIVE_ROOT) to the \
+                 operator-owned directory that may contain raw drives"
+            ),
+        ));
+    };
+    let host_path = Path::new(host_path);
+    if !host_path.is_absolute() {
+        return Err(models::Error::new(
+            400,
+            format!("attached drive '{drive_id}' hostPath must be absolute"),
+        ));
+    }
+    let root = root.canonicalize().map_err(|err| {
+        models::Error::new(
+            500,
+            format!(
+                "attached drive '{drive_id}' raw drive root {} is not accessible: {err}",
+                root.display()
+            ),
+        )
+    })?;
+    let canonical = host_path.canonicalize().map_err(|err| {
+        models::Error::new(
+            400,
+            format!(
+                "attached drive '{drive_id}' hostPath {} is not accessible: {err}",
+                host_path.display()
+            ),
+        )
+    })?;
+    if canonical == root || !canonical.starts_with(&root) {
+        return Err(models::Error::new(
+            400,
+            format!(
+                "attached drive '{drive_id}' hostPath must be inside the configured raw drive root {}",
+                root.display()
+            ),
+        ));
+    }
+    let metadata = std::fs::metadata(&canonical).map_err(|err| {
+        models::Error::new(
+            400,
+            format!(
+                "attached drive '{drive_id}' hostPath {} is not accessible: {err}",
+                canonical.display()
+            ),
+        )
+    })?;
+    let file_type = metadata.file_type();
+    #[cfg(unix)]
+    let supported = {
+        use std::os::unix::fs::FileTypeExt;
+        file_type.is_file() || file_type.is_block_device()
+    };
+    #[cfg(not(unix))]
+    let supported = file_type.is_file();
+    if !supported {
+        return Err(models::Error::new(
+            400,
+            format!(
+                "attached drive '{drive_id}' hostPath {} must be a regular file or block device",
+                canonical.display()
+            ),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Parse an optional `cacheType` API value into a Firecracker cache policy.
+/// Defaults to `Unsafe` (Firecracker's own default) when unset — the right
+/// policy for a disposable job disk.
+fn parse_cache_type(
+    value: Option<&str>,
+    drive_id: &str,
+) -> Result<Option<firecracker_client::models::drive::CacheType>, models::Error> {
+    use firecracker_client::models::drive::CacheType;
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) if v.eq_ignore_ascii_case("unsafe") => Ok(Some(CacheType::Unsafe)),
+        Some(v) if v.eq_ignore_ascii_case("writeback") => Ok(Some(CacheType::Writeback)),
+        Some(v) => Err(models::Error::new(
+            400,
+            format!("attached drive '{drive_id}' cacheType must be Unsafe or Writeback, got '{v}'"),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -202,12 +364,23 @@ mod tests {
             mount_path: mount_path.map(ToString::to_string),
             sub_path: sub_path.map(ToString::to_string),
             disk_size_mb,
+            cache_type: None,
             source,
         }
     }
 
     fn source_image(image_ref: &str) -> models::AttachedDriveSource {
-        models::AttachedDriveSource::new(image_ref.to_string())
+        models::AttachedDriveSource {
+            image: Some(image_ref.to_string()),
+            host_path: None,
+        }
+    }
+
+    fn source_raw(host_path: &Path) -> models::AttachedDriveSource {
+        models::AttachedDriveSource {
+            image: None,
+            host_path: Some(host_path.display().to_string()),
+        }
     }
 
     #[tokio::test]
@@ -218,11 +391,12 @@ mod tests {
         let err = resolve_attached_drives(
             &[drive(
                 "data",
-                models::AttachedDriveSource::new("".to_string()),
+                models::AttachedDriveSource::new(),
                 None,
                 None,
             )],
             &resolver,
+            None,
         )
         .await
         .expect_err("blank image should fail");
@@ -243,6 +417,7 @@ mod tests {
                 drive("data", source_image("img"), None, Some("/mnt/other")),
             ],
             &resolver,
+            None,
         )
         .await
         .expect_err("duplicate id should fail");
@@ -256,6 +431,7 @@ mod tests {
                 drive("logs", source_image("img"), None, Some("/mnt/shared")),
             ],
             &resolver,
+            None,
         )
         .await
         .expect_err("duplicate mount should fail");
@@ -267,6 +443,7 @@ mod tests {
         let invalid_mount = resolve_attached_drives(
             &[drive("data", source_image("img"), None, Some("/proc/data"))],
             &resolver,
+            None,
         )
         .await
         .expect_err("reserved mount path should fail");
@@ -311,6 +488,7 @@ mod tests {
                     *input,
                 )],
                 &resolver,
+                None,
             )
             .await
             .expect_err(&format!("sub_path {input:?} should fail"));
@@ -358,11 +536,119 @@ mod tests {
                     Some(disk_size_mb),
                 )],
                 &resolver,
+                None,
             )
             .await
             .expect_err("invalid disk size should fail before image resolution");
             assert_eq!(err.code, 400);
             assert!(err.message.contains("diskSizeMB"));
         }
+    }
+
+    #[tokio::test]
+    async fn raw_drives_are_disabled_without_an_operator_root() {
+        let temp = TempDir::new().expect("tempdir");
+        let resolver = test_resolver(&temp);
+        let backing = temp.path().join("job-disk.img");
+        std::fs::write(&backing, b"disk").expect("write backing file");
+
+        let err = resolve_attached_drives(
+            &[drive("data", source_raw(&backing), None, None)],
+            &resolver,
+            None,
+        )
+        .await
+        .expect_err("raw drives must be rejected when the allowlist is unset");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("firecracker.rawDriveRoot"));
+    }
+
+    #[tokio::test]
+    async fn raw_drive_inside_the_configured_root_is_accepted() {
+        let temp = TempDir::new().expect("tempdir");
+        let resolver = test_resolver(&temp);
+        let root = temp.path().join("raw");
+        std::fs::create_dir_all(&root).expect("create root");
+        let backing = root.join("job-disk.img");
+        std::fs::write(&backing, b"disk").expect("write backing file");
+
+        let resolved = resolve_attached_drives(
+            &[drive("data", source_raw(&backing), None, None)],
+            &resolver,
+            Some(&root),
+        )
+        .await
+        .expect("raw drive inside the allowlist should resolve");
+
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].raw_config.is_none());
+        assert!(matches!(
+            resolved[0].drive,
+            crate::sandbox::ExtraDrive::Raw { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn raw_drive_outside_the_configured_root_is_rejected() {
+        let temp = TempDir::new().expect("tempdir");
+        let resolver = test_resolver(&temp);
+        let root = temp.path().join("raw");
+        std::fs::create_dir_all(&root).expect("create root");
+        let outside = temp.path().join("outside.img");
+        std::fs::write(&outside, b"disk").expect("write outside file");
+
+        let err = resolve_attached_drives(
+            &[drive("data", source_raw(&outside), None, None)],
+            &resolver,
+            Some(&root),
+        )
+        .await
+        .expect_err("raw drives outside the allowlist must be rejected");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("inside the configured raw drive root"));
+    }
+
+    #[tokio::test]
+    async fn raw_drive_must_not_be_a_directory() {
+        let temp = TempDir::new().expect("tempdir");
+        let resolver = test_resolver(&temp);
+        let root = temp.path().join("raw");
+        let directory = root.join("job-disk");
+        std::fs::create_dir_all(&directory).expect("create directory target");
+
+        let err = resolve_attached_drives(
+            &[drive("data", source_raw(&directory), None, None)],
+            &resolver,
+            Some(&root),
+        )
+        .await
+        .expect_err("directories are not raw drives");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("regular file or block device"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_drive_symlink_cannot_escape_the_configured_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("tempdir");
+        let resolver = test_resolver(&temp);
+        let root = temp.path().join("raw");
+        std::fs::create_dir_all(&root).expect("create root");
+        let outside = temp.path().join("outside.img");
+        std::fs::write(&outside, b"disk").expect("write outside file");
+        let link = root.join("escape.img");
+        symlink(&outside, &link).expect("create symlink");
+
+        let err = resolve_attached_drives(
+            &[drive("data", source_raw(&link), None, None)],
+            &resolver,
+            Some(&root),
+        )
+        .await
+        .expect_err("a symlink escaping the allowlist must be rejected");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("inside the configured raw drive root"));
     }
 }

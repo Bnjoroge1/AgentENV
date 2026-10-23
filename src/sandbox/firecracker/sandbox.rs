@@ -1190,7 +1190,17 @@ impl FirecrackerSandbox {
         let mut snapshot_common = self.launch.common().clone();
         snapshot_common.network_policy = self.current_network_policy.clone();
         snapshot_common.custom_extension_params = self.current_custom_extension_params.clone();
+        // Keep every configured drive (including Raw) in the persisted common
+        // config so resume re-prepares and reattaches them. Raw drives are
+        // still excluded from the manifest's portable attached-drive artifacts
+        // (manifest_extra_drives), but they count as physical drives — the
+        // manifest's physical_extra_drive_count must match this set, not the
+        // smaller overlaybd-only artifact list.
         snapshot_common.extra_drives = snapshot_extra_drives.clone();
+        snapshot_common.physical_extra_drive_count = snapshot_extra_drives
+            .iter()
+            .filter(|drive| !drive.is_volume())
+            .count();
         let mut rootfs_read_only = false;
 
         // Rewrite the overlaybd backend's image config path to point at the snapshot's rootfs.
@@ -1213,7 +1223,6 @@ impl FirecrackerSandbox {
             runtime_upper_mode,
         });
         snapshot_common.rootfs_virtual_size = Some(rootfs_virtual_size);
-
         let mut manifest = FirecrackerSnapshotManifest::new(
             vm_state_path.clone(),
             mem_overlaybd_config.image_config_path.clone(),
@@ -1224,7 +1233,10 @@ impl FirecrackerSandbox {
         )
         .context("build firecracker snapshot manifest")?;
         manifest.volume_drive_slots = snapshot_common.volume_drive_slots;
-        manifest.physical_extra_drive_count = manifest_extra_drives.len();
+        // Physical drive count covers every non-volume drive (overlaybd + raw),
+        // matching snapshot_common.extra_drives — not just the portable
+        // manifest_extra_drives artifact list.
+        manifest.physical_extra_drive_count = snapshot_common.physical_extra_drive_count;
 
         let snapshot = FirecrackerSnapshotConfig {
             common: snapshot_common,
@@ -1479,7 +1491,7 @@ fn rootfs_and_extra_drive_image_config_paths(common: &FirecrackerCommonConfig) -
         common
             .extra_drives
             .iter()
-            .map(|drive| drive.image_config_path().to_path_buf()),
+            .filter_map(|drive| drive.image_config_path().map(Path::to_path_buf)),
     );
     paths
 }
@@ -2208,6 +2220,7 @@ impl FirecrackerSandbox {
                 false,
                 IoEngine::Sync,
                 None,
+                None,
             )
             .await
             .with_context(|| {
@@ -2229,6 +2242,7 @@ impl FirecrackerSandbox {
                 true,
                 IoEngine::Async,
                 build_disk_rate_limiter(&config.common.disk_rate_limit)?,
+                None,
             )
             .await?;
 
@@ -2267,13 +2281,32 @@ impl FirecrackerSandbox {
                 .add_network_interface("eth0", None, "tap0".to_string(), None, None)
                 .await
                 .context("Failed to add network interface to microVM")?;
+        }
 
+        self.configure_mmds_and_balloon(self.network_slot.is_some(), &config.common)
+            .await?;
+
+        Ok(())
+    }
+
+    /// Configure the pre-boot devices that are independent of the drive layout.
+    ///
+    /// MMDS metadata carries the sandbox id and envd access token; the balloon
+    /// device enables free page reporting so the guest can return unused pages
+    /// to the host. Both are required for fresh VMs, so they live in one helper
+    /// with a regression test rather than inline in the boot sequence.
+    async fn configure_mmds_and_balloon(
+        &self,
+        network_configured: bool,
+        common: &FirecrackerCommonConfig,
+    ) -> Result<()> {
+        if network_configured {
             // MMDS
             self.fc_instance
                 .set_mmds_config("eth0")
                 .await
                 .context("Failed to set MMDS network configuration")?;
-            let mmds_metadata = self.mmds_metadata(&config.common);
+            let mmds_metadata = self.mmds_metadata(common);
             self.fc_instance.set_mmds(&mmds_metadata).await?;
         }
 
@@ -2294,9 +2327,10 @@ impl FirecrackerSandbox {
                     &drive.attachment_path,
                     false,
                     drive.read_only,
-                    true,
+                    drive.direct,
                     IoEngine::Async,
                     None,
+                    drive.cache_type,
                 )
                 .await
                 .with_context(|| format!("Failed to add extra drive {}", drive.drive_id))?;
@@ -2330,6 +2364,8 @@ impl FirecrackerSandbox {
                 drive_id,
                 attachment_path: PathBuf::from(attachment_name),
                 read_only: false,
+                cache_type: None,
+                direct: true,
             });
         }
         anyhow::ensure!(
@@ -2382,20 +2418,32 @@ impl FirecrackerSandbox {
     }
 
     async fn snapshot_extra_drives(&self, snapshot_dir: &Path) -> Result<Vec<ExtraDrive>> {
-        let extra_drives = &self.launch.common().extra_drives;
-        if extra_drives.is_empty() {
+        // Only OverlayBD drives are captured into a snapshot. Raw drives are
+        // node-local host paths — meaningless on another worker — so they are
+        // excluded from the committed manifest exactly like persistent volumes.
+        let overlaybd_drives: Vec<&ExtraDrive> = self
+            .launch
+            .common()
+            .extra_drives
+            .iter()
+            .filter(|drive| drive.image_config_path().is_some())
+            .collect();
+        if overlaybd_drives.is_empty() {
             return Ok(Vec::new());
         }
-        if extra_drives.len() != self.extra_drive_runtimes.len() {
+        if overlaybd_drives.len() != self.extra_drive_runtimes.len() {
             bail!(
-                "extra drive bookkeeping mismatch: {} configured drives but {} prepared devices",
-                extra_drives.len(),
+                "extra drive bookkeeping mismatch: {} overlaybd drives but {} prepared devices",
+                overlaybd_drives.len(),
                 self.extra_drive_runtimes.len()
             );
         }
 
-        let mut snapped = Vec::with_capacity(extra_drives.len());
-        for (drive, runtime) in extra_drives.iter().zip(self.extra_drive_runtimes.iter()) {
+        let mut snapped = Vec::with_capacity(overlaybd_drives.len());
+        for (drive, runtime) in overlaybd_drives
+            .iter()
+            .zip(self.extra_drive_runtimes.iter())
+        {
             let persistent_output_dir = drive.snapshot_output_dir();
             let output_dir = persistent_output_dir.map_or_else(
                 || snapshot_dir.join("drives").join(drive.drive_id()),
@@ -3163,6 +3211,105 @@ mod tests {
         assert!(err
             .to_string()
             .contains("ensure start() was called before pause() or snapshot"));
+        Ok(())
+    }
+
+    /// Regression: fresh VMs used to configure MMDS metadata and the
+    /// free-page-reporting balloon device in `configure_microvm`. Removing
+    /// either silently breaks guest metadata and memory resizing, and there is
+    /// no in-process frame that exercises the boot path, so pin it against a
+    /// fake Firecracker API socket.
+    #[tokio::test]
+    async fn fresh_vm_configures_mmds_metadata_and_balloon() -> Result<()> {
+        use std::convert::Infallible;
+
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::{Bytes, Incoming};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Method, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::UnixListener;
+
+        let root = TempDir::new()?;
+        let sandbox_id = SandboxId::new();
+        let mut config = fresh_config();
+        config.common.firecracker_work_base_dir = Some(root.path().join("work"));
+        config.common.mmds_metadata = Some(MmdsMetadata::new(sandbox_id, "fresh"));
+        let sandbox = FirecrackerSandbox::new_with_id(config, sandbox_id)?;
+
+        let socket_path = sandbox.work_dir.path().join("firecracker.socket");
+        let listener = UnixListener::bind(&socket_path)?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let tx = tx.clone();
+                                async move {
+                                    let method = req.method().clone();
+                                    let path = req.uri().path().to_string();
+                                    let body = req
+                                        .collect()
+                                        .await
+                                        .expect("collect request body")
+                                        .to_bytes();
+                                    let _ = tx.send((method, path, body));
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::NO_CONTENT)
+                                            .body(Full::new(Bytes::new()))
+                                            .expect("build response"),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        sandbox
+            .configure_mmds_and_balloon(true, sandbox.launch.common())
+            .await?;
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (method, path, body) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("timed out waiting for a Firecracker API call")
+                    .expect("Firecracker API request");
+            assert_eq!(method, Method::PUT, "unexpected method for {path}");
+            match path.as_str() {
+                "/mmds/config" => {
+                    assert!(body.windows(4).any(|window| window == b"eth0".as_slice()));
+                }
+                "/mmds" => {
+                    let sandbox_id = sandbox_id.to_string();
+                    assert!(
+                        body.windows(sandbox_id.len())
+                            .any(|window| window == sandbox_id.as_bytes()),
+                        "MMDS payload must carry the sandbox id"
+                    );
+                }
+                "/balloon" => {
+                    assert!(!body.is_empty(), "balloon config must have a body");
+                }
+                other => panic!("unexpected Firecracker API path {other}"),
+            }
+            seen.push(path);
+        }
+        seen.sort();
+        assert_eq!(seen, vec!["/balloon", "/mmds", "/mmds/config"]);
+        server.abort();
         Ok(())
     }
 }
