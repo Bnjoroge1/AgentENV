@@ -270,6 +270,40 @@ Configure `AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED` with the same value on every run
 | `max_size_mb` | integer | `262144` | Maximum persistent volume size in MiB (256 GiB). |
 | `max_volume_count` | integer | `4` | Maximum number of persistent volumes that one sandbox may mount. Must be between 1 and the Firecracker extra-drive limit. |
 
+## `[drive]`
+
+Managed scratch drive allocation from an existing dm-thin pool. Drives stay
+disabled unless `enabled = true` and `thin_pool` names a pool. When a request
+cannot be served the drive API returns `503` (disabled) or `409` (capacity),
+and AgentENV never falls back to sparse files or plaintext. See
+[Managed Drives](../concepts/drives/index.md) for lifecycle, encryption, and
+host prerequisites.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Master switch for `POST /drives`, drive reads/deletes, and managed attachments. |
+| `thin_pool` | string | unset | Existing dm-thin pool name used for drive volumes. No-op while `enabled` is false. |
+| `max_size_mb` | integer | `262144` | Maximum size of one drive in MiB (256 GiB). |
+| `max_total_size_mb` | integer | `1048576` | Maximum aggregate size of retained drives in MiB (1 TiB). |
+| `max_drives` | integer | `256` | Maximum number of drive records on the node. |
+| `max_drives_per_sandbox` | integer | `8` | Maximum managed drives one sandbox may attach. Must be at most `max_drives`. |
+| `data_usage_limit_percent` | integer | `90` | Refuse new drives when thin-pool data usage reaches this percentage. |
+| `metadata_usage_limit_percent` | integer | `80` | Refuse new drives when thin-pool metadata usage reaches this percentage. |
+| `metadata_reserve_blocks` | integer | `16` | Free dm-thin metadata blocks kept in reserve. |
+| `minimum_free_bytes` | integer | `10737418240` | Refuse new drives below this much free space on the `state_dir` filesystem (10 GiB). |
+| `state_dir` | string | `"$AENV_HOME/drives"` | Durable drive catalog (`catalog.db`, RocksDB), pool-identity binding (`pool-id`), and `secrets/master.key`. Back up this directory together with the thin pool, which contains the `aenv-drive-ledger` device; never delete that ledger while drives exist. Stop the engine before copying `catalog.db`. Losing the master key makes every encrypted drive unrecoverable. |
+
+The service user needs DAC access to `/dev/mapper/control` (a private
+device-mapper namespace or owned device nodes). `CAP_SYS_ADMIN` alone is not
+sufficient, and the host's global `/dev/mapper` permissions must not be
+loosened. The runtime image provides `cryptsetup-bin` (`cryptsetup`) and `lvm2`
+(`dmsetup`); `mkfs.ext4` comes from `e2fsprogs`. All three must be resolvable
+when the drive manager initializes, even for `filesystem = "none"`. Resolution
+checks fixed, root-owned locations in order (`/usr/sbin`, `/sbin`, `/usr/bin`,
+`/bin`) before permitting a trusted `PATH` fallback. Child commands clear the
+inherited environment and use the same fixed system `PATH`. AgentENV never
+creates the thin pool.
+
 ## `[orchestrator]`
 
 Sandbox lifecycle management.

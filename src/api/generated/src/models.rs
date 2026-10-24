@@ -94,6 +94,18 @@ pub struct NodesNodeIdGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct DrivesDriveIdDeletePathParams {
+    pub drive_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct DrivesDriveIdGetPathParams {
+    pub drive_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesGetQueryParams {
     /// Metadata query used to filter the sandboxes (e.g. \"user=abc&app=prod\"). Each key and values must be URL encoded.
     #[serde(rename = "metadata")]
@@ -351,16 +363,16 @@ pub struct VolumesVolumeIdGetPathParams {
     pub volume_id: String,
 }
 
-/// Block drive to attach when starting a sandbox. Attached drives are sandbox launch inputs; if the sandbox is later snapshotted, the current drive state is captured into the resulting snapshot.
+/// Block drive to attach when starting a sandbox. Attached drives are sandbox launch inputs; if the sandbox is later snapshotted, the current drive state is captured into the resulting snapshot. Managed drives (`source.driveID`) are host devices owned by AgentENV: they are never captured into or inherited by a snapshot, and their guest state is preserved only while the drive record remains attached to a paused or running sandbox.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct AttachedDrive {
-    /// Identifier used for the attached Firecracker drive. Must be non-empty, unique per sandbox, and must not contain \"/\".
+    /// Identifier used for the attached Firecracker drive. Must be non-empty, unique per sandbox, and must not contain \"/\". For a managed source (`source.driveID`), this must equal the managed drive UUID.
     #[serde(rename = "driveID")]
     #[validate(custom(function = "check_xss_string"))]
     pub drive_id: String,
 
-    /// Whether the attached drive should be mounted read-only. Defaults to true.
+    /// Whether the attached drive should be mounted read-only. Defaults to true. Read-only managed attachments require an encrypted drive: AgentENV enforces read-only on the host through LUKS `--readonly`, so an unencrypted drive with `readOnly: true` is rejected with 400 rather than mounted writable.
     #[serde(rename = "readOnly")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
@@ -377,34 +389,25 @@ pub struct AttachedDrive {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sub_path: Option<String>,
 
-    /// Disk size for the sandbox in MiB
+    /// Optional target virtual size for an `image` (OverlayBD) source. Rejected with 400 for managed drives: their size is chosen by POST /drives and cannot be resized at attach time.
     #[serde(rename = "diskSizeMB")]
     #[validate(range(min = 0u32))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_size_mb: Option<u32>,
 
-    /// Firecracker cache policy for a `hostPath` (raw) drive. Defaults to `Unsafe` (no host flush propagation) — correct for a disposable job disk. Use `Writeback` when the drive must survive a host crash. Ignored for `image` (OverlayBD) drives, which run under the daemon's own policy.
-    /// Note: inline enums are not fully supported by openapi-generator
-    #[serde(rename = "cacheType")]
-    #[validate(custom(function = "check_xss_string"))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_type: Option<String>,
-
     #[serde(rename = "source")]
-    #[validate(nested)]
-    pub source: models::AttachedDriveSource,
+    pub source: Nullable<models::AttachedDriveSource>,
 }
 
 impl AttachedDrive {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
-    pub fn new(drive_id: String, source: models::AttachedDriveSource) -> AttachedDrive {
+    pub fn new(drive_id: String, source: Nullable<models::AttachedDriveSource>) -> AttachedDrive {
         AttachedDrive {
             drive_id,
             read_only: Some(true),
             mount_path: None,
             sub_path: None,
             disk_size_mb: None,
-            cache_type: None,
             source,
         }
     }
@@ -430,9 +433,6 @@ impl std::fmt::Display for AttachedDrive {
             self.disk_size_mb
                 .as_ref()
                 .map(|disk_size_mb| ["diskSizeMB".to_string(), disk_size_mb.to_string()].join(",")),
-            self.cache_type
-                .as_ref()
-                .map(|cache_type| ["cacheType".to_string(), cache_type.to_string()].join(",")),
             // Skipping source in query parameter serialization
         ];
 
@@ -460,7 +460,6 @@ impl std::str::FromStr for AttachedDrive {
             pub mount_path: Vec<String>,
             pub sub_path: Vec<String>,
             pub disk_size_mb: Vec<u32>,
-            pub cache_type: Vec<String>,
             pub source: Vec<models::AttachedDriveSource>,
         }
 
@@ -503,14 +502,9 @@ impl std::str::FromStr for AttachedDrive {
                     "diskSizeMB" => intermediate_rep.disk_size_mb.push(
                         <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
-                    #[allow(clippy::redundant_clone)]
-                    "cacheType" => intermediate_rep.cache_type.push(
-                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "source" => intermediate_rep.source.push(
-                        <models::AttachedDriveSource as std::str::FromStr>::from_str(val)
-                            .map_err(|x| x.to_string())?,
+                    "source" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in AttachedDrive"
+                            .to_string(),
                     ),
                     _ => {
                         return std::result::Result::Err(
@@ -535,12 +529,9 @@ impl std::str::FromStr for AttachedDrive {
             mount_path: intermediate_rep.mount_path.into_iter().next(),
             sub_path: intermediate_rep.sub_path.into_iter().next(),
             disk_size_mb: intermediate_rep.disk_size_mb.into_iter().next(),
-            cache_type: intermediate_rep.cache_type.into_iter().next(),
-            source: intermediate_rep
-                .source
-                .into_iter()
-                .next()
-                .ok_or_else(|| "source missing in AttachedDrive".to_string())?,
+            source: std::result::Result::Err(
+                "Nullable types not supported in AttachedDrive".to_string(),
+            )?,
         })
     }
 }
@@ -587,7 +578,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<AttachedDriv
     }
 }
 
-/// Source for a sandbox attached drive. Exactly one of `image` or `hostPath` must be provided.
+/// Source for a sandbox attached drive. Exactly one of `image` or `driveID` must be provided. `driveID` references a managed drive created through POST /drives and is attached exclusively for the lifetime of the sandbox; `image` keeps the pre-existing OverlayBD image-drive behavior.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct AttachedDriveSource {
@@ -597,11 +588,11 @@ pub struct AttachedDriveSource {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 
-    /// Absolute path to a file or block device on the host, attached directly to Firecracker bypassing OverlayBD/ublk. Node-local: the path is meaningful only on the worker running the sandbox and is excluded from snapshot manifests. This is an operator-only escape hatch, not a per-job isolation mechanism: AgentENV does not copy the backing file, own its lifecycle, or prevent another caller from naming the same path. Raw drives are rejected unless the server sets `firecracker.rawDriveRoot` and the canonical path is strictly inside it; the target must be a regular file or block device.
-    #[serde(rename = "hostPath")]
+    /// UUID of a managed drive created through POST /drives. The drive is reserved during sandbox start and released when the sandbox is deleted, times out, or fails to start. Attachment is exclusive.
+    #[serde(rename = "driveID")]
     #[validate(custom(function = "check_xss_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub host_path: Option<String>,
+    pub drive_id: Option<String>,
 }
 
 impl AttachedDriveSource {
@@ -609,7 +600,7 @@ impl AttachedDriveSource {
     pub fn new() -> AttachedDriveSource {
         AttachedDriveSource {
             image: None,
-            host_path: None,
+            drive_id: None,
         }
     }
 }
@@ -623,9 +614,9 @@ impl std::fmt::Display for AttachedDriveSource {
             self.image
                 .as_ref()
                 .map(|image| ["image".to_string(), image.to_string()].join(",")),
-            self.host_path
+            self.drive_id
                 .as_ref()
-                .map(|host_path| ["hostPath".to_string(), host_path.to_string()].join(",")),
+                .map(|drive_id| ["driveID".to_string(), drive_id.to_string()].join(",")),
         ];
 
         write!(
@@ -648,7 +639,7 @@ impl std::str::FromStr for AttachedDriveSource {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub image: Vec<String>,
-            pub host_path: Vec<String>,
+            pub drive_id: Vec<String>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -675,7 +666,7 @@ impl std::str::FromStr for AttachedDriveSource {
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
-                    "hostPath" => intermediate_rep.host_path.push(
+                    "driveID" => intermediate_rep.drive_id.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     _ => {
@@ -693,7 +684,7 @@ impl std::str::FromStr for AttachedDriveSource {
         // Use the intermediate representation to return the struct
         std::result::Result::Ok(AttachedDriveSource {
             image: intermediate_rep.image.into_iter().next(),
-            host_path: intermediate_rep.host_path.into_iter().next(),
+            drive_id: intermediate_rep.drive_id.into_iter().next(),
         })
     }
 }
@@ -1816,6 +1807,358 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<DiskSizeMb> 
     }
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct Drive {
+    /// Managed drive UUID.
+    #[serde(rename = "driveID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub drive_id: String,
+
+    /// Drive size in MiB.
+    #[serde(rename = "sizeMB")]
+    #[validate(range(min = 1u64))]
+    pub size_mb: u64,
+
+    /// Always true for managed drives (LUKS2 at rest).
+    #[serde(rename = "encrypted")]
+    pub encrypted: bool,
+
+    #[serde(rename = "filesystem")]
+    #[validate(nested)]
+    pub filesystem: models::DriveFilesystem,
+
+    /// Whether the drive is deleted with its owning sandbox.
+    #[serde(rename = "ephemeral")]
+    pub ephemeral: bool,
+
+    #[serde(rename = "state")]
+    #[validate(nested)]
+    pub state: models::DriveState,
+
+    /// Time when the drive record was created.
+    #[serde(rename = "createdAt")]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl Drive {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        drive_id: String,
+        size_mb: u64,
+        encrypted: bool,
+        filesystem: models::DriveFilesystem,
+        ephemeral: bool,
+        state: models::DriveState,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Drive {
+        Drive {
+            drive_id,
+            size_mb,
+            encrypted,
+            filesystem,
+            ephemeral,
+            state,
+            created_at,
+        }
+    }
+}
+
+/// Converts the Drive value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for Drive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("driveID".to_string()),
+            Some(self.drive_id.to_string()),
+            Some("sizeMB".to_string()),
+            Some(self.size_mb.to_string()),
+            Some("encrypted".to_string()),
+            Some(self.encrypted.to_string()),
+            // Skipping filesystem in query parameter serialization
+            Some("ephemeral".to_string()),
+            Some(self.ephemeral.to_string()),
+            // Skipping state in query parameter serialization
+
+            // Skipping createdAt in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a Drive value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for Drive {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub drive_id: Vec<String>,
+            pub size_mb: Vec<u64>,
+            pub encrypted: Vec<bool>,
+            pub filesystem: Vec<models::DriveFilesystem>,
+            pub ephemeral: Vec<bool>,
+            pub state: Vec<models::DriveState>,
+            pub created_at: Vec<chrono::DateTime<chrono::Utc>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing Drive".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "driveID" => intermediate_rep.drive_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "sizeMB" => intermediate_rep.size_mb.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "encrypted" => intermediate_rep.encrypted.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "filesystem" => intermediate_rep.filesystem.push(
+                        <models::DriveFilesystem as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "ephemeral" => intermediate_rep.ephemeral.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "state" => intermediate_rep.state.push(
+                        <models::DriveState as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "createdAt" => intermediate_rep.created_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing Drive".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(Drive {
+            drive_id: intermediate_rep
+                .drive_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "driveID missing in Drive".to_string())?,
+            size_mb: intermediate_rep
+                .size_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sizeMB missing in Drive".to_string())?,
+            encrypted: intermediate_rep
+                .encrypted
+                .into_iter()
+                .next()
+                .ok_or_else(|| "encrypted missing in Drive".to_string())?,
+            filesystem: intermediate_rep
+                .filesystem
+                .into_iter()
+                .next()
+                .ok_or_else(|| "filesystem missing in Drive".to_string())?,
+            ephemeral: intermediate_rep
+                .ephemeral
+                .into_iter()
+                .next()
+                .ok_or_else(|| "ephemeral missing in Drive".to_string())?,
+            state: intermediate_rep
+                .state
+                .into_iter()
+                .next()
+                .ok_or_else(|| "state missing in Drive".to_string())?,
+            created_at: intermediate_rep
+                .created_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "createdAt missing in Drive".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<Drive> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<Drive>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<Drive>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for Drive - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Drive> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => match <Drive as std::str::FromStr>::from_str(value) {
+                std::result::Result::Ok(value) => {
+                    std::result::Result::Ok(header::IntoHeaderValue(value))
+                }
+                std::result::Result::Err(err) => std::result::Result::Err(format!(
+                    r#"Unable to convert header value '{value}' into Drive - {err}"#
+                )),
+            },
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Filesystem prepared inside a new managed drive. `ext4` formats an ext4 filesystem when the drive is created; `none` leaves the raw block device unformatted.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum DriveFilesystem {
+    #[serde(rename = "ext4")]
+    Ext4,
+    #[serde(rename = "none")]
+    None,
+}
+
+impl validator::Validate for DriveFilesystem {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for DriveFilesystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            DriveFilesystem::Ext4 => write!(f, "ext4"),
+            DriveFilesystem::None => write!(f, "none"),
+        }
+    }
+}
+
+impl std::str::FromStr for DriveFilesystem {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "ext4" => std::result::Result::Ok(DriveFilesystem::Ext4),
+            "none" => std::result::Result::Ok(DriveFilesystem::None),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+/// Lifecycle state of a managed drive. `reserved` and `attached` mean the drive is owned by a sandbox and cannot be deleted; `failed` records a drive whose create or delete operation did not complete.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum DriveState {
+    #[serde(rename = "creating")]
+    Creating,
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "reserved")]
+    Reserved,
+    #[serde(rename = "attached")]
+    Attached,
+    #[serde(rename = "deleting")]
+    Deleting,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl validator::Validate for DriveState {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for DriveState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            DriveState::Creating => write!(f, "creating"),
+            DriveState::Ready => write!(f, "ready"),
+            DriveState::Reserved => write!(f, "reserved"),
+            DriveState::Attached => write!(f, "attached"),
+            DriveState::Deleting => write!(f, "deleting"),
+            DriveState::Failed => write!(f, "failed"),
+        }
+    }
+}
+
+impl std::str::FromStr for DriveState {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "creating" => std::result::Result::Ok(DriveState::Creating),
+            "ready" => std::result::Result::Ok(DriveState::Ready),
+            "reserved" => std::result::Result::Ok(DriveState::Reserved),
+            "attached" => std::result::Result::Ok(DriveState::Attached),
+            "deleting" => std::result::Result::Ok(DriveState::Deleting),
+            "failed" => std::result::Result::Ok(DriveState::Failed),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
 /// Version of the envd running in the sandbox
 #[derive(Debug, Clone, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
@@ -2815,7 +3158,7 @@ pub struct NewColdSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_size_mb: Option<u32>,
 
-    /// Attached drives for the cold-start sandbox. If the sandbox is later snapshotted, current drive state is captured into the snapshot.
+    /// Attached drives for the cold-start sandbox. OCI image drives (`source.image`) keep their existing snapshot-capture behavior. Managed drives (`source.driveID`) are host devices outside the snapshot: they are never captured or inherited, and they remain owned by this sandbox until it is deleted or times out.
     #[serde(rename = "attachedDrives")]
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3119,6 +3462,189 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewColdSandb
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct NewDrive {
+    /// Drive size in MiB, fixed at creation.
+    #[serde(rename = "sizeMB")]
+    #[validate(range(min = 1u64))]
+    pub size_mb: u64,
+
+    /// Must be true. Managed drives always use LUKS2 with a per-drive key wrapped by the node master key, because the LUKS header UUID is the verifiable on-device identity used to reject stale or foreign volumes. Setting false returns 400; there is no operator override.
+    #[serde(rename = "encrypted")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted: Option<bool>,
+
+    /// Filesystem to format at creation. Defaults to `ext4`.
+    #[serde(rename = "filesystem")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<models::DriveFilesystem>,
+
+    /// Delete the drive automatically when the owning sandbox is deleted, times out, or fails to start. Defaults to false (persistent).
+    #[serde(rename = "ephemeral")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+}
+
+impl NewDrive {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(size_mb: u64) -> NewDrive {
+        NewDrive {
+            size_mb,
+            encrypted: Some(true),
+            filesystem: None,
+            ephemeral: Some(false),
+        }
+    }
+}
+
+/// Converts the NewDrive value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for NewDrive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("sizeMB".to_string()),
+            Some(self.size_mb.to_string()),
+            self.encrypted
+                .as_ref()
+                .map(|encrypted| ["encrypted".to_string(), encrypted.to_string()].join(",")),
+            // Skipping filesystem in query parameter serialization
+            self.ephemeral
+                .as_ref()
+                .map(|ephemeral| ["ephemeral".to_string(), ephemeral.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a NewDrive value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for NewDrive {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub size_mb: Vec<u64>,
+            pub encrypted: Vec<bool>,
+            pub filesystem: Vec<models::DriveFilesystem>,
+            pub ephemeral: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing NewDrive".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "sizeMB" => intermediate_rep.size_mb.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "encrypted" => intermediate_rep.encrypted.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "filesystem" => intermediate_rep.filesystem.push(
+                        <models::DriveFilesystem as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "ephemeral" => intermediate_rep.ephemeral.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing NewDrive".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(NewDrive {
+            size_mb: intermediate_rep
+                .size_mb
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sizeMB missing in NewDrive".to_string())?,
+            encrypted: intermediate_rep.encrypted.into_iter().next(),
+            filesystem: intermediate_rep.filesystem.into_iter().next(),
+            ephemeral: intermediate_rep.ephemeral.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<NewDrive> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<NewDrive>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<NewDrive>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for NewDrive - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewDrive> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <NewDrive as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into NewDrive - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NewSandbox {
     /// Identifier of the required template/snapshot. Use POST /sandboxes-cold to create a sandbox directly from an external OCI image.
     #[serde(rename = "templateID")]
@@ -3184,7 +3710,7 @@ pub struct NewSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
 
-    /// Additional attached drives for this snapshot-launched sandbox. These are merged with any drives captured in the snapshot, letting each fork attach its own host-local disk (e.g. a per-job raw or dm-thin volume) instead of sharing the snapshot's baked-in drive path.
+    /// Additional attached drives for this snapshot-launched sandbox. These are merged with any drives captured in the snapshot. Managed drives referenced by `source.driveID` are attached for this fork only and are never inherited from the snapshot.
     #[serde(rename = "attachedDrives")]
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3252,6 +3778,8 @@ impl std::fmt::Display for NewSandbox {
             // Skipping mcp in query parameter serialization
 
             // Skipping volumeMounts in query parameter serialization
+
+            // Skipping attachedDrives in query parameter serialization
         ];
 
         write!(
@@ -3363,6 +3891,12 @@ impl std::str::FromStr for NewSandbox {
                         );
                     }
                     "volumeMounts" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in NewSandbox"
+                                .to_string(),
+                        );
+                    }
+                    "attachedDrives" => {
                         return std::result::Result::Err(
                             "Parsing a container in this style is not supported in NewSandbox"
                                 .to_string(),
@@ -6107,6 +6641,12 @@ pub struct SandboxForkRequest {
     #[validate(range(min = 1u32, max = 100u32))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+
+    /// Managed drives to attach to the fork. Uses the same schema and validation as sandbox start. Drives are exclusive, so at most one fork may be requested (`count` must be 1) when this field is set; other counts return 400. The source sandbox must not already have managed drives attached when it is captured as the fork golden.
+    #[serde(rename = "attachedDrives")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attached_drives: Option<Vec<models::AttachedDrive>>,
 }
 
 impl SandboxForkRequest {
@@ -6115,6 +6655,7 @@ impl SandboxForkRequest {
         SandboxForkRequest {
             timeout: None,
             count: Some(1),
+            attached_drives: None,
         }
     }
 }
@@ -6131,6 +6672,7 @@ impl std::fmt::Display for SandboxForkRequest {
             self.count
                 .as_ref()
                 .map(|count| ["count".to_string(), count.to_string()].join(",")),
+            // Skipping attachedDrives in query parameter serialization
         ];
 
         write!(
@@ -6154,6 +6696,7 @@ impl std::str::FromStr for SandboxForkRequest {
         struct IntermediateRep {
             pub timeout: Vec<u32>,
             pub count: Vec<u32>,
+            pub attached_drives: Vec<Vec<models::AttachedDrive>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -6183,6 +6726,10 @@ impl std::str::FromStr for SandboxForkRequest {
                     "count" => intermediate_rep.count.push(
                         <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    "attachedDrives" => return std::result::Result::Err(
+                        "Parsing a container in this style is not supported in SandboxForkRequest"
+                            .to_string(),
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SandboxForkRequest".to_string(),
@@ -6199,6 +6746,7 @@ impl std::str::FromStr for SandboxForkRequest {
         std::result::Result::Ok(SandboxForkRequest {
             timeout: intermediate_rep.timeout.into_iter().next(),
             count: intermediate_rep.count.into_iter().next(),
+            attached_drives: intermediate_rep.attached_drives.into_iter().next(),
         })
     }
 }

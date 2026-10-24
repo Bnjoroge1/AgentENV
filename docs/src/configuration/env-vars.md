@@ -39,6 +39,27 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_FIRECRACKER_SERIAL_DIR` | `$AENV_HOME/logs/serial` | Override the directory for persistent Firecracker serial output. Files are grouped under `{serial_dir}/{sandbox_id}/`. |
 | `AENV_PERSISTED_SANDBOX_STORE_PATH` | `$AENV_HOME/persisted-sandboxes` | Override the directory where paused sandbox state is persisted across server restarts. |
 
+## Managed Drives
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AENV_DRIVE_ENABLED` | `false` | Enable the managed drive API and attachments. Also requires `AENV_DRIVE_THIN_POOL`. |
+| `AENV_DRIVE_THIN_POOL` | unset | Existing dm-thin pool name used for managed drive volumes. |
+| `AENV_DRIVE_STATE_DIR` | `$AENV_HOME/drives` | Drive catalog (`catalog.db`, RocksDB), pool-identity binding (`pool-id`), and `secrets/master.key`. Back up with the thin pool (which contains `aenv-drive-ledger`); stop the engine before copying the catalog. |
+| `AENV_DRIVE_MAX_SIZE_MB` | `262144` | Maximum size of one drive in MiB. |
+| `AENV_DRIVE_MAX_TOTAL_SIZE_MB` | `1048576` | Maximum aggregate retained drive size in MiB. |
+| `AENV_DRIVE_MAX_DRIVES` | `256` | Maximum drive records on the node. |
+| `AENV_DRIVE_MAX_DRIVES_PER_SANDBOX` | `8` | Maximum managed drives attached to one sandbox. |
+| `AENV_DRIVE_DATA_USAGE_LIMIT_PERCENT` | `90` | Thin-pool data usage limit for new drives. |
+| `AENV_DRIVE_METADATA_USAGE_LIMIT_PERCENT` | `80` | Thin-pool metadata usage limit for new drives. |
+| `AENV_DRIVE_METADATA_RESERVE_BLOCKS` | `16` | Reserved free dm-thin metadata blocks. |
+| `AENV_DRIVE_MINIMUM_FREE_BYTES` | `10737418240` | Minimum free bytes on the `AENV_DRIVE_STATE_DIR` filesystem required for a new drive. |
+
+Losing `$AENV_HOME/drives/secrets/master.key` makes every encrypted managed
+drive on the node unrecoverable; AgentENV does not regenerate it while
+encrypted drive records exist. See
+[Managed Drives](../concepts/drives/index.md#encryption-and-key-recovery).
+
 ## E2B SDK / CLI
 
 These variables configure the E2B SDK and CLI to point at an AgentENV server. Values depend on your deployment mode.

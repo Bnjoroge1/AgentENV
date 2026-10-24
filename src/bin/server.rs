@@ -100,6 +100,35 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    // Reconcile managed drive metadata with the dm-thin pool before accepting
+    // traffic. A drive failure must not take down unrelated sandbox features:
+    // drive endpoints fail closed per request when the manager is unavailable.
+    if config.drive.enabled() {
+        match agentenv::drive::DriveManager::global() {
+            Ok(manager) => match manager.reconcile().await {
+                Ok(_) => {
+                    info!(target: "agentenv", "managed drive reconciliation complete");
+                }
+                Err(error) => {
+                    warn!(
+                        target: "agentenv",
+                        error = %error.detail(),
+                        "managed drive reconciliation failed; drive operations will fail closed"
+                    );
+                }
+            },
+            Err(error) => {
+                // The public API text stays sanitized; the operator needs the
+                // actual cause here, otherwise the node is silently unusable.
+                warn!(
+                    target: "agentenv",
+                    error = %error.detail(),
+                    "managed drives are configured but unavailable; drive operations will fail closed"
+                );
+            }
+        }
+    }
+
     if let Err(err) = FirecrackerPool::prime(std::time::Duration::from_secs(10)).await {
         warn!(target: "agentenv", error = %err, "firecracker pool prime failed; continuing startup");
     }

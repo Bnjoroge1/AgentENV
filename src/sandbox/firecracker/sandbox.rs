@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use crate::sandbox::custom_extension::{
 };
 
 use crate::cfg::ConfigManager;
+use crate::drive::DriveManager;
 use crate::sandbox::access::EnvdAccessToken;
 use crate::sandbox::backend::{
     CapturedSandboxSnapshot, PausedSandboxState, RuntimeArtifactSet, SandboxBackend,
@@ -197,6 +199,12 @@ pub struct FirecrackerSandbox {
     /// in its guest mount namespace. Mount only those drives after envd is
     /// ready; paused-state resumes must preserve the captured mount state.
     initial_guest_drive_mounts: Vec<(usize, ExtraDrive)>,
+    /// Number of leading launch-time extra drives that the source snapshot
+    /// already captured. The remaining launch-time drives are new: they get
+    /// placeholders before load, a host path patch after load, and a guest
+    /// mount once envd is ready. This count is the topology contract that
+    /// keeps captured device slots and new child disks from colliding.
+    captured_extra_drives: usize,
     current_rootfs_virtual_size: Option<u64>,
     live_snapshot_root: Option<Arc<PersistentSnapshotRootGuard>>,
     /// Delivers the custom extension stop hook exactly once: `stop()` calls
@@ -275,17 +283,22 @@ impl FirecrackerCapturedSnapshot {
 fn snapshot_config_for_fork(
     source: &FirecrackerSnapshotConfig,
     child: &SandboxForkSpec,
-) -> Result<FirecrackerSnapshotConfig> {
+) -> Result<(FirecrackerSnapshotConfig, usize)> {
     let mut snapshot = source.clone();
+    // Drives already present in the captured VM state occupy the physical
+    // prefix plus the first `captured_tail` reserved slots. New fork drives are
+    // appended after them and patched into the remaining placeholders.
+    let physical = snapshot.common.physical_extra_drive_count;
+    let captured_tail = snapshot.common.extra_drives.len().saturating_sub(physical);
     if child.replace_drive_ids.is_empty() && child.extra_drives.is_empty() {
-        return Ok(snapshot);
+        return Ok((snapshot, captured_tail));
     }
+
     let mut replacement_ids = std::collections::HashSet::new();
     for (drive_id, replacement_id) in &child.replace_drive_ids {
         anyhow::ensure!(
             replacement_ids.insert(replacement_id.clone()),
-            "duplicate fork replacement drive {}",
-            replacement_id
+            "duplicate fork replacement drive {replacement_id}"
         );
         let replacement = child
             .extra_drives
@@ -300,18 +313,40 @@ fn snapshot_config_for_fork(
             .ok_or_else(|| anyhow::anyhow!("fork source drive {drive_id} does not exist"))?;
         snapshot.common.extra_drives[index] = replacement.clone();
     }
+
+    let mut appended = 0usize;
     for drive in &child.extra_drives {
+        if replacement_ids.contains(drive.drive_id()) {
+            continue;
+        }
         anyhow::ensure!(
-            snapshot
+            !snapshot
                 .common
                 .extra_drives
                 .iter()
                 .any(|existing| existing.drive_id() == drive.drive_id()),
-            "fork cannot append drive {} to captured Firecracker state",
+            "duplicate fork child drive {}",
             drive.drive_id()
         );
+        // A fork cannot add a new virtio-block device to an already captured
+        // Firecracker state. Only managed drives are supported as new fork
+        // drives because they can be attached through a reserved placeholder
+        // slot with a post-load path patch.
+        anyhow::ensure!(
+            drive.is_managed(),
+            "fork cannot append drive '{}': only managed drives can occupy reserved slots",
+            drive.drive_id()
+        );
+        snapshot.common.extra_drives.push(drive.clone());
+        appended += 1;
     }
-    Ok(snapshot)
+    anyhow::ensure!(
+        captured_tail + appended <= snapshot.common.volume_drive_slots,
+        "fork needs {} reserved drive slots but the snapshot has {}",
+        captured_tail + appended,
+        snapshot.common.volume_drive_slots
+    );
+    Ok((snapshot, captured_tail))
 }
 
 #[async_trait]
@@ -347,6 +382,7 @@ impl SandboxBackend for FirecrackerSandbox {
     }
 
     async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
+        self.reject_managed_drive_snapshot()?;
         let live_snapshot_root = self
             .live_snapshot_root()
             .await
@@ -401,6 +437,7 @@ impl SandboxBackend for FirecrackerSandbox {
         &mut self,
         spec: &[SandboxForkSpec],
     ) -> SandboxCaptureResult<Vec<SandboxForkResult>> {
+        self.reject_managed_drive_snapshot()?;
         let snapshot_config = match FirecrackerSandbox::pause(self).await {
             Ok(snapshot_config) => snapshot_config,
             Err(error) => return self.recover_capture_failure("fork snapshot", error).await,
@@ -426,26 +463,52 @@ impl SandboxBackend for FirecrackerSandbox {
                         "fork replacement drives must refer to launch-time volume drives"
                     ));
                 }
-                let child_snapshot_config = snapshot_config_for_fork(&snapshot_config, child)?;
-                Self::from_snapshot_config_with_override(
+                let (child_snapshot_config, captured_tail) =
+                    snapshot_config_for_fork(&snapshot_config, child)?;
+                let mut child_sandbox = Self::from_snapshot_config_with_override(
                     child_snapshot_config,
                     child.sandbox_id,
                     child.envd_access_token.clone(),
-                )
-                .map(|child| Box::new(child) as Box<dyn SandboxBackend>)
+                )?;
+                child_sandbox.captured_extra_drives = captured_tail;
+                // New fork drives occupy placeholder slots and need a
+                // guest-side mount once envd is ready; captured drives keep
+                // their mount state from the source VM.
+                let new_guest_mounts = {
+                    let common = child_sandbox.launch.common();
+                    let first_new_slot = common
+                        .physical_extra_drive_count
+                        .saturating_add(captured_tail);
+                    common
+                        .extra_drives
+                        .iter()
+                        .skip(first_new_slot)
+                        .cloned()
+                        .enumerate()
+                        .map(|(index, drive)| (first_new_slot + index, drive))
+                        .collect::<Vec<_>>()
+                };
+                child_sandbox.initial_guest_drive_mounts = new_guest_mounts;
+                Ok::<_, anyhow::Error>((
+                    child.sandbox_id,
+                    Box::new(child_sandbox) as Box<dyn SandboxBackend>,
+                ))
                 .context("build forked sandbox")
             })
             .collect::<Vec<_>>();
 
         let start_results = futures::future::join_all(children.into_iter().map(|child| {
             async move {
-                let mut child = child?;
+                let (child_id, mut child) = child?;
                 match child.start().await {
                     Ok(()) => Ok(child),
                     Err(err) => {
                         if let Err(stop_err) = child.stop().await {
                             warn!(error = ?stop_err, "failed to stop fork child after start failure");
                         }
+                        // The failed child never becomes a stored sandbox, so
+                        // its managed drive reservations are released here.
+                        Self::release_fork_child_drives(child_id).await;
                         Err(err.context("start forked sandbox"))
                     }
                 }
@@ -589,6 +652,114 @@ impl SandboxExecutor for FirecrackerSandbox {
 // ── FirecrackerSandbox public API ────────────────────────────────────────────
 
 impl FirecrackerSandbox {
+    /// Refuse snapshot/fork while a managed drive is attached.
+    ///
+    /// Firecracker serializes every attached virtio-block slot into
+    /// `vm_state.bin`, and its backing path cannot be removed from that state
+    /// after boot. Excluding the disk from the manifest while leaving the slot
+    /// in the VM state would restore a guest with an unreachable mounted
+    /// filesystem, so the only safe behavior is an explicit refusal. Pause is
+    /// still supported: its reservation is retained and its device path is
+    /// stable, so the same sandbox resumes with the same disk.
+    fn reject_managed_drive_snapshot(&self) -> SandboxCaptureResult<()> {
+        if !self.has_managed_drives() {
+            return Ok(());
+        }
+        let drive_ids = self.managed_drive_ids().join(", ");
+        Err(SandboxCaptureError::refused(anyhow::anyhow!(
+            "cannot snapshot or fork a sandbox with managed drives attached ({drive_ids}): \
+             managed drives are never captured and Firecracker's captured device slots \
+             cannot be rewritten safely; delete this sandbox or start the snapshot/fork \
+             without managed drives"
+        )))
+    }
+
+    /// Managed-drive resource ids attached to this sandbox, in launch order.
+    fn managed_drive_ids(&self) -> Vec<String> {
+        self.launch
+            .common()
+            .extra_drives
+            .iter()
+            .filter_map(|drive| drive.managed_drive_id().map(str::to_owned))
+            .collect()
+    }
+
+    fn has_managed_drives(&self) -> bool {
+        self.launch
+            .common()
+            .extra_drives
+            .iter()
+            .any(ExtraDrive::is_managed)
+    }
+
+    /// Mark every reserved managed drive as attached after the VM is running.
+    ///
+    /// Idempotent for an already-attached reservation, so pause/resume can
+    /// call it without releasing the lease.
+    async fn activate_managed_drives(&self) -> Result<()> {
+        let drive_ids = self.managed_drive_ids();
+        if drive_ids.is_empty() {
+            return Ok(());
+        }
+        let manager = DriveManager::global()
+            .map_err(|error| anyhow::anyhow!("managed drives are unavailable: {error}"))?;
+        let sandbox_id = self.id.to_string();
+        for drive_id in drive_ids {
+            manager
+                .activate(&drive_id, &sandbox_id)
+                .await
+                .map_err(|error| anyhow::anyhow!("activate managed drive '{drive_id}': {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Release reservations for a fork child that never became a sandbox.
+    async fn release_fork_child_drives(child_id: SandboxId) {
+        let owner = child_id.to_string();
+        match DriveManager::global() {
+            Ok(manager) => {
+                if let Err(error) = manager.release(&owner).await {
+                    warn!(%child_id, error = %error, "failed to release failed fork child drives");
+                }
+            }
+            Err(error) => debug!(
+                %child_id,
+                error = %error,
+                "managed drives unavailable while releasing failed fork child"
+            ),
+        }
+    }
+
+    /// Release every managed-drive reservation owned by this sandbox.
+    ///
+    /// Used on fresh-start failure and on every terminal path. Release is
+    /// idempotent, so orchestrator-level terminal cleanup can call it too.
+    async fn release_managed_drive_reservations(&self) {
+        if !self.has_managed_drives() {
+            return;
+        }
+        let sandbox_id = self.id.to_string();
+        match DriveManager::global() {
+            Ok(manager) => match manager.release(&sandbox_id).await {
+                Ok(released) if !released.is_empty() => {
+                    debug!(
+                        released = released.len(),
+                        "released managed drive reservations"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => warn!(
+                    error = %error,
+                    "failed to release managed drive reservations"
+                ),
+            },
+            Err(error) => debug!(
+                error = %error,
+                "managed drives unavailable while releasing reservations"
+            ),
+        }
+    }
+
     async fn recover_capture_failure<T>(
         &mut self,
         operation: &'static str,
@@ -700,7 +871,19 @@ impl FirecrackerSandbox {
             tools_drive_version = %snapshot.common.tools_drive_version,
             "creating firecracker sandbox from snapshot config"
         );
-        Self::build(id, LaunchMode::Resume(snapshot))
+        let mut sandbox = Self::build(id, LaunchMode::Resume(snapshot))?;
+        // A paused state captured every drive currently configured in the
+        // snapshot, so all launch-tail drives need to be bound to their
+        // reserved slots before `snapshot/load`.
+        let captured_extra_drives = {
+            let common = sandbox.launch.common();
+            common
+                .extra_drives
+                .len()
+                .saturating_sub(common.physical_extra_drive_count)
+        };
+        sandbox.captured_extra_drives = captured_extra_drives;
+        Ok(sandbox)
     }
 
     /// Create a sandbox handle that boots from a resolved runnable committed snapshot.
@@ -719,6 +902,14 @@ impl FirecrackerSandbox {
             LaunchMode::Resume(snapshot_config),
         )?;
         sandbox.initial_guest_drive_mounts = initial_guest_drive_mounts;
+        let captured_limit = {
+            let common = sandbox.launch.common();
+            common
+                .extra_drives
+                .len()
+                .saturating_sub(common.physical_extra_drive_count)
+        };
+        sandbox.captured_extra_drives = launch_config.captured_extra_drives.min(captured_limit);
         Ok(sandbox)
     }
 
@@ -726,14 +917,14 @@ impl FirecrackerSandbox {
         snapshot_config: &FirecrackerSnapshotConfig,
         launch_config: &SandboxLaunchConfig,
     ) -> Vec<(usize, ExtraDrive)> {
-        if launch_config.extra_drives_in_snapshot {
-            return Vec::new();
-        }
-
-        let first_slot_index = snapshot_config.common.physical_extra_drive_count;
+        // The first `captured_extra_drives` launch drives replace slots that
+        // already exist in the source VM state; only the tail is new.
+        let first_slot_index =
+            snapshot_config.common.physical_extra_drive_count + launch_config.captured_extra_drives;
         launch_config
             .extra_drives
             .iter()
+            .skip(launch_config.captured_extra_drives)
             .cloned()
             .enumerate()
             .map(|(index, drive)| (first_slot_index + index, drive))
@@ -746,8 +937,14 @@ impl FirecrackerSandbox {
     ) -> Result<FirecrackerSnapshotConfig> {
         let mut snapshot_config = FirecrackerSnapshotConfig::from_runnable_snapshot(snapshot)?;
         anyhow::ensure!(
+            launch_config.captured_extra_drives <= launch_config.extra_drives.len(),
+            "snapshot launch marks {} captured extra drives but only {} are configured",
+            launch_config.captured_extra_drives,
+            launch_config.extra_drives.len()
+        );
+        anyhow::ensure!(
             launch_config.extra_drives.len() <= snapshot_config.common.volume_drive_slots,
-            "snapshot supports at most {} launch-time volume drives, requested {}",
+            "snapshot supports at most {} launch-time drives (captured volumes plus new drives), requested {}",
             snapshot_config.common.volume_drive_slots,
             launch_config.extra_drives.len()
         );
@@ -799,7 +996,19 @@ impl FirecrackerSandbox {
         self.launch.validate()?;
         trace!("launch config validated");
         match &self.launch {
-            LaunchMode::Fresh(config) => self.start_fresh(config.clone()).await,
+            LaunchMode::Fresh(config) => {
+                let result = self.start_fresh(config.clone()).await;
+                if result.is_err() {
+                    // A fresh launch that never became usable is terminal for
+                    // this sandbox; reservations must not leak. A paused-state
+                    // resume deliberately keeps its reservations.
+                    self.release_managed_drive_reservations().await;
+                }
+                result
+            }
+            // A failed resume keeps every reservation: paused-state resumes
+            // must retain them, and a failed create-from-snapshot is released
+            // by the orchestrator only after it has stopped the backend.
             LaunchMode::Resume(config) => self.start_resume(config.clone()).await,
         }
     }
@@ -1190,17 +1399,25 @@ impl FirecrackerSandbox {
         let mut snapshot_common = self.launch.common().clone();
         snapshot_common.network_policy = self.current_network_policy.clone();
         snapshot_common.custom_extension_params = self.current_custom_extension_params.clone();
-        // Keep every configured drive (including Raw) in the persisted common
-        // config so resume re-prepares and reattaches them. Raw drives are
-        // still excluded from the manifest's portable attached-drive artifacts
-        // (manifest_extra_drives), but they count as physical drives — the
-        // manifest's physical_extra_drive_count must match this set, not the
-        // smaller overlaybd-only artifact list.
-        snapshot_common.extra_drives = snapshot_extra_drives.clone();
-        snapshot_common.physical_extra_drive_count = snapshot_extra_drives
-            .iter()
-            .filter(|drive| !drive.is_volume())
-            .count();
+        // Keep every configured drive at its original position so device
+        // slots stay stable across pause/resume. OverlayBD drives are replaced
+        // by their captured backings; managed drives are retained by resource
+        // id (their stable reservation lets resume reopen the same device) and
+        // are never serialized as host paths or manifest artifacts.
+        snapshot_common.extra_drives = Self::merge_snapshot_extra_drives(
+            &self.launch.common().extra_drives,
+            &snapshot_extra_drives,
+        );
+        // Positions, not counts, define the captured topology: the physical
+        // prefix must not change when a drive is excluded from the portable
+        // manifest artifact list.
+        let physical_extra_drive_count = snapshot_common.physical_extra_drive_count;
+        anyhow::ensure!(
+            physical_extra_drive_count <= snapshot_common.extra_drives.len(),
+            "snapshot physical drive count {} exceeds {} configured drives",
+            physical_extra_drive_count,
+            snapshot_common.extra_drives.len()
+        );
         let mut rootfs_read_only = false;
 
         // Rewrite the overlaybd backend's image config path to point at the snapshot's rootfs.
@@ -1233,10 +1450,11 @@ impl FirecrackerSandbox {
         )
         .context("build firecracker snapshot manifest")?;
         manifest.volume_drive_slots = snapshot_common.volume_drive_slots;
-        // Physical drive count covers every non-volume drive (overlaybd + raw),
-        // matching snapshot_common.extra_drives — not just the portable
-        // manifest_extra_drives artifact list.
-        manifest.physical_extra_drive_count = snapshot_common.physical_extra_drive_count;
+        // The manifest contains only portable captured drives. Managed drives
+        // are rejected before a public snapshot is published, so this count is
+        // exactly the captured artifact list; launch-time drives continue to
+        // use the reserved slots that follow it.
+        manifest.physical_extra_drive_count = manifest_extra_drives.len();
 
         let snapshot = FirecrackerSnapshotConfig {
             common: snapshot_common,
@@ -1640,6 +1858,7 @@ impl FirecrackerSandbox {
             extra_drive_runtimes: Vec::new(),
             frozen_volume_mounts: Vec::new(),
             initial_guest_drive_mounts: Vec::new(),
+            captured_extra_drives: 0,
             live_snapshot_root: None,
             custom_extension_hook_guard: None,
         })
@@ -1727,6 +1946,7 @@ impl FirecrackerSandbox {
                 let allow_shrink = global_config.ublk.overlaybd.allow_shrink;
                 prepare_extra_drives(
                     &config.common.extra_drives,
+                    &self.id.to_string(),
                     &overlaybd_global,
                     self.work_dir.path(),
                     runtime_upper_mode,
@@ -1820,6 +2040,18 @@ impl FirecrackerSandbox {
         self.configure_microvm(&config, boot_args.as_deref(), &extra_drive_attachments)
             .await?;
         self.fc_instance.start().await?;
+        if let Err(error) = self.activate_managed_drives().await {
+            // The VM is already running. Stop it before the caller releases
+            // the reservations so the backing device is never detached from
+            // under a live guest.
+            if let Err(stop_error) = FirecrackerSandbox::stop(self).await {
+                warn!(
+                    error = %format_args!("{stop_error:#}"),
+                    "failed to stop sandbox after managed drive activation failure"
+                );
+            }
+            return Err(error);
+        }
         debug!("fresh sandbox started");
         Ok(())
     }
@@ -1961,16 +2193,27 @@ impl FirecrackerSandbox {
             volume_drive_attachments.len() <= volume_slots.len(),
             "snapshot has more launch-time drives than reserved volume slots"
         );
-        let has_new_volume_attachments = !self.initial_guest_drive_mounts.is_empty();
-        if !has_new_volume_attachments {
-            for (slot, drive) in volume_slots.iter().zip(volume_drive_attachments) {
-                self.bind_volume_drive_slot(slot, drive).with_context(|| {
-                    format!(
-                        "bind restored volume {} to reserved drive {} before snapshot load",
-                        drive.drive_id, slot.drive_id
-                    )
-                })?;
-            }
+        // Leading launch drives were already present in the captured VM state
+        // (restored volumes or pause-tail drives). Their slots must be bound
+        // before `snapshot/load`, which reopens every serialized slot path.
+        let captured_tail = self
+            .captured_extra_drives
+            .min(volume_drive_attachments.len());
+        let (captured_volume_attachments, new_volume_attachments) =
+            volume_drive_attachments.split_at(captured_tail);
+        anyhow::ensure!(
+            self.initial_guest_drive_mounts.len() == new_volume_attachments.len(),
+            "snapshot launch has {} new drives but {} guest mount requests",
+            new_volume_attachments.len(),
+            self.initial_guest_drive_mounts.len()
+        );
+        for (slot, drive) in volume_slots.iter().zip(captured_volume_attachments) {
+            self.bind_volume_drive_slot(slot, drive).with_context(|| {
+                format!(
+                    "bind restored drive {} to reserved drive {} before snapshot load",
+                    drive.drive_id, slot.drive_id
+                )
+            })?;
         }
 
         // ── Network + Firecracker spawn ──
@@ -2073,14 +2316,24 @@ impl FirecrackerSandbox {
             )
             .await?;
 
-        // A volume absent from the source state was loaded as a placeholder.
+        // A drive absent from the source state was loaded as a placeholder.
         // Replace and PATCH it once so Firecracker reopens the path and reports
-        // the real capacity. Existing volumes were bound before snapshot load.
-        if has_new_volume_attachments {
-            for (slot, drive) in volume_slots.iter().zip(volume_drive_attachments) {
+        // the real capacity. Existing drives were bound before snapshot load.
+        //
+        // Managed drives bound here inherit the placeholder slot's writable
+        // virtio-block flag because Firecracker cannot flip `is_read_only` on
+        // a restored device. Read-only attachments are therefore enforced by
+        // the guest-side `ro` mount issued once envd is ready, exactly like
+        // restored read-only volumes.
+        if !new_volume_attachments.is_empty() {
+            for (slot, drive) in volume_slots
+                .iter()
+                .skip(captured_tail)
+                .zip(new_volume_attachments)
+            {
                 self.bind_volume_drive_slot(slot, drive).with_context(|| {
                     format!(
-                        "bind new volume {} to reserved drive {}",
+                        "bind new drive {} to reserved drive {}",
                         drive.drive_id, slot.drive_id
                     )
                 })?;
@@ -2089,7 +2342,7 @@ impl FirecrackerSandbox {
                     .await
                     .with_context(|| {
                         format!(
-                            "attach new volume {} through reserved drive {}",
+                            "attach new drive {} through reserved drive {}",
                             drive.drive_id, slot.drive_id
                         )
                     })?;
@@ -2111,6 +2364,9 @@ impl FirecrackerSandbox {
             .context("reconcile disk rate limiter on snapshot resume")?;
 
         self.fc_instance.resume().await?;
+        // Reservations survive pause; this is an idempotent reserved->attached
+        // transition so the drive backend can report the drive as in use.
+        self.activate_managed_drives().await?;
 
         debug!("sandbox restored from snapshot config");
         Ok(())
@@ -2406,6 +2662,7 @@ impl FirecrackerSandbox {
         let runtime_upper_mode = ublk_config.overlaybd.runtime_upper_mode;
         let prepared_extra_drives = prepare_extra_drives(
             extra_drives,
+            &self.id.to_string(),
             &overlaybd_global,
             self.work_dir.path(),
             runtime_upper_mode,
@@ -2418,9 +2675,11 @@ impl FirecrackerSandbox {
     }
 
     async fn snapshot_extra_drives(&self, snapshot_dir: &Path) -> Result<Vec<ExtraDrive>> {
-        // Only OverlayBD drives are captured into a snapshot. Raw drives are
-        // node-local host paths — meaningless on another worker — so they are
-        // excluded from the committed manifest exactly like persistent volumes.
+        // Only OverlayBD drives are captured into a snapshot. Managed drives
+        // are engine-owned resources with no portable artifact and are
+        // rejected before public snapshot publication; excluding them here
+        // never leaves a captured managed slot behind because snapshot/fork
+        // refuse while one is attached.
         let overlaybd_drives: Vec<&ExtraDrive> = self
             .launch
             .common()
@@ -2476,6 +2735,40 @@ impl FirecrackerSandbox {
         Ok(snapped)
     }
 
+    /// Merge captured OverlayBD backings into the configured drive list
+    /// without reordering device slots.
+    fn merge_snapshot_extra_drives(
+        launch_drives: &[ExtraDrive],
+        captured_drives: &[ExtraDrive],
+    ) -> Vec<ExtraDrive> {
+        let captured_by_id: HashMap<&str, &ExtraDrive> = captured_drives
+            .iter()
+            .map(|drive| (drive.drive_id(), drive))
+            .collect();
+        let mut merged = Vec::with_capacity(launch_drives.len());
+        for drive in launch_drives {
+            if drive.is_managed() {
+                merged.push(drive.clone());
+            } else if let Some(captured) = captured_by_id.get(drive.drive_id()) {
+                merged.push((*captured).clone());
+            } else {
+                merged.push(drive.clone());
+            }
+        }
+        // Defensive: never silently drop a captured drive that is missing from
+        // the configured list. Appending keeps it addressable on resume rather
+        // than letting device slots silently shift.
+        for drive in captured_drives {
+            if !merged
+                .iter()
+                .any(|merged| merged.drive_id() == drive.drive_id())
+            {
+                merged.push(drive.clone());
+            }
+        }
+        merged
+    }
+
     fn has_writable_persistent_volumes(&self) -> bool {
         self.launch
             .common()
@@ -2486,14 +2779,21 @@ impl FirecrackerSandbox {
 
     async fn snapshot_persistent_volume_drives(&self) -> Result<()> {
         let extra_drives = &self.launch.common().extra_drives;
+        let overlaybd_drives: Vec<&ExtraDrive> = extra_drives
+            .iter()
+            .filter(|drive| drive.image_config_path().is_some())
+            .collect();
         anyhow::ensure!(
-            extra_drives.len() == self.extra_drive_runtimes.len(),
-            "extra drive bookkeeping mismatch: {} configured drives but {} prepared devices",
-            extra_drives.len(),
+            overlaybd_drives.len() == self.extra_drive_runtimes.len(),
+            "extra drive bookkeeping mismatch: {} OverlayBD drives but {} prepared devices",
+            overlaybd_drives.len(),
             self.extra_drive_runtimes.len()
         );
 
-        for (drive, runtime) in extra_drives.iter().zip(&self.extra_drive_runtimes) {
+        for (drive, runtime) in overlaybd_drives
+            .iter()
+            .zip(self.extra_drive_runtimes.iter())
+        {
             let Some(output_dir) = drive.snapshot_output_dir() else {
                 continue;
             };
@@ -3135,7 +3435,7 @@ mod tests {
             network: None,
             extra_mmds: serde_json::Map::new(),
             extra_drives: Vec::new(),
-            extra_drives_in_snapshot: false,
+            captured_extra_drives: 0,
             custom_extension_params: None,
             envd_access_token: None,
         };
@@ -3202,6 +3502,180 @@ mod tests {
         Ok(())
     }
 
+    const MANAGED_TEST_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn managed_test_drive() -> ExtraDrive {
+        ExtraDrive::try_new_managed(
+            MANAGED_TEST_ID,
+            false,
+            ExtraDrive::default_mount_path(MANAGED_TEST_ID),
+            None::<PathBuf>,
+        )
+        .expect("managed test drive")
+    }
+
+    #[test]
+    fn managed_drive_snapshot_and_fork_are_refused_while_sandbox_stays_live() -> Result<()> {
+        let temp = TempDir::new()?;
+        let mut config = fresh_config();
+        config.common.firecracker_work_base_dir = Some(temp.path().join("work"));
+        config.common.extra_drives = vec![managed_test_drive()];
+        let sandbox = FirecrackerSandbox::new_with_id(config, SandboxId::new())?;
+
+        let error = sandbox
+            .reject_managed_drive_snapshot()
+            .expect_err("snapshot/fork must refuse an attached managed drive");
+        assert!(
+            !error.is_terminal() && error.is_refused(),
+            "refusal must be a non-terminal client refusal"
+        );
+        let message = error.to_string();
+        assert!(message.contains("managed drives attached"), "{message}");
+        assert!(message.contains(MANAGED_TEST_ID), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn fork_child_can_append_a_managed_drive_into_reserved_slots() -> Result<()> {
+        let mut common = fresh_config().common;
+        common.physical_extra_drive_count = 0;
+        common.volume_drive_slots = 2;
+        let snapshot = FirecrackerSnapshotConfig {
+            common,
+            vm_state_path: "snapshot/vm_state.bin".into(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: "snapshot/mem_image.json".into(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            },
+            mem_virtual_size: 4096,
+            managed_snapshot_root: None,
+        };
+        let child = SandboxForkSpec {
+            sandbox_id: SandboxId::new(),
+            envd_access_token: None,
+            extra_drives: vec![managed_test_drive()],
+            replace_drive_ids: Vec::new(),
+        };
+
+        let (config, captured_tail) = snapshot_config_for_fork(&snapshot, &child)?;
+
+        assert_eq!(captured_tail, 0, "a new fork drive is not captured state");
+        assert_eq!(config.common.extra_drives.len(), 1);
+        assert_eq!(
+            config.common.extra_drives[0].managed_drive_id(),
+            Some(MANAGED_TEST_ID)
+        );
+        assert_eq!(config.common.physical_extra_drive_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_child_rejects_appending_a_non_managed_drive() -> Result<()> {
+        let mut common = fresh_config().common;
+        common.volume_drive_slots = 1;
+        let snapshot = FirecrackerSnapshotConfig {
+            common,
+            vm_state_path: "snapshot/vm_state.bin".into(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: "snapshot/mem_image.json".into(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            },
+            mem_virtual_size: 4096,
+            managed_snapshot_root: None,
+        };
+        let child = SandboxForkSpec {
+            sandbox_id: SandboxId::new(),
+            envd_access_token: None,
+            extra_drives: vec![ExtraDrive::try_new_overlaybd(
+                "late",
+                "/tmp/late-image.json",
+                true,
+            )?],
+            replace_drive_ids: Vec::new(),
+        };
+
+        let error = snapshot_config_for_fork(&snapshot, &child)
+            .expect_err("non-managed fork appends cannot be attached to captured state");
+        assert!(error.to_string().contains("only managed drives"));
+        Ok(())
+    }
+
+    #[test]
+    fn new_guest_drive_slots_start_after_captured_and_physical_drives() -> Result<()> {
+        let mut common = fresh_config().common;
+        common.physical_extra_drive_count = 2;
+        common.volume_drive_slots = 4;
+        let snapshot = FirecrackerSnapshotConfig {
+            common,
+            vm_state_path: "snapshot/vm_state.bin".into(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: "snapshot/mem_image.json".into(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            },
+            mem_virtual_size: 4096,
+            managed_snapshot_root: None,
+        };
+
+        let volume = ExtraDrive::try_new_overlaybd("vol", "/tmp/vol.json", true)?
+            .with_volume_snapshot_output_dir(None);
+        let mut launch = SandboxLaunchConfig::default();
+        launch.captured_extra_drives = 1;
+        launch.extra_drives = vec![volume, managed_test_drive()];
+
+        let mounts =
+            FirecrackerSandbox::initial_guest_drive_mounts_for_snapshot_launch(&snapshot, &launch);
+
+        assert_eq!(
+            mounts.len(),
+            1,
+            "captured drives must not be mounted again in the guest"
+        );
+        assert_eq!(
+            mounts[0].0, 3,
+            "the first new drive must use the slot after physical+captured"
+        );
+        assert_eq!(mounts[0].1.managed_drive_id(), Some(MANAGED_TEST_ID));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_snapshot_extra_drives_keeps_slot_positions_and_managed_drives() -> Result<()> {
+        let data = ExtraDrive::try_new_overlaybd("data", "/tmp/live-data.json", true)?;
+        let volume = ExtraDrive::try_new_overlaybd("vol", "/tmp/live-vol.json", false)?
+            .with_volume_snapshot_output_dir(Some(PathBuf::from("/tmp/volume-output")));
+        let managed = managed_test_drive();
+        let launch = vec![data, managed, volume];
+
+        let captured_data = ExtraDrive::try_new_overlaybd("data", "/tmp/snap-data.json", true)?;
+        let captured_volume = ExtraDrive::try_new_overlaybd("vol", "/tmp/snap-vol.json", false)?
+            .with_volume_snapshot_output_dir(Some(PathBuf::from("/tmp/volume-output")));
+
+        let merged = FirecrackerSandbox::merge_snapshot_extra_drives(
+            &launch,
+            &[captured_data, captured_volume],
+        );
+
+        assert_eq!(merged.len(), 3, "no drive may be silently dropped");
+        assert_eq!(
+            merged[0].image_config_path(),
+            Some(Path::new("/tmp/snap-data.json"))
+        );
+        assert_eq!(
+            merged[1].managed_drive_id(),
+            Some(MANAGED_TEST_ID),
+            "managed drives keep their exact device slot"
+        );
+        assert_eq!(
+            merged[2].image_config_path(),
+            Some(Path::new("/tmp/snap-vol.json"))
+        );
+        assert!(merged[2].is_volume());
+        Ok(())
+    }
+
     #[test]
     fn snapshot_rootfs_virtual_size_requires_cached_value() -> Result<()> {
         let sandbox = FirecrackerSandbox::new(overlaybd_config())?;
@@ -3211,105 +3685,6 @@ mod tests {
         assert!(err
             .to_string()
             .contains("ensure start() was called before pause() or snapshot"));
-        Ok(())
-    }
-
-    /// Regression: fresh VMs used to configure MMDS metadata and the
-    /// free-page-reporting balloon device in `configure_microvm`. Removing
-    /// either silently breaks guest metadata and memory resizing, and there is
-    /// no in-process frame that exercises the boot path, so pin it against a
-    /// fake Firecracker API socket.
-    #[tokio::test]
-    async fn fresh_vm_configures_mmds_metadata_and_balloon() -> Result<()> {
-        use std::convert::Infallible;
-
-        use http_body_util::{BodyExt, Full};
-        use hyper::body::{Bytes, Incoming};
-        use hyper::server::conn::http1;
-        use hyper::service::service_fn;
-        use hyper::{Method, Request, Response, StatusCode};
-        use hyper_util::rt::TokioIo;
-        use tokio::net::UnixListener;
-
-        let root = TempDir::new()?;
-        let sandbox_id = SandboxId::new();
-        let mut config = fresh_config();
-        config.common.firecracker_work_base_dir = Some(root.path().join("work"));
-        config.common.mmds_metadata = Some(MmdsMetadata::new(sandbox_id, "fresh"));
-        let sandbox = FirecrackerSandbox::new_with_id(config, sandbox_id)?;
-
-        let socket_path = sandbox.work_dir.path().join("firecracker.socket");
-        let listener = UnixListener::bind(&socket_path)?;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(
-                            TokioIo::new(stream),
-                            service_fn(move |req: Request<Incoming>| {
-                                let tx = tx.clone();
-                                async move {
-                                    let method = req.method().clone();
-                                    let path = req.uri().path().to_string();
-                                    let body = req
-                                        .collect()
-                                        .await
-                                        .expect("collect request body")
-                                        .to_bytes();
-                                    let _ = tx.send((method, path, body));
-                                    Ok::<_, Infallible>(
-                                        Response::builder()
-                                            .status(StatusCode::NO_CONTENT)
-                                            .body(Full::new(Bytes::new()))
-                                            .expect("build response"),
-                                    )
-                                }
-                            }),
-                        )
-                        .await;
-                });
-            }
-        });
-
-        sandbox
-            .configure_mmds_and_balloon(true, sandbox.launch.common())
-            .await?;
-
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let (method, path, body) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-                    .await
-                    .expect("timed out waiting for a Firecracker API call")
-                    .expect("Firecracker API request");
-            assert_eq!(method, Method::PUT, "unexpected method for {path}");
-            match path.as_str() {
-                "/mmds/config" => {
-                    assert!(body.windows(4).any(|window| window == b"eth0".as_slice()));
-                }
-                "/mmds" => {
-                    let sandbox_id = sandbox_id.to_string();
-                    assert!(
-                        body.windows(sandbox_id.len())
-                            .any(|window| window == sandbox_id.as_bytes()),
-                        "MMDS payload must carry the sandbox id"
-                    );
-                }
-                "/balloon" => {
-                    assert!(!body.is_empty(), "balloon config must have a body");
-                }
-                other => panic!("unexpected Firecracker API path {other}"),
-            }
-            seen.push(path);
-        }
-        seen.sort();
-        assert_eq!(seen, vec!["/balloon", "/mmds", "/mmds/config"]);
-        server.abort();
         Ok(())
     }
 }

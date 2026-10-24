@@ -57,6 +57,9 @@ enum DeleteProgress {
 /// never completes (e.g. the task holding the state panics without rolling back).
 const WAIT_TRANSITION_TIMEOUT: Duration = Duration::from_secs(60);
 const SANDBOX_EVENT_CHANNEL_CAPACITY: usize = 1024;
+/// How often orphaned managed-drive owners are reconciled against positive
+/// orchestrator liveness knowledge. The first tick runs immediately.
+const MANAGED_DRIVE_OWNER_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 enum ShutdownOutcome {
@@ -111,6 +114,16 @@ pub struct Orchestrator<
     factory: F,
     persister: P,
     sandboxes: RwLock<HashMap<SandboxId, SandboxHandle>>,
+    /// Coordinates managed-drive owner registration (launch/fork startup) with
+    /// owner-liveness reconciliation. Launches/fork take a READ guard, so
+    /// unrelated starts still proceed concurrently. Reconcile takes the WRITE
+    /// guard only long enough to capture a consistent keep-set plus backend
+    /// reservation snapshot; the slow per-drive backend release then runs
+    /// with no guard held, so it never blocks launch/fork/pause/snapshot. A
+    /// stale keep-set still cannot release a reservation that is mid
+    /// registration, because that registration's own READ guard cannot
+    /// coexist with the snapshot's WRITE guard.
+    drive_owner_reconcile: RwLock<()>,
     template_build_ids: RwLock<HashSet<SandboxId>>,
     deletions: Mutex<HashMap<SandboxId, Arc<Mutex<DeleteProgress>>>>,
     proxy_routes: RwLock<ProxyRouteTable>,
@@ -229,6 +242,7 @@ where
             factory,
             persister,
             sandboxes: RwLock::new(HashMap::new()),
+            drive_owner_reconcile: RwLock::new(()),
             template_build_ids: RwLock::new(HashSet::new()),
             deletions: Mutex::new(HashMap::new()),
             proxy_routes: RwLock::new(ProxyRouteTable::default()),
@@ -247,6 +261,19 @@ where
         // Start the auto-evict task.
         let evict_interval = Duration::from_millis(config.auto_evict_interval_ms);
         Self::start_auto_evict_task(Arc::clone(&orchestrator), evict_interval, shutdown_rx);
+
+        // Positive owner-liveness reconcile for managed drives. Without this,
+        // a reservation created just before a process crash has no terminal
+        // path and would stay unavailable forever. The first tick runs after
+        // persisted sandboxes have been restored, and paused records remain in
+        // the keep set because they are recoverable.
+        if ConfigManager::global_config().drive.enabled() {
+            Self::start_managed_drive_owner_reconcile_task(
+                Arc::clone(&orchestrator),
+                MANAGED_DRIVE_OWNER_RECONCILE_INTERVAL,
+                orchestrator.shutdown_tx.subscribe(),
+            );
+        }
 
         // Reconcile durable paused protection, then start maintenance (fail-closed).
         let gc = app_config.image.cache.gc_schedule();
@@ -358,6 +385,152 @@ where
         }
     }
 
+    /// Release every managed-drive reservation owned by a terminal sandbox.
+    ///
+    /// Called exactly once per terminal path (delete, timeout-evict-to-delete,
+    /// failed create, terminal pause/fork/snapshot failure). Paused sandboxes
+    /// deliberately keep their reservations, and `release` is idempotent so a
+    /// retried cleanup cannot double-release.
+    async fn release_managed_drives(&self, sandbox_id: SandboxId) {
+        let owner = sandbox_id.to_string();
+        match crate::drive::DriveManager::global() {
+            Ok(manager) => match manager.release(&owner).await {
+                Ok(released) if !released.is_empty() => {
+                    debug!(
+                        %sandbox_id,
+                        released = released.len(),
+                        "released managed drive reservations"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => warn!(
+                    %sandbox_id,
+                    error = %error,
+                    "failed to release managed drive reservations"
+                ),
+            },
+            Err(error) => debug!(
+                %sandbox_id,
+                error = %error,
+                "managed drives unavailable during terminal sandbox cleanup"
+            ),
+        }
+    }
+
+    /// Positive owner set passed to the drive backend: live handles plus
+    /// recoverable paused records. Never a broad "all stored IDs" set, which
+    /// would keep crash-orphaned reservations forever.
+    async fn managed_drive_owner_keep_set(&self) -> Result<HashSet<String>> {
+        let live_ids: HashSet<SandboxId> = {
+            let sandboxes = self.sandboxes.read().await;
+            sandboxes.keys().copied().collect()
+        };
+        let mut keep = HashSet::with_capacity(live_ids.len());
+        for id in &live_ids {
+            keep.insert(id.to_string());
+        }
+        for metadata in self.store.list().await? {
+            if managed_drive_owner_is_retained(&metadata, &live_ids) {
+                keep.insert(metadata.id.to_string());
+            }
+        }
+        Ok(keep)
+    }
+
+    /// Release managed drives whose owner is proven missing or terminal.
+    ///
+    /// Safe to run periodically: the backend only releases owners absent from
+    /// the positive set, detaches before publishing Ready, and reports live-VM
+    /// detach failures instead of forcing them.
+    async fn reconcile_managed_drive_owners(&self) {
+        if !ConfigManager::global_config().drive.enabled() {
+            return;
+        }
+        let manager = match crate::drive::DriveManager::global() {
+            Ok(manager) => manager,
+            Err(error) => {
+                debug!(
+                    error = %error,
+                    "managed drives unavailable; skipping owner reconcile"
+                );
+                return;
+            }
+        };
+        // The write guard is held only long enough to capture a single
+        // consistent instant: the keep set plus the backend's reservation
+        // snapshot. Launch/fork/pause/snapshot each hold a *read* guard
+        // around their own reserve-then-register sequence, so while this
+        // write guard is held no new reservation can finish registering and
+        // none can be mid-registration; the snapshot taken here therefore
+        // cannot miss a soon-to-be-live owner, making a stale-snapshot race
+        // impossible. The slow per-drive release work below then runs with
+        // no lock held at all, so it never blocks launch/fork/pause/
+        // snapshot while it waits on engine detach calls.
+        let (keep, snapshot) = {
+            let _drive_owner_guard = self.drive_owner_reconcile.write().await;
+            let keep = match self.managed_drive_owner_keep_set().await {
+                Ok(keep) => keep,
+                Err(error) => {
+                    warn!(error = %error, "failed to compute managed drive owner keep set");
+                    return;
+                }
+            };
+            let snapshot = match manager.reservation_snapshot().await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    warn!(error = %error, "failed to snapshot managed drive reservations");
+                    return;
+                }
+            };
+            (keep, snapshot)
+        };
+        match manager.reconcile_owners_from(&snapshot, &keep).await {
+            Ok(report) if report.failed.is_empty() => debug!(
+                checked = report.checked,
+                released = report.repaired.len(),
+                orphaned_ephemeral = report.orphaned_ephemeral.len(),
+                "reconciled managed drive owners"
+            ),
+            Ok(report) => warn!(
+                checked = report.checked,
+                failed = report.failed.len(),
+                "managed drive owner reconcile left unreleased drives"
+            ),
+            Err(error) => warn!(error = %error, "managed drive owner reconcile failed"),
+        }
+    }
+
+    fn start_managed_drive_owner_reconcile_task(
+        this: Arc<Self>,
+        interval: Duration,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
+            warn!("managed drive owner reconcile task not started: no Tokio runtime available");
+            return;
+        };
+        let this = Arc::downgrade(&this);
+        runtime_handle.spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let Some(this) = this.upgrade() else {
+                            break;
+                        };
+                        this.reconcile_managed_drive_owners().await;
+                    }
+                }
+            }
+        });
+    }
+
     /// Snapshot the running set's local runtime artifacts for maintenance.
     async fn collect_running_artifacts(&self) -> Vec<(SandboxId, RuntimeArtifactSet)> {
         let handles = {
@@ -462,7 +635,7 @@ where
             secure,
             volume_mounts,
             extra_drives: launch_extra_drives,
-            extra_drives_in_snapshot,
+            captured_extra_drives,
         } = request;
         let envd_access_token = secure.then(|| self.access_tokens.generate(sandbox_id));
         info!(timeout = ?timeout, "creating sandbox");
@@ -501,7 +674,7 @@ where
                     custom_extension_params: effective_custom_extension_params.clone(),
                     envd_access_token: envd_access_token.clone(),
                     extra_drives: launch_extra_drives.clone(),
-                    extra_drives_in_snapshot,
+                    captured_extra_drives,
                 };
 
                 let transitional_metadata = SandboxMetadata {
@@ -543,6 +716,12 @@ where
                 extra_boot_args,
                 image_configs,
             } => {
+                if captured_extra_drives != 0 {
+                    self.counters.record_create_fail(1);
+                    return Err(OrchestratorError::InternalError(
+                        "a fresh image launch cannot mark extra drives as captured".to_string(),
+                    ));
+                }
                 let context = *context;
                 extra_drives.extend(launch_extra_drives);
                 let resources = resources.unwrap_or_else(default_fresh_sandbox_resources);
@@ -560,7 +739,7 @@ where
                     custom_extension_params: custom_extension_params.clone(),
                     envd_access_token,
                     extra_drives: Vec::new(),
-                    extra_drives_in_snapshot: false,
+                    captured_extra_drives: 0,
                 };
                 let build_spec = FreshSandboxBuildSpec {
                     image_config_path: overlaybd_config_path,
@@ -670,6 +849,10 @@ where
         child_specs: Vec<SandboxForkChildSpec>,
         new_timeout: NewTimeout,
     ) -> Result<Vec<SandboxForkOutcome>> {
+        // Fork children reserve managed drives inside `backend.fork()` before
+        // their handles exist. Hold registration for the entire operation so
+        // owner reconciliation cannot see a pre-registration gap.
+        let _drive_owner_guard = self.drive_owner_reconcile.read().await;
         self.ensure_accepting_lifecycle_operations()?;
 
         let count = u32::try_from(child_specs.len())
@@ -745,6 +928,7 @@ where
                         sandbox.stop().await
                     };
                     self.finalize_terminal_volumes(&source_metadata).await;
+                    self.release_managed_drives(source_sandbox_id).await;
                     self.store.remove(&source_sandbox_id).await?;
                 } else {
                     let _ = self
@@ -849,8 +1033,18 @@ where
     }
 
     async fn stop_failed_fork(mut backend: Box<dyn SandboxBackend>, sandbox_id: SandboxId) {
+        // Stop the VM first: releasing ownership before the guest device is
+        // closed would let another sandbox reserve the same backing device
+        // while the failed child still holds it open.
         if let Err(err) = backend.stop().await {
             warn!(%sandbox_id, error = ?err, "failed to stop unsuccessful fork");
+        }
+        // The child never became a stored sandbox, so its reservations are
+        // released here after its backend is stopped.
+        if let Ok(manager) = crate::drive::DriveManager::global() {
+            if let Err(error) = manager.release(&sandbox_id.to_string()).await {
+                warn!(%sandbox_id, error = %error, "failed to release failed fork child drives");
+            }
         }
     }
 
@@ -1295,6 +1489,7 @@ where
                     }
                     manager.replace_owner_for(&owner, None, &volume_ids).await?;
                 }
+                self.release_managed_drives(sandbox_id).await;
                 self.remove_deleted_sandbox(sandbox_id).await?;
                 *progress = DeleteProgress::Done;
             }
@@ -1340,6 +1535,7 @@ where
         {
             warn!(error = ?err, "failed to delete persisted sandbox state");
         }
+        self.release_managed_drives(sandbox_id).await;
         self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
             .await;
         self.deletions.lock().await.remove(&sandbox_id);
@@ -1384,6 +1580,10 @@ where
     pub async fn pause_sandbox(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("pause", sandbox_id, async move {
+            // Keep the owner registered from Pausing through paused-state
+            // persistence (or terminal rollback). Reconcile must not see the
+            // detached handle before the Paused record exists.
+            let _drive_owner_guard = this.drive_owner_reconcile.read().await;
             this.pause_sandbox_inner(sandbox_id).await
         })
         .await
@@ -1485,6 +1685,7 @@ where
             if let Some(metadata) = self.store.get(&sandbox_id).await? {
                 self.finalize_terminal_volumes(&metadata).await;
             }
+            self.release_managed_drives(sandbox_id).await;
             self.store.remove(&sandbox_id).await?;
             return Err(OrchestratorError::SandboxNotFound(sandbox_id));
         };
@@ -1515,6 +1716,7 @@ where
                     if let Some(metadata) = self.store.get(&sandbox_id).await? {
                         self.finalize_terminal_volumes(&metadata).await;
                     }
+                    self.release_managed_drives(sandbox_id).await;
                     self.store.remove(&sandbox_id).await?;
                 } else {
                     self.sandboxes.write().await.insert(sandbox_id, handle);
@@ -1575,6 +1777,7 @@ where
                 if let Ok(Some(metadata)) = self.store.get(&sandbox_id).await {
                     self.finalize_terminal_volumes(&metadata).await;
                 }
+                self.release_managed_drives(sandbox_id).await;
                 if let Err(error) = self.store.remove(&sandbox_id).await {
                     warn!(error = ?error, "failed to remove sandbox after pause failure");
                 }
@@ -1762,7 +1965,8 @@ where
     ) -> Result<SnapshotCaptureResult> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("snapshot", sandbox_id, async move {
-            this.capture_snapshot_inner(sandbox_id).await
+            let _drive_owner_guard = this.drive_owner_reconcile.read().await;
+            Arc::clone(&this).capture_snapshot_inner(sandbox_id).await
         })
         .await
     }
@@ -1798,6 +2002,7 @@ where
         if let Some(metadata) = self.store.get(&sandbox_id).await? {
             self.finalize_terminal_volumes(&metadata).await;
         }
+        self.release_managed_drives(sandbox_id).await;
         self.store.remove(&sandbox_id).await?;
         Err(OrchestratorError::SandboxNotFound(sandbox_id))
     }
@@ -1822,6 +2027,7 @@ where
             if let Some(metadata) = self.store.get(&sandbox_id).await? {
                 self.finalize_terminal_volumes(&metadata).await;
             }
+            self.release_managed_drives(sandbox_id).await;
             self.store.remove(&sandbox_id).await?;
         } else {
             let _ = self
@@ -1856,7 +2062,10 @@ where
     pub async fn snapshot_volume_mounts(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("snapshot_volumes", sandbox_id, async move {
-            this.snapshot_volume_mounts_inner(sandbox_id).await
+            let _drive_owner_guard = this.drive_owner_reconcile.read().await;
+            Arc::clone(&this)
+                .snapshot_volume_mounts_inner(sandbox_id)
+                .await
         })
         .await
     }
@@ -2278,7 +2487,10 @@ where
                 .await
             {
                 Ok(true) => match metadata.timeout_action {
-                    SandboxTimeoutAction::Pause => self.pause_sandbox_impl(metadata.id).await,
+                    SandboxTimeoutAction::Pause => {
+                        let _drive_owner_guard = self.drive_owner_reconcile.read().await;
+                        self.pause_sandbox_impl(metadata.id).await
+                    }
                     SandboxTimeoutAction::Delete => {
                         self.delete_sandbox_impl(metadata.id, SandboxState::Running, &mut progress)
                             .await
@@ -2387,6 +2599,11 @@ where
 
     #[tracing::instrument(skip(self, plan))]
     async fn launch_sandbox(self: &Arc<Self>, plan: LaunchPlan) -> Result<SandboxMetadata> {
+        // Cover the whole launch, from the first possible drive reservation
+        // through handle publication and every failure rollback. A periodic
+        // owner reconcile waits here, so it can neither release an in-flight
+        // reservation nor use a keep-set snapshot taken before registration.
+        let _drive_owner_guard = self.drive_owner_reconcile.read().await;
         self.ensure_accepting_lifecycle_operations()?;
 
         let sandbox_id = plan.sandbox_id();
@@ -2627,6 +2844,7 @@ where
             .await;
         match plan {
             LaunchPlan::Create(_) => {
+                self.release_managed_drives(plan.sandbox_id()).await;
                 if let Err(err) = self.store.remove(&plan.sandbox_id()).await {
                     warn!(error = %format_args!("{err:#}"), "failed to remove sandbox metadata during launch rollback");
                 }
@@ -2808,6 +3026,7 @@ where
                         let result = if metadata.template_builder {
                             self.delete_sandbox_inner(sandbox_id).await
                         } else {
+                            let _drive_owner_guard = self.drive_owner_reconcile.read().await;
                             self.pause_sandbox_inner(sandbox_id).await
                         };
                         if let Err(err) = result {
@@ -2878,6 +3097,24 @@ where
 
         Ok(())
     }
+}
+
+/// Whether a persisted sandbox still positively owns a managed drive.
+///
+/// Liveness is proven by an in-process backend handle. Paused state is
+/// recoverable, so its reservation is retained. Everything else (notably a
+/// `Running` record left by a crashed process, a `Killing` record whose
+/// delete never completed, or a record removed as terminal) is not a live
+/// owner. The drive backend detaches before publishing Ready, so attempting
+/// release for an actually-still-running orphan VM fails EBUSY and keeps
+/// the reservation.
+fn managed_drive_owner_is_retained(
+    metadata: &SandboxMetadata,
+    live_ids: &HashSet<SandboxId>,
+) -> bool {
+    live_ids.contains(&metadata.id)
+        || metadata.state == SandboxState::Paused
+        || (metadata.state == SandboxState::Resuming && metadata.paused_state.is_some())
 }
 
 fn persisted_sandboxes_require_managed_seed(persisted: &[SandboxMetadata]) -> bool {

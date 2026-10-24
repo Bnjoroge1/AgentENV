@@ -29,10 +29,11 @@ pub struct CreateSandboxRequest {
     pub source: SandboxLaunchSource,
     /// Launch-time drives that are not part of the source snapshot.
     pub extra_drives: Vec<crate::sandbox::ExtraDrive>,
-    /// Whether `extra_drives` already occupy reserved slots in the source
-    /// Firecracker state. Restored volume snapshots can be bound before load;
-    /// newly requested volumes must replace placeholders after load.
-    pub extra_drives_in_snapshot: bool,
+    /// Number of leading `extra_drives` that already occupy reserved slots in
+    /// the source Firecracker state. Restored volumes can be bound before
+    /// snapshot load; every drive after this prefix must replace a placeholder
+    /// after load and be mounted in the guest.
+    pub captured_extra_drives: usize,
     pub timeout: Option<Duration>,
     pub timeout_action: super::SandboxTimeoutAction,
     pub auto_resume: bool,

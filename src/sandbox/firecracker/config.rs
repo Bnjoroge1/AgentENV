@@ -667,10 +667,16 @@ fn validate_overlaybd_extra_drive(
                 );
             }
         }
-        ExtraDrive::Raw { host_path, .. } => {
-            if !host_path.exists() {
-                anyhow::bail!("raw drive host_path not found at {}", host_path.display());
-            }
+        ExtraDrive::Managed {
+            drive_id,
+            fc_drive_id,
+            ..
+        } => {
+            // Persisted paused state is untrusted: the Firecracker device id
+            // must be exactly the deterministic derivation of the resource
+            // UUID. The backing device is resolved later by the drive backend;
+            // no host path is ever accepted from configuration.
+            crate::sandbox::validate_managed_drive_ids(drive_id, fc_drive_id)?;
         }
     }
 
@@ -998,5 +1004,55 @@ mod tests {
         assert!(err
             .to_string()
             .contains(&format!("uses virtualization mode '{snapshot_mode}'")));
+    }
+    #[test]
+    fn managed_extra_drive_requires_a_consistent_firecracker_id() {
+        let drive_id = "00000000-0000-4000-8000-000000000001";
+        let valid = ExtraDrive::try_new_managed(
+            drive_id,
+            false,
+            ExtraDrive::default_mount_path(drive_id),
+            None::<PathBuf>,
+        )
+        .expect("managed drive");
+        validate_overlaybd_extra_drive_set(std::slice::from_ref(&valid))
+            .expect("a canonical managed drive must validate");
+
+        let forged = ExtraDrive::Managed {
+            drive_id: drive_id.to_string(),
+            fc_drive_id: "managed_other".to_string(),
+            read_only: false,
+            mount_path: PathBuf::from("/mnt/forged"),
+            sub_path: None,
+        };
+        let error = validate_overlaybd_extra_drive_set(&[forged])
+            .expect_err("a forged Firecracker id must be rejected");
+        assert!(error.to_string().contains("inconsistent"));
+    }
+
+    #[test]
+    fn managed_extra_drive_overlapping_mount_is_rejected() {
+        let drive_id = "00000000-0000-4000-8000-000000000001";
+        let managed = ExtraDrive::try_new_managed(
+            drive_id,
+            true,
+            ExtraDrive::default_mount_path(drive_id),
+            None::<PathBuf>,
+        )
+        .expect("managed drive");
+        let overlapping = ExtraDrive::try_new_overlaybd_with_mount_path(
+            "data",
+            "/tmp/data.json",
+            true,
+            format!("/mnt/{drive_id}/nested"),
+            None::<PathBuf>,
+        )
+        .expect("overlaybd drive");
+
+        let error = validate_overlaybd_extra_drive_set(&[managed, overlapping])
+            .expect_err("overlapping mount paths must be rejected");
+        assert!(error
+            .to_string()
+            .contains("overlapping extra drive mount path"));
     }
 }

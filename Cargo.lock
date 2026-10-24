@@ -96,6 +96,7 @@ dependencies = [
 name = "agentenv"
 version = "0.2.1"
 dependencies = [
+ "aes-gcm",
  "agentenv-observability",
  "agentenv_http_server",
  "anyhow",
@@ -171,6 +172,7 @@ dependencies = [
  "uvm-ublk-daemon",
  "warm-pool",
  "which 8.0.2",
+ "zeroize",
 ]
 
 [[package]]

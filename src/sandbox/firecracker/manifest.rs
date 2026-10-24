@@ -123,6 +123,13 @@ impl FirecrackerSnapshotManifest {
         new.attached_drives = extra_drives
             .iter()
             .map(|drive| {
+                // Managed drives are engine-owned resources, not snapshot
+                // artifacts. Refusing here is deliberate: silently dropping a
+                // drive that Firecracker still captured in `vm_state.bin`
+                // leaves the restored VM with an unreachable device slot.
+                if let Some(managed_id) = drive.managed_drive_id() {
+                    bail!("managed drive '{managed_id}' cannot be captured in a snapshot manifest");
+                }
                 let virtual_size = drive.virtual_size().ok_or_else(|| {
                     anyhow::anyhow!(
                         "snapshot attached drive '{}' virtual size must be known",
@@ -143,7 +150,12 @@ impl FirecrackerSnapshotManifest {
                     virtual_size,
                     image_config_path: drive
                         .image_config_path()
-                        .expect("only overlaybd drives are written to a snapshot manifest")
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "snapshot attached drive '{}' has no image config",
+                                drive.drive_id()
+                            )
+                        })?
                         .to_path_buf(),
                 })
             })

@@ -1,0 +1,57 @@
+# Reference only: the harness generates an exact per-run config at
+# state/<RUN_ID>-<profile>/config.toml (see scripts/lib.sh::write_config).
+# Paths, pool name, limits, and ports are substituted from the run environment.
+# Do not point a live aenv/preloop service at this file.
+
+home_path = "$AENV_HOME"
+runtime_path = "$AENV_RUNTIME"
+deps_path = "$AENV_HOME/../deps"
+virtualization_mode = "kvm"
+
+[firecracker]
+cpu_affinity = "0-7"
+
+[drive]
+enabled = true
+thin_pool = "aenv-e2e-<run-id>"
+max_size_mb = 2048
+max_total_size_mb = 16384
+max_drives = 32
+max_drives_per_sandbox = 3
+data_usage_limit_percent = 90
+metadata_usage_limit_percent = 80
+metadata_reserve_blocks = 16
+minimum_free_bytes = 1073741824
+state_dir = "$AENV_HOME/drives"
+
+[orchestrator]
+default_sandbox_timeout_secs = 600
+auto_evict_interval_ms = 1000
+
+[snapshot]
+p2p_enabled = false
+
+[observability]
+enabled = false
+
+[sandbox_proxy]
+domains = []
+
+[pool]
+low_watermark = 0
+high_watermark = 0
+
+[pool.network]
+maintenance_enabled = false
+
+[pool.block]
+enabled = false
+startup_prewarm = false
+
+[pool.firecracker]
+enabled = false
+startup_prewarm = false
+
+[ublk]
+daemon_binary_path = "$AENV_HOME/../build/uvm-ublk-daemon"
+daemon_metrics_listen_addr = ""

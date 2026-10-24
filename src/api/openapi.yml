@@ -105,6 +105,13 @@ components:
       required: true
       schema:
         type: string
+    driveID:
+      name: driveID
+      in: path
+      required: true
+      schema:
+        type: string
+        description: Managed drive UUID
 
   headers:
     XNextToken:
@@ -152,6 +159,12 @@ components:
             $ref: "#/components/schemas/Error"
     "500":
       description: Server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    "503":
+      description: Managed drives are not available on this node
       content:
         application/json:
           schema:
@@ -249,27 +262,27 @@ components:
       type: object
       description: >
         Source for a sandbox attached drive. Exactly one of `image` or
-        `hostPath` must be provided.
+        `driveID` must be provided. `driveID` references a managed drive
+        created through POST /drives and is attached exclusively for the
+        lifetime of the sandbox; `image` keeps the pre-existing OverlayBD
+        image-drive behavior.
       properties:
         image:
           type: string
           description: OCI image reference to resolve into an OverlayBD drive.
-        hostPath:
+        driveID:
           type: string
           description: >
-            Absolute path to a file or block device on the host, attached
-            directly to Firecracker bypassing OverlayBD/ublk. Node-local: the
-            path is meaningful only on the worker running the sandbox and is
-            excluded from snapshot manifests.
-
-            This is an operator-only escape hatch, not a per-job isolation
-            mechanism: AgentENV does not copy the backing file, does not own
-            its lifecycle, and does not prevent another caller from naming the
-            same path. Raw drives are rejected unless the server sets
-            `firecracker.rawDriveRoot` (`AENV_FIRECRACKER_RAW_DRIVE_ROOT`) and
-            the path's canonical form is strictly inside that root; the target
-            must be a regular file or block device. The caller is responsible
-            for creating, cleaning up, and exclusively owning the backing file.
+            UUID of a managed drive created through POST /drives. The drive is
+            reserved during sandbox start and released when the sandbox is
+            deleted, times out, or fails to start. Attachment is exclusive.
+      oneOf:
+        - required: [image]
+          not:
+            required: [driveID]
+        - required: [driveID]
+          not:
+            required: [image]
 
     AttachedDrive:
       type: object
@@ -279,15 +292,28 @@ components:
       description: >
         Block drive to attach when starting a sandbox. Attached drives are
         sandbox launch inputs; if the sandbox is later snapshotted, the current
-        drive state is captured into the resulting snapshot.
+        drive state is captured into the resulting snapshot. Managed drives
+        (`source.driveID`) are host devices owned by AgentENV: they are never
+        captured into or inherited by a snapshot, and their guest state is
+        preserved only while the drive record remains attached to a paused or
+        running sandbox.
       properties:
         driveID:
           type: string
-          description: Identifier used for the attached Firecracker drive. Must be non-empty, unique per sandbox, and must not contain "/".
+          description: >
+            Identifier used for the attached Firecracker drive. Must be
+            non-empty, unique per sandbox, and must not contain "/". For a
+            managed source (`source.driveID`), this must equal the managed
+            drive UUID.
         readOnly:
           type: boolean
           default: true
-          description: Whether the attached drive should be mounted read-only. Defaults to true.
+          description: >
+            Whether the attached drive should be mounted read-only. Defaults to
+            true. Read-only managed attachments require an encrypted drive:
+            AgentENV enforces read-only on the host through LUKS `--readonly`,
+            so an unencrypted drive with `readOnly: true` is rejected with 400
+            rather than mounted writable.
         mountPath:
           type: string
           description: >
@@ -305,16 +331,12 @@ components:
             not be empty, must not contain `..`, spaces, commas, or
             colons, and must not start with `/`.
         diskSizeMB:
-          $ref: "#/components/schemas/DiskSizeMB"
-        cacheType:
-          type: string
-          enum: [Unsafe, Writeback]
+          allOf:
+            - $ref: "#/components/schemas/DiskSizeMB"
           description: >
-            Firecracker cache policy for a `hostPath` (raw) drive. Defaults to
-            `Unsafe` (no host flush propagation) — correct for a disposable job
-            disk. Use `Writeback` when the drive must survive a host crash.
-            Ignored for `image` (OverlayBD) drives, which run under the daemon's
-            own policy.
+            Optional target virtual size for an `image` (OverlayBD) source.
+            Rejected with 400 for managed drives: their size is chosen by
+            POST /drives and cannot be resized at attach time.
         source:
           $ref: "#/components/schemas/AttachedDriveSource"
 
@@ -624,7 +646,7 @@ components:
         attachedDrives:
           allOf:
             - $ref: "#/components/schemas/AttachedDrives"
-          description: Additional attached drives for this snapshot-launched sandbox. These are merged with any drives captured in the snapshot, letting each fork attach its own host-local disk (e.g. a per-job raw or dm-thin volume) instead of sharing the snapshot's baked-in drive path.
+          description: Additional attached drives for this snapshot-launched sandbox. These are merged with any drives captured in the snapshot. Managed drives referenced by `source.driveID` are attached for this fork only and are never inherited from the snapshot.
 
     NewSandboxV2:
       description: >-
@@ -732,7 +754,12 @@ components:
         attachedDrives:
           allOf:
             - $ref: "#/components/schemas/AttachedDrives"
-          description: Attached drives for the cold-start sandbox. If the sandbox is later snapshotted, current drive state is captured into the snapshot.
+          description: >
+            Attached drives for the cold-start sandbox. OCI image drives
+            (`source.image`) keep their existing snapshot-capture behavior.
+            Managed drives (`source.driveID`) are host devices outside the
+            snapshot: they are never captured or inherited, and they remain
+            owned by this sandbox until it is deleted or times out.
         extraBootArgs:
           type: string
           description: Additional kernel command-line arguments appended to the Firecracker boot args for this cold-start sandbox. Arguments are whitespace-separated and may contain only 0-9, a-z, A-Z, underscore, hyphen, dot, slash, plus, or equals sign, so base64 values are allowed. The server also applies the firecracker.allowed_extra_boot_args_prefixes allowlist; non-matching or invalid arguments are silently ignored.
@@ -806,6 +833,15 @@ components:
             snapshot, so the snapshot is captured once regardless of count.
             Each fork succeeds or fails independently; the outcome of each is
             reported in its entry of the response list.
+        attachedDrives:
+          allOf:
+            - $ref: "#/components/schemas/AttachedDrives"
+          description: >-
+            Managed drives to attach to the fork. Uses the same schema and
+            validation as sandbox start. Drives are exclusive, so at most one
+            fork may be requested (`count` must be 1) when this field is set;
+            other counts return 400. The source sandbox must not already have
+            managed drives attached when it is captured as the fork golden.
 
     SandboxForkResult:
       type: object
@@ -1422,6 +1458,85 @@ components:
           type: string
           description: Error
 
+    DriveFilesystem:
+      type: string
+      enum: [ext4, none]
+      description: >
+        Filesystem prepared inside a new managed drive. `ext4` formats an
+        ext4 filesystem when the drive is created; `none` leaves the raw block
+        device unformatted.
+
+    DriveState:
+      type: string
+      enum: [creating, ready, reserved, attached, deleting, failed]
+      description: >
+        Lifecycle state of a managed drive. `reserved` and `attached` mean the
+        drive is owned by a sandbox and cannot be deleted; `failed` records a
+        drive whose create or delete operation did not complete.
+
+    NewDrive:
+      type: object
+      required:
+        - sizeMB
+      properties:
+        sizeMB:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Drive size in MiB, fixed at creation.
+        encrypted:
+          type: boolean
+          default: true
+          description: >
+            Must be true. Managed drives always use LUKS2 with a per-drive key
+            wrapped by the node master key, because the LUKS header UUID is the
+            verifiable on-device identity used to reject stale or foreign
+            volumes. Setting false returns 400; there is no operator override.
+        filesystem:
+          allOf:
+            - $ref: "#/components/schemas/DriveFilesystem"
+          description: Filesystem to format at creation. Defaults to `ext4`.
+        ephemeral:
+          type: boolean
+          default: false
+          description: >
+            Delete the drive automatically when the owning sandbox is deleted,
+            times out, or fails to start. Defaults to false (persistent).
+
+    Drive:
+      type: object
+      required:
+        - driveID
+        - sizeMB
+        - encrypted
+        - filesystem
+        - ephemeral
+        - state
+        - createdAt
+      properties:
+        driveID:
+          type: string
+          description: Managed drive UUID.
+        sizeMB:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Drive size in MiB.
+        encrypted:
+          type: boolean
+          description: Always true for managed drives (LUKS2 at rest).
+        filesystem:
+          $ref: "#/components/schemas/DriveFilesystem"
+        ephemeral:
+          type: boolean
+          description: Whether the drive is deleted with its owning sandbox.
+        state:
+          $ref: "#/components/schemas/DriveState"
+        createdAt:
+          type: string
+          format: date-time
+          description: Time when the drive record was created.
+
     Volume:
       type: object
       properties:
@@ -1484,6 +1599,7 @@ tags:
   - name: sandboxes
   - name: snapshots
   - name: volumes
+  - name: drives
 
 paths:
   /health:
@@ -1567,8 +1683,12 @@ paths:
           $ref: "#/components/responses/401"
         "400":
           $ref: "#/components/responses/400"
+        "404":
+          $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "503":
+          $ref: "#/components/responses/503"
         "500":
           $ref: "#/components/responses/500"
 
@@ -1608,8 +1728,12 @@ paths:
           $ref: "#/components/responses/401"
         "400":
           $ref: "#/components/responses/400"
+        "404":
+          $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "503":
+          $ref: "#/components/responses/503"
         "500":
           $ref: "#/components/responses/500"
 
@@ -1955,6 +2079,8 @@ paths:
           $ref: "#/components/responses/404"
         "401":
           $ref: "#/components/responses/401"
+        "503":
+          $ref: "#/components/responses/503"
         "500":
           $ref: "#/components/responses/500"
 
@@ -2750,5 +2876,114 @@ paths:
           $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /drives:
+    get:
+      summary: List managed drives
+      description: List managed drives owned by this node.
+      tags: [drives]
+      security:
+        - ApiKeyAuth: []
+      responses:
+        "200":
+          description: Successfully listed managed drives
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Drive"
+        "401":
+          $ref: "#/components/responses/401"
+        "503":
+          $ref: "#/components/responses/503"
+        "500":
+          $ref: "#/components/responses/500"
+
+    post:
+      summary: Create a managed drive
+      description: >
+        Allocate a managed drive from the node's dm-thin pool. Size is fixed at
+        creation; sandboxes attach the returned drive ID instead of naming a
+        host path.
+      tags: [drives]
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewDrive"
+      responses:
+        "201":
+          description: The drive was created successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Drive"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "409":
+          $ref: "#/components/responses/409"
+        "503":
+          $ref: "#/components/responses/503"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /drives/{driveID}:
+    get:
+      summary: Get a managed drive
+      description: Get a managed drive by ID.
+      tags: [drives]
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/driveID"
+      responses:
+        "200":
+          description: Successfully retrieved the managed drive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Drive"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "503":
+          $ref: "#/components/responses/503"
+        "500":
+          $ref: "#/components/responses/500"
+
+    delete:
+      summary: Delete a managed drive
+      description: >
+        Delete a managed drive and release its thin-pool device. Deleting a
+        drive that is reserved by or attached to a sandbox returns 409.
+      tags: [drives]
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/driveID"
+      responses:
+        "204":
+          description: Successfully deleted the managed drive
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "503":
+          $ref: "#/components/responses/503"
         "500":
           $ref: "#/components/responses/500"

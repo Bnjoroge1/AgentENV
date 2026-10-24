@@ -63,11 +63,13 @@ RUN export DEBIAN_FRONTEND=noninteractive \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        cryptsetup-bin \
         curl \
         e2fsprogs \
         iproute2 \
         iptables \
         jq \
+        lvm2 \
         sudo \
         umoci \
         zstd \

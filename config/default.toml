@@ -199,6 +199,32 @@ max_size_mb = 262144
 # Maximum number of persistent volumes a sandbox may mount.
 max_volume_count = 4
 
+[drive]
+# Managed scratch drives are disabled by default. Enabling them requires an
+# existing dm-thin pool plus DAC access to /dev/mapper/control for the service
+# user; see docs/src/concepts/drives/index.md. There is no sparse-file or
+# plaintext fallback.
+# enabled = true
+# Existing dm-thin pool name (for example "aenv-drives").
+# thin_pool = "aenv-drives"
+# Maximum single-drive and aggregate size in MiB.
+max_size_mb = 262144
+max_total_size_mb = 1048576
+# Node-wide drive count and per-sandbox attachment limit.
+max_drives = 256
+max_drives_per_sandbox = 8
+# Refuse new drives at these thin-pool data/metadata usage percentages.
+data_usage_limit_percent = 90
+metadata_usage_limit_percent = 80
+metadata_reserve_blocks = 16
+# Refuse new drives below this much free space on the state_dir filesystem
+# (10 GiB).
+minimum_free_bytes = 10737418240
+# Managed drives are always LUKS2-encrypted; plaintext drives are rejected.
+# Drive catalog, pool identity, master key, and per-drive secrets. Back up
+# together with the thin pool, which contains the aenv-drive-ledger device.
+# state_dir = "$AENV_HOME/drives"
+
 [orchestrator]
 # Expired-sandbox eviction interval in milliseconds (1000 = 1 second).
 auto_evict_interval_ms = 1000

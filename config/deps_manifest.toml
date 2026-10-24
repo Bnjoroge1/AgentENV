@@ -49,7 +49,9 @@ arch = []
 [packages.runtime_commands]
 # NOTE: same as [packages.runtime] above, this list is not read by the
 # Dockerfile; update `deploy/docker/Dockerfile.agentenv` manually to match.
+"cryptsetup" = { default = "cryptsetup-bin", centos = "cryptsetup", rhel = "cryptsetup", arch = "cryptsetup" }
 curl = { default = "curl" }
+"dmsetup" = { default = "lvm2", centos = "lvm2", rhel = "lvm2", arch = "lvm2" }
 "debugfs" = { default = "e2fsprogs" }
 "ip" = { default = "iproute2", centos = "iproute", rhel = "iproute" }
 "iptables-restore" = { default = "iptables" }

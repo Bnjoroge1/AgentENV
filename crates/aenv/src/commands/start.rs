@@ -2,7 +2,7 @@ use crate::client::sandboxes::{SandboxAttachedDrive, SandboxAttachedDriveSource}
 use crate::client::{volumes::validate_volume_reference, Client};
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const ENVD_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,11 +37,11 @@ pub struct Args {
     /// Mount a persistent volume using MOUNT_PATH=VOLUME_ID_OR_NAME (repeatable)
     #[arg(long = "volume", value_name = "MOUNT_PATH=VOLUME", action = clap::ArgAction::Append)]
     volumes: Vec<String>,
-    /// Attach a raw host file/block device as a drive, bypassing OverlayBD:
-    /// MOUNT_PATH=HOST_PATH[:ro|rw][:cache=Unsafe|Writeback] (repeatable).
-    /// For fast, disposable job disks provisioned by the caller.
-    #[arg(long = "drive", value_name = "MOUNT_PATH=HOST_PATH[:opts]", action = clap::ArgAction::Append)]
-    drives: Vec<String>,
+    /// Attach a managed drive by ID: DRIVE_ID[:ro|rw] (repeatable).
+    /// Mounts read-only at /mnt/{DRIVE_ID} unless :rw is given; create
+    /// drives with `aenv drive create`.
+    #[arg(long = "drive-id", value_name = "DRIVE_ID[:ro|rw]", action = clap::ArgAction::Append)]
+    drive_ids: Vec<String>,
 }
 
 fn parse_disk_size_mb(value: &str) -> std::result::Result<u32, String> {
@@ -57,7 +57,7 @@ fn parse_disk_size_mb(value: &str) -> std::result::Result<u32, String> {
 pub fn run(args: Args) -> Result<()> {
     let client = Client::from_env()?;
     let volume_mounts = parse_volume_mounts(&args.volumes)?;
-    let attached_drives = parse_attached_drives(&args.drives)?;
+    let attached_drives = parse_drive_ids(&args.drive_ids)?;
     let sandbox = if args.cold {
         client.create_cold_sandbox(
             &args.target,
@@ -173,66 +173,40 @@ fn mount_paths_overlap(left: &str, right: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-/// Parse `--drive MOUNT_PATH=HOST_PATH[:ro|rw][:cache=Unsafe|Writeback]` into
-/// attached-drive requests. The host path is attached raw, bypassing OverlayBD.
-fn parse_attached_drives(values: &[String]) -> Result<Option<Vec<SandboxAttachedDrive>>> {
+/// Parse `--drive-id DRIVE_ID[:ro|rw]` into managed attached-drive requests.
+/// The drive ID is both the attachment identifier and the managed resource
+/// reference. The guest mount path defaults to `/mnt/{DRIVE_ID}` and the
+/// attachment is read-only unless `:rw` is given, matching the API default.
+fn parse_drive_ids(values: &[String]) -> Result<Option<Vec<SandboxAttachedDrive>>> {
     if values.is_empty() {
         return Ok(None);
     }
     let mut drives = Vec::with_capacity(values.len());
-    let mut mount_paths: HashMap<String, ()> = HashMap::with_capacity(values.len());
-    for (index, value) in values.iter().enumerate() {
-        // Split off optional trailing :ro/:rw and :cache=... modifiers. The
-        // mount path and host path are the first two '='-separated fields;
-        // modifiers are ':'-separated after the host path.
-        let Some((mount_path, rest)) = value.split_once('=') else {
-            anyhow::bail!("drive must use MOUNT_PATH=HOST_PATH[:opts] syntax: {value}");
-        };
-        let mount_path = normalize_mount_path(mount_path)
-            .with_context(|| format!("invalid drive mount path in: {value}"))?;
-        if mount_paths.insert(mount_path.clone(), ()).is_some() {
-            anyhow::bail!("drive mount path is specified more than once: {mount_path}");
-        }
-
-        let mut read_only = false;
-        let mut cache_type: Option<String> = None;
-        let mut host_path = rest;
-        // Consume trailing ":ro"/":rw" and ":cache=..." modifiers.
-        loop {
-            if let Some((head, opt)) = host_path.rsplit_once(':') {
-                match opt {
-                    "ro" => {
-                        read_only = true;
-                        host_path = head;
-                        continue;
-                    }
-                    "rw" => {
-                        read_only = false;
-                        host_path = head;
-                        continue;
-                    }
-                    _ if opt.starts_with("cache=") => {
-                        cache_type = Some(opt["cache=".len()..].to_string());
-                        host_path = head;
-                        continue;
-                    }
-                    _ => {}
-                }
+    let mut seen = HashSet::with_capacity(values.len());
+    for value in values {
+        let (drive_id, read_only) = match value.split_once(':') {
+            Some((drive_id, "ro")) => (drive_id, true),
+            Some((drive_id, "rw")) => (drive_id, false),
+            Some(_) => {
+                anyhow::bail!("drive must use DRIVE_ID[:ro|rw] syntax: {value}");
             }
-            break;
+            None => (value.as_str(), true),
+        };
+        let drive_id = drive_id.trim();
+        uuid::Uuid::parse_str(drive_id)
+            .with_context(|| format!("drive ID must be a UUID: {value}"))?;
+        if !seen.insert(drive_id.to_string()) {
+            anyhow::bail!("drive ID is specified more than once: {drive_id}");
         }
-        if host_path.is_empty() || !host_path.starts_with('/') {
-            anyhow::bail!("drive host path must be an absolute path: {value}");
-        }
-
         drives.push(SandboxAttachedDrive {
-            drive_id: format!("job{index}"),
+            drive_id: drive_id.to_string(),
             read_only: Some(read_only),
-            mount_path: Some(mount_path),
-            cache_type,
+            mount_path: Some(format!("/mnt/{drive_id}")),
+            sub_path: None,
+            disk_size_mb: None,
             source: SandboxAttachedDriveSource {
                 image: None,
-                host_path: Some(host_path.to_string()),
+                drive_id: Some(drive_id.to_string()),
             },
         });
     }
@@ -264,7 +238,7 @@ async fn wait_for_envd(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_volume_mounts, Args};
+    use super::{parse_drive_ids, parse_volume_mounts, Args};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -297,6 +271,47 @@ mod tests {
         assert!(
             parse_volume_mounts(&["/mnt/data=cache".to_owned(), "/mnt/data=other".to_owned()])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_managed_drive_ids() {
+        let drives = parse_drive_ids(&[
+            "00000000-0000-0000-0000-000000000001".to_owned(),
+            "00000000-0000-0000-0000-000000000002:ro".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(drives.len(), 2);
+        assert_eq!(drives[0].drive_id, "00000000-0000-0000-0000-000000000001");
+        assert_eq!(drives[0].read_only, Some(true));
+        assert_eq!(
+            drives[0].mount_path.as_deref(),
+            Some("/mnt/00000000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(
+            drives[0].source.drive_id.as_deref(),
+            Some("00000000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(drives[1].read_only, Some(true));
+        assert!(drives[1].source.image.is_none());
+
+        let read_write = parse_drive_ids(&["00000000-0000-0000-0000-000000000003:rw".to_owned()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_write[0].read_only, Some(false));
+    }
+
+    #[test]
+    fn rejects_invalid_managed_drive_ids() {
+        assert!(parse_drive_ids(&["not-a-uuid".to_owned()]).is_err());
+        assert!(parse_drive_ids(&[
+            "00000000-0000-0000-0000-000000000001".to_owned(),
+            "00000000-0000-0000-0000-000000000001".to_owned(),
+        ])
+        .is_err());
+        assert!(
+            parse_drive_ids(&["00000000-0000-0000-0000-000000000001:write".to_owned()]).is_err()
         );
     }
 }

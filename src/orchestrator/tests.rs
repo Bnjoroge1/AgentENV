@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
@@ -109,6 +109,7 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         factory,
         persister,
         sandboxes: RwLock::new(HashMap::new()),
+        drive_owner_reconcile: RwLock::new(()),
         template_build_ids: RwLock::new(HashSet::new()),
         deletions: tokio::sync::Mutex::new(HashMap::new()),
         proxy_routes: RwLock::new(ProxyRouteTable::default()),
@@ -1167,7 +1168,7 @@ fn create_request(
     CreateSandboxRequest {
         source: SandboxLaunchSource::Snapshot(Box::new(RunnableSnapshot::mock())),
         extra_drives: Vec::new(),
-        extra_drives_in_snapshot: false,
+        captured_extra_drives: 0,
         timeout: timeout_secs.map(Duration::from_secs),
         timeout_action: SandboxTimeoutAction::Pause,
         user_metadata,
@@ -1231,7 +1232,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
                 image_configs: Box::new(ImageConfigs::new()),
             },
             extra_drives: Vec::new(),
-            extra_drives_in_snapshot: false,
+            captured_extra_drives: 0,
             timeout: Some(Duration::from_secs(60)),
             timeout_action: SandboxTimeoutAction::Pause,
             user_metadata: None,
@@ -5582,5 +5583,98 @@ async fn fork_sandbox_register_failure_cleans_up_metrics() -> Result<()> {
 
     orchestrator.delete_sandbox(child.id).await?;
     orchestrator.delete_sandbox(source.id).await?;
+    Ok(())
+}
+
+#[test]
+fn managed_drive_owner_retention_uses_live_handles_and_recoverable_pause() {
+    let live_id = SandboxId::new();
+    let paused_id = SandboxId::new();
+    let resuming_id = SandboxId::new();
+    let orphan_running_id = SandboxId::new();
+    let killing_id = SandboxId::new();
+
+    let mut live_ids = std::collections::HashSet::new();
+    live_ids.insert(live_id);
+
+    let metadata = |id, state| SandboxMetadata {
+        id,
+        state,
+        ..Default::default()
+    };
+
+    assert!(
+        managed_drive_owner_is_retained(&metadata(live_id, SandboxState::Running), &live_ids),
+        "an in-process handle proves liveness even for a Running record"
+    );
+    assert!(
+        managed_drive_owner_is_retained(&metadata(paused_id, SandboxState::Paused), &live_ids),
+        "paused sandboxes are recoverable and must keep their reservation"
+    );
+    assert!(
+        !managed_drive_owner_is_retained(
+            &metadata(orphan_running_id, SandboxState::Running),
+            &live_ids
+        ),
+        "a Running record left by a crashed process without a live handle must not keep its drive reserved"
+    );
+
+    let mut resuming = paused_resume_metadata(resuming_id);
+    resuming.state = SandboxState::Resuming;
+    assert!(
+        managed_drive_owner_is_retained(&resuming, &live_ids),
+        "a persisted paused_state is recoverable even mid-resume"
+    );
+    let mut killing = paused_resume_metadata(killing_id);
+    killing.state = SandboxState::Killing;
+    assert!(
+        !managed_drive_owner_is_retained(&killing, &live_ids),
+        "an interrupted delete must not keep its drive reserved forever, even with stale paused state"
+    );
+}
+
+#[tokio::test]
+async fn managed_drive_owner_keep_set_reflects_live_and_paused_sandboxes() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator().await;
+
+    // A real live sandbox: its in-process handle alone proves liveness.
+    let live = orchestrator
+        .create_sandbox(create_request(None, &[]))
+        .await?;
+
+    // A real paused sandbox: no live handle once paused, but its persisted
+    // state is recoverable so the reservation must be retained.
+    let paused = orchestrator
+        .create_sandbox(create_request(None, &[]))
+        .await?;
+    orchestrator.pause_sandbox(paused.id).await?;
+
+    // A crash-orphaned record: `Running` in the persisted store with no
+    // in-process handle, exactly what a process restart leaves behind when
+    // the VM itself did not survive. It must never be treated as live.
+    let orphan_id = SandboxId::new();
+    orchestrator
+        .store
+        .add(SandboxMetadata {
+            id: orphan_id,
+            state: SandboxState::Running,
+            ..Default::default()
+        })
+        .await?;
+
+    let keep = orchestrator.managed_drive_owner_keep_set().await?;
+    assert!(
+        keep.contains(&live.id.to_string()),
+        "a live handle must keep its drive reservation"
+    );
+    assert!(
+        keep.contains(&paused.id.to_string()),
+        "a paused sandbox must keep its drive reservation"
+    );
+    assert!(
+        !keep.contains(&orphan_id.to_string()),
+        "a crash-orphaned Running record without a live handle must not keep its drive reservation"
+    );
     Ok(())
 }
