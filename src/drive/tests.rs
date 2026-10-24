@@ -741,7 +741,7 @@ async fn create_enforces_count_total_size_and_sandbox_quotas() {
     create_drive(&manager, 64, false).await;
     let over_total = manager
         .create(DriveCreateRequest {
-            size_mb: 1,
+            size_mb: 32,
             ..DriveCreateRequest::default()
         })
         .await;
@@ -751,9 +751,9 @@ async fn create_enforces_count_total_size_and_sandbox_quotas() {
     limits.max_drives_per_sandbox = 2;
     let (_directory, manager) =
         test_manager(PathBuf::from("per-sandbox"), MockEngine::healthy(), limits);
-    let first = create_drive(&manager, 16, false).await;
-    let second = create_drive(&manager, 16, false).await;
-    let third = create_drive(&manager, 16, false).await;
+    let first = create_drive(&manager, 32, false).await;
+    let second = create_drive(&manager, 32, false).await;
+    let third = create_drive(&manager, 32, false).await;
     let sandbox = "11111111-1111-7111-8111-111111111111";
     manager.reserve(&first.id, sandbox, false).await.unwrap();
     manager.reserve(&second.id, sandbox, false).await.unwrap();
