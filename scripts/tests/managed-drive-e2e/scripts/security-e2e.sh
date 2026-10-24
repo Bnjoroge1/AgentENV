@@ -12,7 +12,7 @@ SCENARIO_EVIDENCE="$EVIDENCE_DIR/scenarios/$SCENARIO"
 mkdir -p "$SCENARIO_EVIDENCE"/{api,guest,host}
 scenario_begin "$SCENARIO"
 
-PROBES="${PENTEST_DIR:-/e2e/pentest}"
+PROBES="${PENTEST_DIR:-$E2E_ROOT/pentest}"
 CLEANUP_DONE=0
 on_sec_exit() {
   local rc=$?
@@ -84,6 +84,16 @@ fi
 fi
 
 # --- 3. stale-catalog probe (destructive, own pool only) ----------------
+# The HTTP probe leaves many drives behind; the stale-catalog probe wants a
+# pool whose allocator history it controls. Rebuild the private pool first so
+# the two probe groups behave like the separate runs they were validated as.
+log "rebuilding the private pool before the stale-catalog probe"
+stop_server KILL || true
+kill_our_processes || true
+pool_cleanup || true
+pool_prepare
+start_server restart
+
 log "running stale_catalog_probe.sh"
 export PENTEST_ENGINE_STOP_CMD="$E2E_ROOT/scripts/engine-stop.sh KILL"
 export PENTEST_ENGINE_START_CMD="$E2E_ROOT/scripts/engine-start.sh"
