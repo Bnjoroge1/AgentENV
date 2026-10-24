@@ -157,6 +157,56 @@ impl DmCryptEngine {
         Ok(self.pool_device.get().expect("pool device just set"))
     }
 
+    /// Make sure `/dev/mapper/<name>` exists.
+    ///
+    /// Device-mapper normally relies on udev to create the node, and the
+    /// engine deliberately runs its helpers with a cleared environment (so a
+    /// service-level `DM_DISABLE_UDEV` never applies). Creating the node from
+    /// the device number keeps the engine working on hosts with udev, hosts
+    /// without it, and in containers whose `/dev` is private.
+    fn ensure_mapper_node(&self, name: &str) -> Result<(), DriveError> {
+        let path = self.thin_path(name);
+        if path.exists() {
+            return Ok(());
+        }
+        let output = run_checked(
+            self.dm(),
+            &[
+                "info".to_owned(),
+                "-c".to_owned(),
+                "--noheadings".to_owned(),
+                "-o".to_owned(),
+                "major,minor".to_owned(),
+                name.to_owned(),
+            ],
+            None,
+            DEFAULT_COMMAND_TIMEOUT,
+        )?;
+        let device = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let (major, minor) = device
+            .split_once(':')
+            .ok_or_else(|| DriveError::Backend("mapped device has no device number".to_owned()))?;
+        let major: u64 = major
+            .parse()
+            .map_err(|_| DriveError::Backend("mapped device major is invalid".to_owned()))?;
+        let minor: u64 = minor
+            .parse()
+            .map_err(|_| DriveError::Backend("mapped device minor is invalid".to_owned()))?;
+        use nix::sys::stat::{makedev, mknod, Mode, SFlag};
+        mknod(
+            &path,
+            SFlag::S_IFBLK,
+            Mode::from_bits_truncate(0o600),
+            makedev(major, minor),
+        )
+        .map_err(|error| {
+            DriveError::Backend(format!("create device node {}: {error}", path.display()))
+        })?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+
     fn crypt(&self) -> &Path {
         &self.cryptsetup
     }
@@ -244,7 +294,7 @@ impl DriveEngine for DmCryptEngine {
             None,
             DEFAULT_COMMAND_TIMEOUT,
         )?;
-        Ok(())
+        self.ensure_mapper_node(name)
     }
 
     fn remove_thin(&self, name: &str) -> Result<(), DriveError> {
@@ -409,7 +459,7 @@ impl DriveEngine for DmCryptEngine {
         args.push(device);
         args.push(mapper.to_owned());
         run_checked(self.crypt(), &args, Some(key), DEFAULT_COMMAND_TIMEOUT)?;
-        Ok(())
+        self.ensure_mapper_node(mapper)
     }
 
     fn luks_uuid(&self, device: &Path) -> Result<Option<String>, DriveError> {
@@ -587,7 +637,11 @@ impl DmCryptEngine {
                 DEFAULT_COMMAND_TIMEOUT,
             )?;
             let table = String::from_utf8_lossy(&output.stdout);
-            if !ledger_table_matches(&table, &self.pool) {
+            // The table may address the pool by name (older maps) or by device
+            // number (what this engine writes); accept either binding.
+            if !ledger_table_matches(&table, &self.pool)
+                && !ledger_table_matches(&table, self.pool_device()?)
+            {
                 return Err(DriveError::Backend(
                     "existing drive ledger mapping does not belong to the configured pool"
                         .to_owned(),
@@ -615,6 +669,7 @@ impl DmCryptEngine {
             DEFAULT_COMMAND_TIMEOUT,
         )?;
         if output.status.success() {
+            self.ensure_mapper_node(LEDGER_NAME)?;
             return Ok(if allocate_if_missing {
                 LedgerMapping::NewlyAllocated
             } else {

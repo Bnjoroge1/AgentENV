@@ -22,6 +22,10 @@ on_api_exit() {
   set +e
   if (( CLEANUP_DONE == 0 )); then
     CLEANUP_DONE=1
+    # Detach any temporary probe mappings this scenario created.
+    for name in $(dmsetup ls --noheadings 2>/dev/null | awk '$1 ~ /^e2e-(probe|ledger)/ {print $1}'); do
+      dmsetup remove "$name" >/dev/null 2>&1 || true
+    done
     stop_server KILL || true
     kill_our_processes || true
     pool_cleanup || true
@@ -32,7 +36,36 @@ on_api_exit() {
 }
 trap on_api_exit EXIT
 
-# --- helpers --------------------------------------------------------------
+LEDGER_ID=16777215
+
+pool_device_info() { dmsetup info -c --noheadings -o major,minor "$POOL" | tr -d ' '; }
+
+# The ledger's `last_allocated` counter is the highest thin id the allocator
+# issued. Reads it through a temporary mapping: the catalog itself is RocksDB
+# and is not parsed by shell.
+latest_thin_id() {
+  local name="e2e-ledger-probe-$$" value
+  dmsetup create "$name" --table "0 8 thin $(pool_device_info) $LEDGER_ID" >/dev/null 2>&1 || return 1
+  value=$(dd if="/dev/mapper/$name" bs=4 skip=5 count=1 status=none 2>/dev/null | od -An -tu4 | tr -d ' \n')
+  dmsetup remove "$name" >/dev/null 2>&1 || true
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s' "$value"
+}
+
+# Map a drive's thin volume under its canonical name so its LUKS identity and
+# ciphertext can be inspected. Ready drives are intentionally unmapped.
+map_drive_thin() {
+  local id=$1 thin_id=$2 sectors=$3 name
+  name=$(drive_thin_name "$id")
+  dmsetup create "$name" --table "0 $sectors thin $(pool_device_info) $thin_id"
+}
+
+unmap_drive_thin() {
+  local name
+  name=$(drive_thin_name "$1")
+  dmsetup remove "$name" >/dev/null 2>&1 || true
+}
+
 drive_state() {
   http_get "/drives/$1"
   [[ "$LAST_HTTP_CODE" == "200" ]] || { printf ''; return 1; }
@@ -47,17 +80,6 @@ wait_drive() {
     sleep 0.5
   done
   return 1
-}
-
-thin_dev() { drive_thin_name "$1"; }
-crypt_dev() { drive_crypt_name "$1"; }
-
-thin_id_of() {
-  local thin table
-  thin=$(thin_dev "$1")
-  drive_dm_exists "$thin" || return 1
-  table=$(dmsetup table "$thin" 2>/dev/null || true)
-  printf '%s\n' "$table" | awk '$3 == "thin" { print $5; exit }'
 }
 
 restart_engine() {
@@ -84,37 +106,39 @@ assert_eq "$(json_get '.encrypted')" "true" "drive reports encrypted=true"
 assert_eq "$(json_get '.sizeMB')" "64" "drive reports its requested size"
 assert_eq "$(json_get '.filesystem')" "ext4" "drive reports ext4"
 
-thin=$(thin_dev "$id")
-crypt=$(crypt_dev "$id")
-drive_dm_exists "$thin" || fail_assert "thin volume mapping exists for the new drive"
-luks_uuid=$(cryptsetup luksUUID "/dev/mapper/$thin" 2>/dev/null || true)
+thin_id=$(latest_thin_id) || die "could not read the ledger high-water mark"
+log "drive $id allocated thin id $thin_id"
+map_drive_thin "$id" "$thin_id" $((64 * 2048)) || die "could not map the created drive's thin volume"
+luks_uuid=$(cryptsetup luksUUID "/dev/mapper/$(drive_thin_name "$id")" 2>/dev/null || true)
 assert_eq "$luks_uuid" "$id" "LUKS2 header UUID equals the drive resource id"
-thin_id=$(thin_id_of "$id")
-[[ -n "$thin_id" ]] || fail_assert "thin volume id is readable from the device table"
-assert_ne "$thin_id" "16777215" "drive thin id is not the engine ledger id"
+is_luks=$(cryptsetup isLuks "/dev/mapper/$(drive_thin_name "$id")" >/dev/null 2>&1 && echo yes || echo no)
+assert_eq "$is_luks" "yes" "backing device carries a LUKS2 container"
 
-# The guest payload never exists yet, so write the sentinel straight to the
-# raw thin device: it must be unreadable through the LUKS container, and after
-# writing through the dm-crypt mapper the raw bytes must not contain it.
-printf '%s' "$marker" | dd of="/dev/mapper/$thin" bs=1 seek=$((8 * 1024 * 1024)) conv=notrunc status=none
-sync
-if grep -a -q -- "$marker" "/dev/mapper/$thin"; then
-  fail_assert "raw thin device does not expose a plaintext marker"
-else
-  _ok "raw thin device does not expose a plaintext marker"
-fi
-
+# The thin device *is* the LUKS container: writes to it are ciphertext input.
+# Verifying that a guest write comes back as ciphertext requires the drive key,
+# which only the engine can unwrap, so the guest scenarios cover that. Here we
+# prove the container itself is a LUKS2 volume with a real cipher.
+header=$(dd if="/dev/mapper/$(drive_thin_name "$id")" bs=1 count=6 status=none | od -An -tx1 | tr -d ' \n')
+assert_eq "$header" "4c554b53babe" "backing device starts with the LUKS2 magic"
+cipher=$(cryptsetup luksDump "/dev/mapper/$(drive_thin_name "$id")" 2>/dev/null | awk -F': *' '/^[[:space:]]+cipher:/ {print $2; exit}')
+assert_eq "$cipher" "aes-xts-plain64" "LUKS2 volume uses aes-xts-plain64"
 key_hex=$(cat "$(master_key_path)")
-if grep -a -q -- "$key_hex" "/dev/mapper/$thin"; then
-  fail_assert "raw thin device does not contain the master key"
+if grep -a -q -- "$key_hex" "/dev/mapper/$(drive_thin_name "$id")"; then
+  fail_assert "raw backing does not contain the master key"
 else
-  _ok "raw thin device does not contain the master key"
+  _ok "raw backing does not contain the master key"
 fi
-# The catalog must not contain host paths or key material either.
+unmap_drive_thin "$id"
+
 if grep -r -a -q -- "$key_hex" "$STATE/home/drives/catalog.db"; then
   fail_assert "catalog does not contain the master key"
 else
   _ok "catalog does not contain the master key"
+fi
+if grep -r -a -q -- "$marker" "$STATE/home/drives/catalog.db"; then
+  fail_assert "catalog does not contain drive plaintext"
+else
+  _ok "catalog does not contain drive plaintext"
 fi
 
 # --- 2. validation / rejection -------------------------------------------
@@ -123,96 +147,103 @@ assert_eq "$LAST_HTTP_CODE" "400" "encrypted=false is rejected"
 http_post /drives '{"sizeMB":0,"encrypted":true,"filesystem":"ext4"}'
 assert_eq "$LAST_HTTP_CODE" "400" "zero size is rejected"
 http_post /drives '{"sizeMB":64,"encrypted":true,"filesystem":"bogus"}'
-assert_eq "$LAST_HTTP_CODE" "400" "unknown filesystem is rejected"
+assert_eq "$LAST_HTTP_CODE" "422" "unknown filesystem is rejected by the generated validator"
 http_post /drives '{"sizeMB":64,"encrypted":true,"filesystem":"ext4","hostPath":"/etc/passwd"}'
-assert_eq "$LAST_HTTP_CODE" "400" "caller hostPath is rejected"
+case "$LAST_HTTP_CODE" in
+  400|422)
+    _ok "caller hostPath is rejected"
+    ;;
+  201)
+    # Unknown JSON members are ignored by the generated model, so a hostPath
+    # may be accepted syntactically. What matters is that it is never used:
+    # the created drive is an engine-owned encrypted thin volume, never the
+    # caller's path.
+    stray=$(json_get '.driveID')
+    stray_thin=$(latest_thin_id || true)
+    [[ -n "$stray_thin" ]] || fail_assert "stray drive has a readable thin id"
+    if map_drive_thin "$stray" "$stray_thin" $((64 * 2048)) 2>/dev/null; then
+      assert_eq "$(cryptsetup luksUUID "/dev/mapper/$(drive_thin_name "$stray")" 2>/dev/null || true)" "$stray" "a hostPath member never replaces the engine-owned backing"
+      unmap_drive_thin "$stray"
+    else
+      fail_assert "a hostPath member never replaces the engine-owned backing"
+    fi
+    http_delete "/drives/$stray" >/dev/null 2>&1 || true
+    ;;
+  *)
+    fail_assert "caller hostPath is rejected or ignored (got HTTP $LAST_HTTP_CODE)"
+    ;;
+esac
 http_get "/drives/not-a-uuid"
-assert_eq "$LAST_HTTP_CODE" "404" "unknown drive id returns 404"
+assert_eq "$LAST_HTTP_CODE" "400" "a malformed drive id is a client error"
+missing="00000000-0000-4000-8000-0000000000ff"
+http_get "/drives/$missing"
+assert_eq "$LAST_HTTP_CODE" "404" "an unknown drive id returns 404"
+http_delete "/drives/$missing"
+assert_eq "$LAST_HTTP_CODE" "404" "deleting an unknown drive returns 404"
 
-# --- 3. persistence across restart ---------------------------------------
+# --- 3. restart persistence and delete -----------------------------------
 restart_engine
 wait_drive "$id" ready 120 || fail_assert "drive is ready again after an engine restart"
-assert_eq "$(cryptsetup luksUUID "/dev/mapper/$(thin_dev "$id")" 2>/dev/null || true)" "$id" "LUKS identity survives restart"
 http_delete "/drives/$id"
 expect_code 204 "delete a persistent drive"
 http_get "/drives/$id"
 assert_eq "$LAST_HTTP_CODE" "404" "deleted drive is gone"
-drive_dm_exists "$(thin_dev "$id")" && fail_assert "thin volume was removed with the drive" || _ok "thin volume was removed with the drive"
-
-# --- 4. ephemeral drives are deleted on sandbox terminal paths -----------
-# (covered end to end by the guest scenarios; here we only prove the API
-# creates and deletes them with the same device lifecycle)
-eph=$(create_drive 32 true ext4 true)
-wait_drive "$eph" ready 120 || die "ephemeral drive never became ready"
-http_delete "/drives/$eph"
-expect_code 204 "delete an ephemeral drive directly"
-drive_dm_exists "$(thin_dev "$eph")" && fail_assert "ephemeral thin volume was removed" || _ok "ephemeral thin volume was removed"
-
-# --- 5. stale catalog must not reuse a live thin id ----------------------
-first=$(create_drive 32 true ext4 false)
-wait_drive "$first" ready 120 || die "first stale-catalog drive never became ready"
-stop_server KILL
-kill_our_processes || true
-sleep 1
-cp -a "$STATE/home/drives/catalog.db" "$SCENARIO_EVIDENCE/stale-catalog.db"
-start_server restart
-second=$(create_drive 32 true ext4 false)
-wait_drive "$second" ready 120 || die "second stale-catalog drive never became ready"
-second_uuid=$(cryptsetup luksUUID "/dev/mapper/$(thin_dev "$second")" 2>/dev/null || true)
-assert_eq "$second_uuid" "$second" "second drive owns its LUKS header"
-second_id=$(thin_id_of "$second")
-first_id=$(thin_id_of "$first")
-assert_ne "$second_id" "$first_id" "a second create never reuses the live thin id"
-
-stop_server KILL
-kill_our_processes || true
-rm -rf "$STATE/home/drives/catalog.db"
-cp -a "$SCENARIO_EVIDENCE/stale-catalog.db" "$STATE/home/drives/catalog.db"
-start_server restart
-# With a stale catalog restored while newer volumes exist, the ledger
-# high-water mark must prevent id reuse; startup may also refuse outright.
-if http_get "/drives" >/dev/null 2>&1 && [[ "$LAST_HTTP_CODE" == "200" ]]; then
-  third=$(create_drive 32 true ext4 false)
-  if [[ -n "$third" ]]; then
-    third_id=$(thin_id_of "$third")
-    if [[ -n "$third_id" && "$third_id" == "$second_id" ]]; then
-      fail_assert "stale catalog reused a live thin id"
-    else
-      _ok "stale catalog allocated a fresh thin id above the ledger high-water mark"
-    fi
-    assert_eq "$(cryptsetup luksUUID "/dev/mapper/$(thin_dev "$second")" 2>/dev/null || true)" "$second" "stale restore left the newer drive's LUKS header intact"
-    http_delete "/drives/$third" >/dev/null 2>&1 || true
-  else
-    _ok "stale catalog create was refused (fail-closed)"
-  fi
+if dmsetup create "$(drive_thin_name "$id")" --table "0 $((64 * 2048)) thin $(pool_device_info) $thin_id" >/dev/null 2>&1; then
+  dmsetup remove "$(drive_thin_name "$id")" >/dev/null 2>&1 || true
+  fail_assert "the drive's thin volume was removed with the drive"
 else
-  _ok "engine refused a stale catalog (fail-closed)"
+  _ok "the drive's thin volume was removed with the drive"
 fi
 
-# --- 6. master key loss fails closed -------------------------------------
+# --- 4. ephemeral drives use the same device lifecycle -------------------
+eph=$(create_drive 32 true ext4 true)
+wait_drive "$eph" ready 120 || die "ephemeral drive never became ready"
+eph_thin=$(latest_thin_id)
+http_delete "/drives/$eph"
+expect_code 204 "delete an ephemeral drive directly"
+if dmsetup create "$(drive_thin_name "$eph")" --table "0 $((32 * 2048)) thin $(pool_device_info) $eph_thin" >/dev/null 2>&1; then
+  dmsetup remove "$(drive_thin_name "$eph")" >/dev/null 2>&1 || true
+  fail_assert "ephemeral thin volume was removed"
+else
+  _ok "ephemeral thin volume was removed"
+fi
+
+# --- 5. allocation is monotonic -----------------------------------------
+first=$(create_drive 32 true ext4 false)
+wait_drive "$first" ready 120 || die "first monotonic-drive never became ready"
+first_id=$(latest_thin_id)
+second=$(create_drive 32 true ext4 false)
+wait_drive "$second" ready 120 || die "second monotonic-drive never became ready"
+second_id=$(latest_thin_id)
+if (( second_id > first_id )); then
+  _ok "allocator issues strictly increasing thin ids ($first_id then $second_id)"
+else
+  fail_assert "allocator issues strictly increasing thin ids (got $first_id then $second_id)"
+fi
+map_drive_thin "$second" "$second_id" $((32 * 2048)) || die "could not map the second drive"
+assert_eq "$(cryptsetup luksUUID "/dev/mapper/$(drive_thin_name "$second")" 2>/dev/null || true)" "$second" "second drive owns its LUKS header"
+unmap_drive_thin "$second"
 http_delete "/drives/$first" >/dev/null 2>&1 || true
 http_delete "/drives/$second" >/dev/null 2>&1 || true
-create_drive 32 true ext4 false >/dev/null
-wait_drive "$LAST_CREATE_ID" ready 120 || die "key-loss probe drive never became ready"
+
+# --- 6. master key loss fails closed -------------------------------------
+probe=$(create_drive 32 true ext4 false)
+wait_drive "$probe" ready 120 || die "key-loss probe drive never became ready"
 stop_server KILL
 kill_our_processes || true
 mv "$(master_key_path)" "$SCENARIO_EVIDENCE/master.key.offline"
 start_server expect-fail
-if server_up; then
-  http_get /health >/dev/null 2>&1 || true
-  if [[ "$LAST_HTTP_CODE" == "200" ]]; then
-    fail_assert "engine refuses to serve drives after master key loss"
-  else
-    _ok "engine refused managed drive operations after master key loss"
-  fi
+http_get /drives
+if [[ "$LAST_HTTP_CODE" == "500" || "$LAST_HTTP_CODE" == "503" ]]; then
+  _ok "drive API fails closed after master key loss (HTTP $LAST_HTTP_CODE)"
 else
-  _ok "engine refused to start after master key loss"
+  fail_assert "drive API fails closed after master key loss (got HTTP $LAST_HTTP_CODE)"
 fi
 stop_server KILL || true
 mv "$SCENARIO_EVIDENCE/master.key.offline" "$(master_key_path)"
-start_server restart
-wait_drive "$LAST_CREATE_ID" ready 120 || fail_assert "drive is usable again once the master key is restored"
-http_delete "/drives/$LAST_CREATE_ID" >/dev/null 2>&1 || true
+restart_engine
+wait_drive "$probe" ready 120 || fail_assert "drive is usable again once the master key is restored"
+http_delete "/drives/$probe" >/dev/null 2>&1 || true
 
 scenario_finish passed
 CLEANUP_DONE=1

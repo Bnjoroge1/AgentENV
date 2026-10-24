@@ -504,6 +504,7 @@ serve_env() {
     "AENV_DRIVE_STATE_DIR=$STATE/home/drives" \
     "AENV_UBLK_DAEMON_BINARY_PATH=$UBLK_DAEMON_BIN" \
     "AENV_UBLK_DAEMON_METRICS_LISTEN_ADDR=" \
+    "DM_DISABLE_UDEV=1" \
     "REGCTL_CONFIG=$REGCTL_CONFIG" \
     "RUST_LOG=${RUST_LOG:-info,agentenv=debug}" \
     "LC_ALL=C"

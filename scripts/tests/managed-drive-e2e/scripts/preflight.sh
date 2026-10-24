@@ -16,6 +16,9 @@ problems=()
 if [[ "$(findmnt -no FSTYPE /dev 2>/dev/null || true)" != "devtmpfs" ]]; then
   mount -t devtmpfs devtmpfs /dev 2>/dev/null || problems+=("could not mount devtmpfs on /dev")
 fi
+# devtmpfs does not necessarily carry the /dev/mapper directory, and
+# libdevmapper needs it to create device nodes without udev.
+mkdir -p /dev/mapper
 for cmd in curl jq dmsetup cryptsetup mkfs.ext4 losetup blockdev truncate findmnt ip; do
   command -v "$cmd" >/dev/null 2>&1 || problems+=("missing command: $cmd")
 done
