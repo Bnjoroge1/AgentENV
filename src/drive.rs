@@ -2481,7 +2481,7 @@ fn read_master_key(path: &Path) -> Result<Option<Zeroizing<String>>, DriveError>
     let mut contents = Zeroizing::new(String::new());
     let mut reader = std::io::BufReader::new(file).take(257);
     reader
-        .read_to_string(&mut *contents)
+        .read_to_string(&mut contents)
         .map_err(|error| DriveError::Backend(format!("read managed drive master key: {error}")))?;
     if contents.len() > 256 {
         return Err(DriveError::Backend(

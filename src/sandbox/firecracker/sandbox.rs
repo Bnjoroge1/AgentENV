@@ -3621,9 +3621,11 @@ mod tests {
 
         let volume = ExtraDrive::try_new_overlaybd("vol", "/tmp/vol.json", true)?
             .with_volume_snapshot_output_dir(None);
-        let mut launch = SandboxLaunchConfig::default();
-        launch.captured_extra_drives = 1;
-        launch.extra_drives = vec![volume, managed_test_drive()];
+        let launch = SandboxLaunchConfig {
+            captured_extra_drives: 1,
+            extra_drives: vec![volume, managed_test_drive()],
+            ..SandboxLaunchConfig::default()
+        };
 
         let mounts =
             FirecrackerSandbox::initial_guest_drive_mounts_for_snapshot_launch(&snapshot, &launch);

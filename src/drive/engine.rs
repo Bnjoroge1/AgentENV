@@ -783,7 +783,7 @@ fn parse_ledger(bytes: &[u8], binding: &str) -> Result<Option<u32>, DriveError> 
     if bytes.iter().all(|byte| *byte == 0) {
         return Ok(None);
     }
-    if &bytes[..LEDGER_MAGIC.len()] != &LEDGER_MAGIC[..] {
+    if bytes[..LEDGER_MAGIC.len()] != LEDGER_MAGIC[..] {
         return Err(DriveError::Backend(
             "reserved engine ledger device contains foreign data; refusing to use the thin pool"
                 .to_owned(),
@@ -1259,11 +1259,7 @@ fn parse_pool_status(status: &str) -> Result<(u64, u64, u64, u64, bool), DriveEr
             })?,
             "data",
         )?;
-        let needs_check = fields
-            .get(6..)
-            .unwrap_or_default()
-            .iter()
-            .any(|field| *field == "needs_check");
+        let needs_check = fields.get(6..).unwrap_or_default().contains(&"needs_check");
         parsed = Some((
             metadata_used,
             metadata_total,
