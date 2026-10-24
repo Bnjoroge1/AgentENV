@@ -1482,8 +1482,8 @@ components:
         sizeMB:
           type: integer
           format: int64
-          minimum: 1
-          description: Drive size in MiB, fixed at creation.
+          minimum: 32
+          description: Drive size in MiB, fixed at creation. Must be at least 32 MiB to hold the LUKS2 header.
         encrypted:
           type: boolean
           default: true

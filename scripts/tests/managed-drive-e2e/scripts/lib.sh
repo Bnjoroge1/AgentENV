@@ -443,6 +443,7 @@ virtualization_mode = "kvm"
 
 [firecracker]
 cpu_affinity = "0-7"
+log_level = "Info"
 
 [drive]
 enabled = true

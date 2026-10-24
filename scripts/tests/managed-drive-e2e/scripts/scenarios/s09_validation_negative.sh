@@ -32,9 +32,9 @@ for body in \
   '{"sizeMB":"eight"}' \
   '{"sizeMB":null}' \
   '{"sizeMB":999999}' \
-  '{"sizeMB":8,"filesystem":"xfs"}' \
-  '{"sizeMB":8,"encrypted":"yes"}' \
-  '{"sizeMB":8,"ephemeral":"yes"}'
+  '{"sizeMB":32,"filesystem":"xfs"}' \
+  '{"sizeMB":32,"encrypted":"yes"}' \
+  '{"sizeMB":32,"ephemeral":"yes"}'
 do
   http_post /drives "$body"
   expect_code_in "400 422" "invalid POST /drives rejected: $body"
@@ -92,7 +92,7 @@ wait_drive_state "$drive" ready 30 || fail_assert "drive remains ready after inv
 
 # User drives are encrypted-only; plaintext creation is rejected even when the
 # operator config permits it.
-http_post /drives '{"sizeMB":8,"encrypted":false,"filesystem":"none","ephemeral":false}'
+http_post /drives '{"sizeMB":32,"encrypted":false,"filesystem":"none","ephemeral":false}'
 expect_code 400 "unencrypted drive create is rejected"
 
 # --- default readOnly ------------------------------------------------------

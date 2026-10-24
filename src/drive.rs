@@ -189,6 +189,12 @@ pub struct DriveRecord {
     pub status_message: Option<String>,
 }
 
+/// Smallest drive that can hold a LUKS2 header plus a filesystem.
+///
+/// LUKS2 reserves the leading 16 MiB of the backing device for its header, so
+/// a smaller volume cannot be opened by `cryptsetup luksOpen` at all.
+pub(crate) const MIN_DRIVE_SIZE_MB: u64 = 32;
+
 /// Request for a new drive resource.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1562,6 +1568,14 @@ impl DriveManager {
             return Err(DriveError::Invalid(
                 "drive sizeMB must be greater than zero".to_owned(),
             ));
+        }
+        // The LUKS2 header alone occupies the leading 16 MiB of the backing
+        // device, so a smaller volume cannot be opened at all. Reject it here
+        // rather than failing inside cryptsetup with a backend error.
+        if request.size_mb < MIN_DRIVE_SIZE_MB {
+            return Err(DriveError::Invalid(format!(
+                "drive sizeMB must be at least {MIN_DRIVE_SIZE_MB} (LUKS2 header size)"
+            )));
         }
         if request.size_mb > self.inner.limits.max_size_mb {
             return Err(DriveError::Invalid(format!(

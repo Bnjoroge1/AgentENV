@@ -156,7 +156,10 @@ remove_ledger_for_pool() {
   local table
   drive_dm_exists aenv-drive-ledger || return 0
   table=$(dmsetup table aenv-drive-ledger 2>/dev/null || true)
-  if awk -v pool="$POOL" '$3 == "thin" && $4 == pool { found=1 } END { exit !found }' <<<"$table"; then
+  pool_dev=$(dmsetup info -c --noheadings -o major,minor "$POOL" 2>/dev/null | tr -d ' ' || true)
+  # The ledger table may address the pool by name or by device number.
+  if awk -v pool="$POOL" -v dev="$pool_dev" \
+      '$3 == "thin" && ($4 == pool || $4 == dev) { found=1 } END { exit !found }' <<<"$table"; then
     log "removing engine ledger aenv-drive-ledger bound to $POOL"
     dmsetup remove aenv-drive-ledger >/dev/null 2>&1 || true
   fi
