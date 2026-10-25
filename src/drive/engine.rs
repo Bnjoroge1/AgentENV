@@ -464,6 +464,15 @@ impl DriveEngine for DmCryptEngine {
 
     fn luks_uuid(&self, device: &Path) -> Result<Option<String>, DriveError> {
         validate_device_path(device)?;
+        // The node may be missing even though the mapping exists: libdevmapper
+        // only creates `/dev/mapper/<name>` with udev, and this engine clears
+        // its child environment. Recreate it from the device number before
+        // asking cryptsetup, otherwise an existing mapping looks absent.
+        if let Some(name) = device.file_name().and_then(|name| name.to_str()) {
+            if let Ok(true) = device_exists(self.dm(), name) {
+                self.ensure_mapper_node(name)?;
+            }
+        }
         let device = path_text(device)?;
         let output = run_output(
             self.crypt(),
