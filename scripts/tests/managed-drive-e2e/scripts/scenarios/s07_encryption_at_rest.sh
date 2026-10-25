@@ -17,7 +17,9 @@ assert_master_key_shape
 enc=$(create_drive 256 true ext4 false)
 enc_sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$enc" false /mnt/enc)]" 600)
 wait_sandbox_ready "$enc_sandbox" 300 || die "encrypted-drive sandbox did not become ready"
-enc_dev=$(guest_require_one_drive "$enc_sandbox" 256)
+guest_require_one_drive "$enc_sandbox" "$enc" || die "cannot resolve the attached drive in guest"
+enc_dev=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_write_marker "$enc_sandbox" "$enc_dev" /mnt/enc "$marker" 8
 guest_must "$enc_sandbox" "set -eu; sync" encrypted-sync
 sync

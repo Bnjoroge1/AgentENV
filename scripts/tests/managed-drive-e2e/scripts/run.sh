@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
-# Parent entrypoint for the managed-drive real-E2E matrix. Runs inside the
-# isolated privileged container (see scripts/host-prepare.sh) and owns the
-# private loopback server, registry, thin pool, and evidence.
+# Default entrypoint runs only against the configured existing R2 golden.
+# The legacy cold-image matrix is available only as an explicit non-R2 case.
 set -Eeuo pipefail
 E2E_ROOT="${E2E_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 export E2E_ROOT RUN_ID
+case "${DRIVE_E2E_BOOT_MODE:-r2-golden}" in
+  r2-golden)
+    exec "$E2E_ROOT/scripts/golden-e2e.sh"
+    ;;
+  cold)
+    if [[ "${DRIVE_E2E_NON_R2_CASE:-0}" != "1" ]]; then
+      printf '%s\n' "cold-image mode requires DRIVE_E2E_NON_R2_CASE=1" >&2
+      exit 78
+    fi
+    ;;
+  *)
+    printf '%s\n' "unsupported DRIVE_E2E_BOOT_MODE=${DRIVE_E2E_BOOT_MODE}" >&2
+    exit 78
+    ;;
+esac
 # shellcheck source=lib.sh
 . "$E2E_ROOT/scripts/lib.sh"
 SCENARIO=setup

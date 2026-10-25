@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # S06: managed drives are never captured/inherited. Snapshot and fork with a
 # managed drive must be explicit 400 refusals with the source still running.
-# A no-drive parent forks children with zero extra block drives; two siblings
-# started from the same template with distinct drives stay isolated.
+# Diskless forks can bind one new drive through fork.attachedDrives before child
+# resume; this is launch-time binding, not post-fork guest hotplug.
 set -Eeuo pipefail
 E2E_ROOT="${E2E_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
 # shellcheck source=../lib.sh
@@ -12,13 +12,25 @@ scenario_begin s06_snapshot_fork_isolation
 
 marker_a="DRIVE_E2E_S06A_${RUN_ID//[^[:alnum:]]/_}_$(random_urlsafe 8)"
 marker_b="DRIVE_E2E_S06B_${RUN_ID//[^[:alnum:]]/_}_$(random_urlsafe 8)"
+
+require_guest_drive() {
+  local sandbox_id=$1 drive_id=$2 label=$3
+  if ! guest_require_one_drive "$sandbox_id" "$drive_id" >/dev/null; then
+    fail_assert "$label guest drive discovery and host dm-crypt capacity lookup succeed"
+    return 1
+  fi
+  assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" \
+    "$label guest sector capacity matches the host dm-crypt mapper"
+  DEVICE="$DRIVE_DEV"
+}
 drive_a=$(create_drive 64 true ext4 false)
 drive_b=$(create_drive 64 true ext4 false)
 
 # --- refusal while a managed drive is attached ----------------------------
 parent=$(create_sandbox_with_drives "[$(attach_drive_json "$drive_a" false /mnt/a)]" 600)
 wait_sandbox_ready "$parent" 300 || die "parent with managed drive did not become ready"
-device=$(guest_require_one_drive "$parent" 64)
+require_guest_drive "$parent" "$drive_a" "managed-drive source"
+device="$DEVICE"
 guest_write_marker "$parent" "$device" /mnt/a "$marker_a" 4
 
 http_post "/sandboxes/$parent/snapshots" "{\"name\":\"drive-e2e-refused-${RUN_ID//[^[:alnum:]]/_}\"}"
@@ -32,7 +44,8 @@ http_post "/sandboxes/$parent/fork" '{"count":1,"timeout":300}'
 expect_code 400 "fork of a sandbox with a managed drive is refused"
 http_get "/sandboxes/$parent"
 assert_eq "$(json_get '.state')" "running" "fork refusal leaves the source running"
-device=$(guest_require_one_drive "$parent" 64)
+require_guest_drive "$parent" "$drive_a" "refused-fork source"
+device="$DEVICE"
 guest_read_marker "$parent" "$device" /mnt/a "$marker_a" >/dev/null
 http_get "/v2/sandboxes"
 if [[ "$LAST_HTTP_CODE" == "200" ]]; then
@@ -63,20 +76,21 @@ assert_eq "$(json_get '.state')" "ready" "second drive remains unattached after 
 for id in "${fork_ids[@]}"; do delete_sandbox_ok "$id"; done
 delete_sandbox_ok "$parent2"
 
-# --- fork a diskless parent with a new managed drive ---------------------
+# --- fork a diskless parent with a new managed drive before child resume ----
 drive_c=$(create_drive 64 true ext4 false)
 parent3=$(create_sandbox_with_drives '[]' 600)
 wait_sandbox_ready "$parent3" 300 || die "diskless fork-source parent3 did not become ready"
 fork_attach=$(attach_drive_json "$drive_c" false /mnt/fork)
 fork_body=$(jq -cn --argjson drives "[$fork_attach]" '{count:1,timeout:300,attachedDrives:$drives}')
 http_post "/sandboxes/$parent3/fork" "$fork_body"
-expect_code 201 "fork a diskless parent with a new managed drive"
+expect_code 201 "fork a diskless parent and bind a new managed drive before child resume"
 fork_child=$(json_get '.[0].sandbox.sandboxID // empty')
 [[ -n "$fork_child" ]] || die "fork-with-drive returned no child sandbox"
 own sandbox "$fork_child"
 wait_sandbox_ready "$fork_child" 300 || die "fork-with-drive child did not become ready"
 wait_drive_state "$drive_c" attached 90 || fail_assert "fork child owns the new managed drive"
-fork_dev=$(guest_require_one_drive "$fork_child" 64)
+require_guest_drive "$fork_child" "$drive_c" "fork child"
+fork_dev="$DEVICE"
 fork_marker="DRIVE_E2E_S06C_${RUN_ID//[^[:alnum:]]/_}_$(random_urlsafe 8)"
 guest_write_marker "$fork_child" "$fork_dev" /mnt/fork "$fork_marker" 4
 guest_read_marker "$fork_child" "$fork_dev" /mnt/fork "$fork_marker" >/dev/null
@@ -97,12 +111,14 @@ delete_sandbox_ok "$parent3"
 # --- sibling isolation from the same template ----------------------------
 sibling_a=$(create_sandbox_with_drives "[$(attach_drive_json "$drive_a" false /mnt/a)]" 600)
 wait_sandbox_ready "$sibling_a" 300 || die "sibling A did not become ready"
-dev_a=$(guest_require_one_drive "$sibling_a" 64)
+require_guest_drive "$sibling_a" "$drive_a" "sibling A"
+dev_a="$DEVICE"
 guest_write_marker "$sibling_a" "$dev_a" /mnt/a "$marker_a" 4
 
 sibling_b=$(create_sandbox_with_drives "[$(attach_drive_json "$drive_b" false /mnt/b)]" 600)
 wait_sandbox_ready "$sibling_b" 300 || die "sibling B did not become ready"
-dev_b=$(guest_require_one_drive "$sibling_b" 64)
+require_guest_drive "$sibling_b" "$drive_b" "sibling B"
+dev_b="$DEVICE"
 guest_write_marker "$sibling_b" "$dev_b" /mnt/b "$marker_b" 4
 
 guest_read_marker "$sibling_a" "$dev_a" /mnt/a "$marker_a" >/dev/null

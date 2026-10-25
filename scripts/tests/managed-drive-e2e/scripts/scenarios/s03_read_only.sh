@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # S03: readOnly=true attachment. Guest mount/read succeeds; writes through the
-# mount and (when the device itself is writable) through the block device fail.
-# The marker written before the read-only attach must be byte-identical after.
+# mounted filesystem and the raw guest block device are rejected. Data written
+# through the guest filesystem before attachment remains byte-identical.
 set -Eeuo pipefail
 E2E_ROOT="${E2E_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
 # shellcheck source=../lib.sh
@@ -10,17 +10,30 @@ trap on_scenario_exit EXIT
 scenario_begin s03_read_only
 
 marker="DRIVE_E2E_S03_${RUN_ID//[^[:alnum:]]/_}_$(random_urlsafe 8)"
+
+require_guest_drive() {
+  local sandbox_id=$1 drive_id=$2 label=$3
+  if ! guest_require_one_drive "$sandbox_id" "$drive_id" >/dev/null; then
+    fail_assert "$label guest drive discovery and host dm-crypt capacity lookup succeed"
+    return 1
+  fi
+  assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" \
+    "$label guest sector capacity matches the host dm-crypt mapper"
+  DEVICE="$DRIVE_DEV"
+}
 drive=$(create_drive 64 true ext4 false)
 sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$drive" false /mnt/data)]" 300)
 wait_sandbox_ready "$sandbox" 300 || die "read-write setup sandbox did not become ready"
-device=$(guest_require_one_drive "$sandbox" 64)
+require_guest_drive "$sandbox" "$drive" "read-write setup"
+device="$DEVICE"
 guest_write_marker "$sandbox" "$device" /mnt/data "$marker" 4
 delete_sandbox_ok "$sandbox"
 wait_drive_state "$drive" ready 90 || fail_assert "drive ready after setup delete"
 
 sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$drive" true /mnt/ro)]" 300)
 wait_sandbox_ready "$sandbox" 300 || die "read-only sandbox did not become ready"
-device=$(guest_require_one_drive "$sandbox" 64)
+require_guest_drive "$sandbox" "$drive" "read-only sandbox"
+device="$DEVICE"
 save_host_snapshot read-only-attached
 
 # Mount rw is allowed to fail (Firecracker read-only device) or to succeed
@@ -62,10 +75,23 @@ guest_expect_fail "$sandbox" "
   printf 'forbidden\\n' > /mnt/ro/forbidden.txt
 " ro-write "write through a read-only mount fails"
 
-# Informational: the Firecracker slot flag is not the contract. The consumer
-# write path asserted above is the mounted filesystem.
-guest_must "$sandbox" "set -eu; blockdev --getro '$device' || true" ro-flag
-log "guest blockdev --getro result: $(guest_stdout ro-flag)"
+# Read-only is a consumer contract: a guest-root process must not bypass it
+# through the raw virtio block device, even when the restored slot is writable.
+guest_expect_fail "$sandbox" "
+  set -eu
+  test -b '$device'
+  dd if=/dev/zero of='$device' bs=4096 count=1 conv=notrunc,fsync status=none
+" ro-raw-device-write "write through the raw device of a read-only drive fails"
+raw_write_stderr=$(cat "$SCENARIO_EVIDENCE/guest/ro-raw-device-write.err")
+if grep -Eiq 'read-only file system|input/output error|i/o error' <<<"$raw_write_stderr"; then
+  _ok "raw-device write was rejected by the read-only backing path"
+else
+  fail_assert "raw-device write failed for an unexpected reason: $raw_write_stderr"
+fi
+guest_must "$sandbox" "
+  set -eu
+  sha256sum -c /mnt/ro/checksums.txt
+" ro-integrity-after-raw-probe
 
 guest_must "$sandbox" "set -eu; umount /mnt/ro" ro-cleanup
 delete_sandbox_ok "$sandbox"
@@ -74,7 +100,8 @@ wait_drive_state "$drive" ready 90 || fail_assert "drive ready after read-only d
 # Re-attach read-write and verify no bytes changed.
 sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$drive" false /mnt/data)]" 300)
 wait_sandbox_ready "$sandbox" 300 || die "verification sandbox did not become ready"
-device=$(guest_require_one_drive "$sandbox" 64)
+require_guest_drive "$sandbox" "$drive" "read-only reattach verification"
+device="$DEVICE"
 guest_read_marker "$sandbox" "$device" /mnt/data "$marker" >/dev/null
 delete_sandbox_ok "$sandbox"
 delete_drive_ok "$drive"

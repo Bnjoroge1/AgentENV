@@ -99,7 +99,9 @@ expect_code 400 "unencrypted drive create is rejected"
 default_attach=$(jq -cn --arg id "$drive" '{driveID:$id,source:{driveID:$id}}')
 sandbox=$(create_sandbox_with_drives "[$default_attach]" 300)
 wait_sandbox_ready "$sandbox" 300 || die "default-readOnly sandbox did not become ready"
-device=$(guest_require_one_drive "$sandbox" 64)
+guest_require_one_drive "$sandbox" "$drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_must "$sandbox" "
   set -eu
   mkdir -p /mnt/default

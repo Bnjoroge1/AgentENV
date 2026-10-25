@@ -16,7 +16,9 @@ sandbox=$(create_sandbox_with_drives "[$attach]" 600)
 wait_sandbox_ready "$sandbox" 300 || die "sandbox with 1GiB drive did not become ready"
 assert_eq "$(jq -r '.state' <<<"$(curl -fsS -H "X-API-Key: $API_KEY" "$API_BASE/drives/$local_drive")")" "attached" "drive state is attached while sandbox runs"
 save_host_snapshot after-attach
-device=$(guest_require_one_drive "$sandbox" 1024)
+guest_require_one_drive "$sandbox" "$local_drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_write_marker "$sandbox" "$device" /mnt/data "$marker" 16
 guest_read_marker "$sandbox" "$device" /mnt/data "$marker" >/dev/null
 # The checksum file written by guest_write_marker must verify on this mount.
@@ -33,7 +35,9 @@ wait_drive_state "$local_drive" ready 90 || fail_assert "persistent drive return
 # Detach/reattach through a fresh sandbox.
 sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$local_drive" false /mnt/data)]" 600)
 wait_sandbox_ready "$sandbox" 300 || die "second sandbox did not become ready"
-device=$(guest_require_one_drive "$sandbox" 1024)
+guest_require_one_drive "$sandbox" "$local_drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_read_marker "$sandbox" "$device" /mnt/data "$marker" >/dev/null
 delete_sandbox_ok "$sandbox"
 wait_drive_state "$local_drive" ready 90 || fail_assert "drive ready after second delete"
@@ -51,7 +55,9 @@ cli_sandbox=$(tail -n 1 "$SCENARIO_EVIDENCE/cli-start.out" | tr -d '[:space:]')
 [[ "$cli_sandbox" =~ ^[0-9a-f-]{36}$ ]] || die "aenv start did not print a sandbox id: $cli_sandbox"
 own sandbox "$cli_sandbox"
 wait_sandbox_ready "$cli_sandbox" 300 || die "CLI-started sandbox did not become ready"
-device=$(guest_require_one_drive "$cli_sandbox" 1024)
+guest_require_one_drive "$cli_sandbox" "$local_drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_read_marker "$cli_sandbox" "$device" /mnt/data "$marker" >/dev/null
 delete_sandbox_ok "$cli_sandbox"
 wait_drive_state "$local_drive" ready 90 || fail_assert "drive ready after CLI sandbox delete"

@@ -10,23 +10,25 @@ export E2E_ROOT RUN_ID
 
 problems=()
 [[ "$(id -u)" == "0" ]] || problems+=("harness must run as root inside the isolated privileged container (uid=$(id -u))")
-# Docker gives the container a tmpfs /dev, so ublk char/block nodes created
-# after boot never appear. Mounting devtmpfs exposes the kernel's own device
-# view, which is what a normal host has.
-if [[ "$(findmnt -no FSTYPE /dev 2>/dev/null || true)" != "devtmpfs" ]]; then
-  mount -t devtmpfs devtmpfs /dev 2>/dev/null || problems+=("could not mount devtmpfs on /dev")
+# A devtmpfs view lets the kernel publish only real devices into this
+# container's private /dev. No host device nodes or ublk ranges are created.
+if ! devtmpfs_mounted; then
+  mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+  devtmpfs_mounted || problems+=("could not mount devtmpfs on /dev")
 fi
 # devtmpfs does not necessarily carry the /dev/mapper directory, and
 # libdevmapper needs it to create device nodes without udev.
 mkdir -p /dev/mapper
-for cmd in curl jq dmsetup cryptsetup mkfs.ext4 losetup blockdev truncate findmnt ip; do
+for cmd in curl jq dmsetup cryptsetup mkfs.ext4 losetup blockdev truncate findmnt ip du cut python3; do
   command -v "$cmd" >/dev/null 2>&1 || problems+=("missing command: $cmd")
 done
 [[ -x "$SERVER_BIN" ]] || problems+=("server binary not executable: $SERVER_BIN")
 [[ -x "$AENV_BIN" ]] || problems+=("aenv CLI not executable: $AENV_BIN")
 [[ -x "$UBLK_DAEMON_BIN" ]] || problems+=("uvm-ublk-daemon not executable: $UBLK_DAEMON_BIN")
-[[ -x "$REGISTRY_BIN" ]] || problems+=("registry binary not executable: $REGISTRY_BIN (run scripts/host-prepare.sh on the host)")
-[[ -x "$REGCTL" ]] || problems+=("regctl not executable: $REGCTL")
+if [[ "${DRIVE_E2E_R2_GOLDEN:-0}" != "1" ]]; then
+  [[ -x "$REGISTRY_BIN" ]] || problems+=("registry binary not executable: $REGISTRY_BIN (run scripts/host-prepare.sh on the host)")
+  [[ -x "$REGCTL" ]] || problems+=("regctl not executable: $REGCTL")
+fi
 if command -v ldd >/dev/null 2>&1; then
   for bin in "$SERVER_BIN" "$AENV_BIN" "$UBLK_DAEMON_BIN" /usr/sbin/dmsetup; do
     [[ -e "$bin" ]] || continue
@@ -38,15 +40,39 @@ fi
 for dev in /dev/kvm /dev/mapper/control /dev/loop-control /dev/net/tun /dev/ublk-control; do
   [[ -e "$dev" ]] || problems+=("missing device node: $dev")
 done
-for f in \
-  "$DEPS_PATH/firecracker/1.15.1-patch-v1/firecracker" \
-  "$DEPS_PATH/kernel/vmlinux-6.1.175/vmlinux.bin" \
-  "$DEPS_PATH/tools/0.1.0/tools.ext4" \
-  "$DEPS_PATH/overlaybd/bin/overlaybd-create"; do
-  [[ -f "$f" ]] || problems+=("missing runtime dependency: $f")
-done
-if [[ ! -d "$SEED_OCI" && ! -f "$SEED_TAR" && "${DRIVE_E2E_ALLOW_EGRESS:-0}" != "1" ]]; then
-  problems+=("missing base image seed: $SEED_OCI or $SEED_TAR (run scripts/host-prepare.sh on the host, or set DRIVE_E2E_ALLOW_EGRESS=1)")
+if [[ "${DRIVE_E2E_R2_GOLDEN:-0}" == "1" ]]; then
+  if [[ ! -f "$STATE/r2-golden.json" ]]; then
+    problems+=("R2 golden metadata missing: run scripts/r2-golden-prepare.sh")
+  elif command -v jq >/dev/null 2>&1; then
+    fc_version=$(jq -r '.runtime_versions.firecracker_version // empty' "$STATE/r2-golden.json")
+    tools_version=$(jq -r '.runtime_versions.tools_drive_version // empty' "$STATE/r2-golden.json")
+    kernel_rel=$(jq -r '.active_node_kernel_deps_relative_path // empty' "$STATE/r2-golden.json")
+    if [[ -z "$fc_version" || -z "$tools_version" || -z "$kernel_rel" ]]; then
+      problems+=("R2 golden metadata is missing a required runtime dependency reference")
+    else
+      [[ -x "$DEPS_PATH/firecracker/$fc_version/firecracker" ]] ||
+        problems+=("missing matching Firecracker binary: $DEPS_PATH/firecracker/$fc_version/firecracker")
+      [[ -f "$DEPS_PATH/tools/$tools_version/tools.ext4" ]] ||
+        problems+=("missing matching tools drive: $DEPS_PATH/tools/$tools_version/tools.ext4")
+      [[ -f "$DEPS_PATH/$kernel_rel" ]] ||
+        problems+=("missing active node-configured kernel image: $DEPS_PATH/$kernel_rel")
+    fi
+  else
+    problems+=("jq is required to read R2 golden runtime metadata")
+  fi
+  [[ -f "$DEPS_PATH/overlaybd/bin/overlaybd-create" ]] ||
+    problems+=("missing runtime dependency: $DEPS_PATH/overlaybd/bin/overlaybd-create")
+else
+  for f in \
+    "$DEPS_PATH/firecracker/1.15.1-patch-v1/firecracker" \
+    "$DEPS_PATH/kernel/vmlinux-6.1.175/vmlinux.bin" \
+    "$DEPS_PATH/tools/0.1.0/tools.ext4" \
+    "$DEPS_PATH/overlaybd/bin/overlaybd-create"; do
+    [[ -f "$f" ]] || problems+=("missing runtime dependency: $f")
+  done
+  if [[ ! -d "$SEED_OCI" && ! -f "$SEED_TAR" && "${DRIVE_E2E_ALLOW_EGRESS:-0}" != "1" ]]; then
+    problems+=("missing base image seed: $SEED_OCI or $SEED_TAR (run scripts/host-prepare.sh on the host, or set DRIVE_E2E_ALLOW_EGRESS=1)")
+  fi
 fi
 mkdir -p "$STATE_ROOT" "$EVIDENCE_ROOT"
 # `server --setup` installs the packaged default at this path on a real host.
@@ -85,8 +111,12 @@ mkdir -p "$EVIDENCE_DIR"
   echo "server=$SERVER_BIN"
   echo "aenv=$AENV_BIN"
   echo "deps=$DEPS_PATH"
-  echo "pool=$POOL data=${POOL_DATA_MB}MiB meta=${POOL_META_MB}MiB"
-  echo "api=$API_BASE registry=$REGISTRY_BASE image=$BASE_IMAGE"
+  if [[ "${DRIVE_E2E_R2_GOLDEN:-0}" == "1" ]]; then
+    echo "golden_alias=${DRIVE_E2E_GOLDEN_ALIAS:-unknown} golden_snapshot_id=${DRIVE_E2E_GOLDEN_SNAPSHOT_ID:-unknown}"
+    echo "golden_firecracker=$(jq -r '.runtime_versions.firecracker_version' "$STATE/r2-golden.json") tools=$(jq -r '.runtime_versions.tools_drive_version' "$STATE/r2-golden.json")"
+  else
+    echo "api=$API_BASE registry=$REGISTRY_BASE image=$BASE_IMAGE"
+  fi
   echo "free_kb=$avail_kb mem_available_kb=$mem_avail"
   echo "guest_base_disks=${DRIVE_E2E_GUEST_BASE_DISKS:-vda vdb}"
   echo "dmsetup=$(dmsetup --version 2>&1 | head -n 1)"

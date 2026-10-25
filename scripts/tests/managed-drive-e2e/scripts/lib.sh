@@ -118,6 +118,18 @@ need_file() {
   [[ -x "$1" ]] || prereq_missing "required file is not executable: $1"
 }
 
+devtmpfs_mounted() {
+  local fstype
+  while IFS= read -r fstype; do
+    [[ "$fstype" == "devtmpfs" ]] && return 0
+  done < <(findmnt -rn -T /dev -o FSTYPE 2>/dev/null || true)
+  return 1
+}
+
+require_devtmpfs() {
+  devtmpfs_mounted || die "safe ublk device discovery requires devtmpfs mounted at /dev; run scripts/preflight.sh first"
+}
+
 random_urlsafe() {
   local n=${1:-32}
   head -c "$n" /dev/urandom | od -An -tx1 | tr -d ' \n'
@@ -253,15 +265,17 @@ expect_code() {
     fail_assert "$description (expected HTTP $want, got $LAST_HTTP_CODE; body: $(printf '%s' "$LAST_HTTP_BODY" | head -c 400))"
   fi
 }
-
 expect_code_in() {
-  local want=$1 description=$2
-  local code
-  for code in $want; do
+  local want=$1 description=$2 code
+  local IFS=' '
+  local -a allowed=()
+  read -r -a allowed <<< "$want"
+  for code in "${allowed[@]}"; do
     if [[ "$LAST_HTTP_CODE" == "$code" ]]; then _ok "$description (HTTP $code)"; return 0; fi
   done
   fail_assert "$description (expected HTTP one of [$want], got $LAST_HTTP_CODE; body: $(printf '%s' "$LAST_HTTP_BODY" | head -c 400))"
 }
+
 
 assert_rfc3339() {
   local value=$1 description=$2
@@ -320,14 +334,113 @@ http_delete() { http_request DELETE "$1" '' "${2:-yes}"; }
 
 json_get() { jq -r "$1" <<<"$LAST_HTTP_BODY"; }
 
+golden_snapshot_id() {
+  [[ -n "${DRIVE_E2E_GOLDEN_SNAPSHOT_ID:-}" ]] ||
+    die "DRIVE_E2E_GOLDEN_SNAPSHOT_ID is missing; run scripts/r2-golden-prepare.sh first"
+  printf '%s' "$DRIVE_E2E_GOLDEN_SNAPSHOT_ID"
+}
+
+r2_cache_audit() {
+  local label=${1:?cache audit label is required}
+  local output="$EVIDENCE_DIR/r2-cache-bytes.tsv"
+  local cache_paths cache path allocated apparent
+  local total_allocated=0 total_apparent=0 total_unknown=0
+
+  cache_paths=$(python3 - "$STATE/config.toml" "$STATE" <<'PY'
+import json
+import sys
+import tomllib
+from pathlib import Path
+
+config_path = Path(sys.argv[1])
+state = Path(sys.argv[2]).resolve()
+
+def safe_state_path(value, config_dir):
+    if not value:
+        return "UNKNOWN"
+    path = Path(value)
+    if not path.is_absolute():
+        path = config_dir / path
+    try:
+        path = path.resolve(strict=False)
+        path.relative_to(state)
+    except (OSError, ValueError):
+        return "UNKNOWN"
+    return str(path)
+
+def cache_dir(global_path, config_dir):
+    path = Path(global_path)
+    if not path.is_absolute():
+        path = config_dir / path
+    try:
+        value = json.loads(path.read_text()).get("cacheConfig", {}).get("cacheDir")
+    except (OSError, json.JSONDecodeError):
+        return ""
+    return value if isinstance(value, str) else ""
+
+try:
+    config = tomllib.loads(config_path.read_text())
+    config_dir = config_path.parent
+    home = Path(config.get("home_path", state / "home"))
+    if not home.is_absolute():
+        home = config_dir / home
+    overlaybd = config.get("ublk", {}).get("overlaybd", {})
+    rootfs_global = overlaybd.get("global_config_path") or str(home / "overlaybd/overlaybd-global.json")
+    memory_global = config.get("memory_snapshot", {}).get("overlaybd_global_config_path") or str(home / "overlaybd/mem-overlaybd-global.json")
+    snapshot_cache = config.get("snapshot", {}).get("local_cache_path", "")
+    paths = (
+        ("snapshot_artifacts", safe_state_path(snapshot_cache, config_dir)),
+        ("rootfs_remote_blocks", safe_state_path(cache_dir(rootfs_global, config_dir), config_dir)),
+        ("memory_remote_blocks", safe_state_path(cache_dir(memory_global, config_dir), config_dir)),
+    )
+except (OSError, tomllib.TOMLDecodeError):
+    paths = tuple((name, "UNKNOWN") for name in ("snapshot_artifacts", "rootfs_remote_blocks", "memory_remote_blocks"))
+
+for name, path in paths:
+    print(f"{name}\t{path}")
+PY
+  ) || cache_paths=""
+  if [[ -z "$cache_paths" ]]; then
+    cache_paths=$'snapshot_artifacts\tUNKNOWN\nrootfs_remote_blocks\tUNKNOWN\nmemory_remote_blocks\tUNKNOWN'
+  fi
+
+  [[ -f "$output" ]] || printf 'label\tcache\tpath\tallocated_bytes\tapparent_bytes\ttransfer_bytes\n' > "$output"
+  while IFS=$'\t' read -r cache path; do
+    [[ -n "$cache" ]] || continue
+    if [[ "$path" == "UNKNOWN" ]]; then
+      allocated=UNKNOWN
+      apparent=UNKNOWN
+      total_unknown=1
+    elif [[ -d "$path" ]]; then
+      if ! allocated=$(du -s --block-size=1 -- "$path" | cut -f1) ||
+         ! apparent=$(du -s --apparent-size --block-size=1 -- "$path" | cut -f1); then
+        allocated=UNKNOWN
+        apparent=UNKNOWN
+        total_unknown=1
+      else
+        total_allocated=$((total_allocated + allocated))
+        total_apparent=$((total_apparent + apparent))
+      fi
+    else
+      allocated=0
+      apparent=0
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\tUNKNOWN\n' "$label" "$cache" "$path" "$allocated" "$apparent" >> "$output"
+  done <<< "$cache_paths"
+  if (( total_unknown )); then
+    printf '%s\ttotal\t%s\tUNKNOWN\tUNKNOWN\tUNKNOWN\n' "$label" "$STATE" >> "$output"
+  else
+    printf '%s\ttotal\t%s\t%s\t%s\tUNKNOWN\n' "$label" "$STATE" "$total_allocated" "$total_apparent" >> "$output"
+  fi
+}
+
 # ----------------------------------------------------------------- ownership
 
 own() {
   local kind=$1 id=$2 extra=${3:-}
-  # Callers pass an explicit empty string when there is nothing to record;
-  # normalise it (and anything unparseable) to an empty JSON object so the
-  # inventory line is always valid JSON.
-  if [[ -z "$extra" ]] || ! jq -e . >/dev/null 2>&1 <<<"$extra"; then extra='{}'; fi
+  [[ -n "$extra" ]] || extra='{}'
+  jq -e 'type == "object"' >/dev/null 2>&1 <<<"$extra" ||
+    die "ownership metadata for $kind:$id must be a JSON object"
   local line
   line=$(jq -cn --arg run "$RUN_ID" --arg profile "$PROFILE" --arg kind "$kind" \
     --arg id "$id" --arg created "$(date -u +%FT%TZ)" --argjson extra "$extra" \
@@ -353,6 +466,107 @@ owned_ids() {
   [[ -f "$STATE/ownership.jsonl" ]] || return 0
   jq -r --arg kind "$kind" 'select(.kind==$kind) | .id' "$STATE/ownership.jsonl" | sort -u
 }
+write_config() {
+  local snapshot_config="p2p_enabled = false"
+  local golden_id="${DRIVE_E2E_GOLDEN_SNAPSHOT_ID:-}"
+  local firecracker_config="" kernel_config="" tools_config=""
+  if [[ -n "$golden_id" ]]; then
+    local fc_version tools_version kernel_rel
+    [[ -f "$STATE/r2-golden.json" ]] || die "R2 golden metadata missing; run scripts/r2-golden-prepare.sh first"
+    [[ -f "$STATE/r2-golden-oss.toml" ]] || die "isolated OSS config missing; run scripts/r2-golden-prepare.sh first"
+    fc_version=$(jq -er '.runtime_versions.firecracker_version | strings | select(test("^[A-Za-z0-9._+-]+$"))' "$STATE/r2-golden.json") ||
+      die "golden metadata has no usable Firecracker version"
+    tools_version=$(jq -er '.runtime_versions.tools_drive_version | strings | select(test("^[0-9A-Za-z.+-]+$"))' "$STATE/r2-golden.json") ||
+      die "golden metadata has no usable tools-drive version"
+    kernel_rel=$(jq -er '.active_node_kernel_deps_relative_path | strings | select(length > 0)' "$STATE/r2-golden.json") ||
+      die "active node kernel dependency path is missing"
+    [[ -x "$DEPS_PATH/firecracker/$fc_version/firecracker" ]] ||
+      die "matching golden Firecracker binary is missing: $DEPS_PATH/firecracker/$fc_version/firecracker"
+    [[ -f "$DEPS_PATH/tools/$tools_version/tools.ext4" ]] ||
+      die "matching golden tools drive is missing: $DEPS_PATH/tools/$tools_version/tools.ext4"
+    [[ -f "$DEPS_PATH/$kernel_rel" ]] ||
+      die "active node kernel image from configured node settings is missing: $DEPS_PATH/$kernel_rel"
+    snapshot_config=$(printf 'repository_backend = "oss"\nlocal_cache_path = "%s"\np2p_enabled = false' "$STATE/r2-snapshot-cache")
+    firecracker_config=$(printf 'version = "%s"\nbinary_path = "%s"\n' "$fc_version" "$DEPS_PATH/firecracker/$fc_version/firecracker")
+    kernel_config=$(printf '[kernel]\nimage_path = "%s"\n' "$DEPS_PATH/$kernel_rel")
+    tools_config=$(printf '[tools]\nversion = "%s"\n' "$tools_version")
+  fi
+  cat > "$STATE/config.toml" <<EOF
+home_path = "$STATE/home"
+runtime_path = "$STATE/run"
+deps_path = "$DEPS_PATH"
+virtualization_mode = "kvm"
+
+[firecracker]
+$firecracker_config
+cpu_affinity = "0-7"
+log_level = "Info"
+
+$kernel_config
+$tools_config
+[drive]
+enabled = true
+thin_pool = "$POOL"
+max_size_mb = $MAX_SIZE_MB
+max_total_size_mb = $MAX_TOTAL_SIZE_MB
+max_drives = $MAX_DRIVES
+max_drives_per_sandbox = $MAX_DRIVES_PER_SANDBOX
+data_usage_limit_percent = $DATA_LIMIT_PERCENT
+metadata_usage_limit_percent = $META_LIMIT_PERCENT
+metadata_reserve_blocks = 16
+minimum_free_bytes = $MIN_FREE_BYTES
+state_dir = "$STATE/home/drives"
+
+[orchestrator]
+default_sandbox_timeout_secs = 600
+auto_evict_interval_ms = 1000
+
+[snapshot]
+$snapshot_config
+
+[observability]
+enabled = false
+
+[sandbox_proxy]
+domains = []
+
+[pool]
+low_watermark = 0
+high_watermark = 0
+
+[pool.network]
+maintenance_enabled = false
+
+[pool.block]
+enabled = false
+startup_prewarm = false
+
+[pool.firecracker]
+enabled = false
+startup_prewarm = false
+
+[ublk]
+daemon_binary_path = "$UBLK_DAEMON_BIN"
+daemon_metrics_listen_addr = ""
+EOF
+  chmod 600 "$STATE/config.toml"
+  if [[ -n "$golden_id" ]]; then
+    cat "$STATE/r2-golden-oss.toml" >> "$STATE/config.toml"
+    cat >> "$STATE/config.toml" <<EOF
+
+[image.cache]
+root_dir = "$STATE/r2-image-cache"
+
+[image.cache.remote_blocks]
+max_size_gb = 2
+
+[memory_snapshot.background_download]
+enable = false
+EOF
+    chmod 600 "$STATE/config.toml"
+  fi
+}
+
 
 # ------------------------------------------------------------------- waiting
 
@@ -434,64 +648,6 @@ wait_sandbox_ready() {
 
 # -------------------------------------------------------------- server setup
 
-write_config() {
-  cat > "$STATE/config.toml" <<EOF
-home_path = "$STATE/home"
-runtime_path = "$STATE/run"
-deps_path = "$DEPS_PATH"
-virtualization_mode = "kvm"
-
-[firecracker]
-cpu_affinity = "0-7"
-log_level = "Info"
-
-[drive]
-enabled = true
-thin_pool = "$POOL"
-max_size_mb = $MAX_SIZE_MB
-max_total_size_mb = $MAX_TOTAL_SIZE_MB
-max_drives = $MAX_DRIVES
-max_drives_per_sandbox = $MAX_DRIVES_PER_SANDBOX
-data_usage_limit_percent = $DATA_LIMIT_PERCENT
-metadata_usage_limit_percent = $META_LIMIT_PERCENT
-metadata_reserve_blocks = 16
-minimum_free_bytes = $MIN_FREE_BYTES
-state_dir = "$STATE/home/drives"
-
-[orchestrator]
-default_sandbox_timeout_secs = 600
-auto_evict_interval_ms = 1000
-
-[snapshot]
-p2p_enabled = false
-
-[observability]
-enabled = false
-
-[sandbox_proxy]
-domains = []
-
-[pool]
-low_watermark = 0
-high_watermark = 0
-
-[pool.network]
-maintenance_enabled = false
-
-[pool.block]
-enabled = false
-startup_prewarm = false
-
-[pool.firecracker]
-enabled = false
-startup_prewarm = false
-
-[ublk]
-daemon_binary_path = "$UBLK_DAEMON_BIN"
-daemon_metrics_listen_addr = ""
-EOF
-  chmod 600 "$STATE/config.toml"
-}
 
 serve_env() {
   printf '%s\n' \
@@ -512,7 +668,7 @@ serve_env() {
 }
 
 start_server() {
-  start_devnode_watcher
+  require_devtmpfs
   local mode=${1:-start}
   need_file "$SERVER_BIN"
   mkdir -p "$STATE/run" "$STATE/logs" "$STATE/home/drives"
@@ -577,38 +733,6 @@ restart_server_crash() {
 
 # --------------------------------------------------------------- local registry
 
-# The container has no udev, so ublk char/block nodes never appear under
-# /dev. Watch the kernel's sysfs view and create the matching nodes; ublk
-# allocates them dynamically when the daemon starts a device.
-start_devnode_watcher() {
-  [[ -n "${DEVNODE_WATCH_PID:-}" ]] && return 0
-  # ublk char devices are numbered `ublkc<id>` with minor == id and a single
-  # dynamic major, so the whole range can be created up front. The daemon
-  # opens the node as soon as it allocates a device and cannot wait for udev.
-  local major i
-  major=$(awk '$2 == "ublk-char" { print $1; exit }' /proc/devices 2>/dev/null || true)
-  if [[ -n "$major" ]]; then
-    for i in $(seq 0 255); do
-      [[ -e "/dev/ublkc$i" ]] || mknod "/dev/ublkc$i" c "$major" "$i" 2>/dev/null || true
-    done
-  fi
-  (
-    while :; do
-      for f in /sys/class/ublk-char/*/dev /sys/class/block/ublkb*/dev; do
-        [[ -r "$f" ]] || continue
-        name=$(basename "$(dirname "$f")")
-        [[ -e "/dev/$name" ]] && continue
-        read -r major minor < "$f" || continue
-        kind=c; [[ "$f" == /sys/class/block/* ]] && kind=b
-        mknod "/dev/$name" "$kind" "$major" "$minor" 2>/dev/null || true
-        chmod 660 "/dev/$name" 2>/dev/null || true
-      done
-      sleep 0.1
-    done
-  ) &
-  DEVNODE_WATCH_PID=$!
-  own process "$DEVNODE_WATCH_PID" '{"role":"devnode-watcher"}'
-}
 
 registry_start() {
   need_file "$REGISTRY_BIN"
@@ -921,16 +1045,47 @@ EOF
 }
 
 guest_require_one_drive() {
-  local id=$1 expected_mb=$2
-  local lines count dev sectors name
-  lines=$(guest_disk_lines "$id")
+  local id=$1 drive_id=$2
+  local lines count dev sectors crypt_name host_bytes host_sectors audit
+  DRIVE_DEV=""
+  DRIVE_GUEST_SECTORS=""
+  DRIVE_HOST_BYTES=""
+  DRIVE_HOST_SECTORS=""
+  DRIVE_CRYPT_MAPPER=""
+  lines=$(guest_disk_lines "$id") || return 1
   count=$(printf '%s\n' "$lines" | sed '/^$/d' | wc -l | tr -d ' ')
-  assert_eq "$count" "1" "guest sees exactly one attached block drive"
+  if [[ "$count" != "1" ]]; then
+    log "guest $id sees $count user block drives; expected exactly one"
+    return 1
+  fi
   dev=$(printf '%s\n' "$lines" | awk 'NF{print $1; exit}')
   sectors=$(printf '%s\n' "$lines" | awk 'NF{print $2; exit}')
-  [[ -n "$dev" ]] || die "guest did not report an attached drive"
-  assert_eq "$sectors" "$((expected_mb * 2048))" "guest drive size is ${expected_mb}MiB"
-  printf '/dev/%s' "$dev"
+  if [[ -z "$dev" || ! "$sectors" =~ ^[0-9]+$ ]]; then
+    log "guest $id did not report a valid attached block device"
+    return 1
+  fi
+  crypt_name=$(drive_crypt_name "$drive_id")
+  if ! drive_dm_exists "$crypt_name"; then
+    log "drive $drive_id has no active dm-crypt mapper: $crypt_name"
+    return 1
+  fi
+  if ! host_bytes=$(blockdev --getsize64 "/dev/mapper/$crypt_name"); then
+    log "cannot read dm-crypt capacity for drive $drive_id"
+    return 1
+  fi
+  if [[ ! "$host_bytes" =~ ^[0-9]+$ ]] || (( host_bytes % 512 != 0 )); then
+    log "dm-crypt capacity is not a sector-aligned byte count for drive $drive_id"
+    return 1
+  fi
+  host_sectors=$((host_bytes / 512))
+  DRIVE_DEV="/dev/$dev"
+  DRIVE_GUEST_SECTORS=$sectors
+  DRIVE_HOST_BYTES=$host_bytes
+  DRIVE_HOST_SECTORS=$host_sectors
+  DRIVE_CRYPT_MAPPER=$crypt_name
+  audit="$SCENARIO_EVIDENCE/guest/drive-capacity.tsv"
+  [[ -f "$audit" ]] || printf 'sandbox_id\tdrive_id\tguest_device\tguest_sectors\tdm_crypt_bytes\tdm_crypt_sectors\n' > "$audit"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$drive_id" "$DRIVE_DEV" "$sectors" "$host_bytes" "$host_sectors" >> "$audit"
 }
 
 guest_mount_rw() {
@@ -960,7 +1115,7 @@ guest_write_marker() {
     while [ \$i -lt 4096 ]; do printf '%s\n' '$marker'; i=\$((i+1)); done > '$mnt/marker.txt'
     dd if=/dev/zero of='$mnt/blob.bin' bs=1M count=$bytes conv=fsync status=none
     sync
-    sha256sum '$mnt/marker.txt' '$mnt/blob.bin' > '$mnt/checksums.txt'
+    ( cd '$mnt' && sha256sum marker.txt blob.bin > checksums.txt )
     cat '$mnt/checksums.txt'
   " "write-$(basename "$mnt")"
   guest_umount "$id" "$mnt"
@@ -975,7 +1130,7 @@ guest_read_marker() {
     mount -t ext4 -o ro '$dev' '$mnt'
     test \"\$(head -n 1 '$mnt/marker.txt')\" = '$marker'
     cat '$mnt/checksums.txt'
-    sha256sum -c '$mnt/checksums.txt'
+    ( cd '$mnt' && sha256sum -c checksums.txt )
     umount '$mnt'
   " "read-$(basename "$mnt")"
   guest_stdout "read-$(basename "$mnt")"

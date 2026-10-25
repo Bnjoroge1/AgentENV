@@ -38,7 +38,9 @@ chmod 600 "$backup"
 assert_master_key_shape
 sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$kd" false /mnt/data)]" 3600)
 wait_sandbox_ready "$sandbox" 300 || die "key-test sandbox did not become ready"
-device=$(guest_require_one_drive "$sandbox" 64)
+guest_require_one_drive "$sandbox" "$kd" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_write_marker "$sandbox" "$device" /mnt/data "$marker" 4
 http_post "/sandboxes/$sandbox/pause" '{}'
 expect_code 204 "pause key-test sandbox"
@@ -117,7 +119,9 @@ assert_master_key_shape
 fresh=$(create_drive 64 true ext4 false)
 fresh_sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$fresh" false /mnt/fresh)]" 300)
 wait_sandbox_ready "$fresh_sandbox" 300 || die "post-recovery sandbox did not become ready"
-fresh_dev=$(guest_require_one_drive "$fresh_sandbox" 64)
+guest_require_one_drive "$fresh_sandbox" "$fresh" || die "cannot resolve the attached drive in guest"
+fresh_dev=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "fresh guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 fresh_marker="DRIVE_E2E_S08_FRESH_${RUN_ID//[^[:alnum:]]/_}_$(random_urlsafe 8)"
 guest_write_marker "$fresh_sandbox" "$fresh_dev" /mnt/fresh "$fresh_marker" 2
 guest_read_marker "$fresh_sandbox" "$fresh_dev" /mnt/fresh "$fresh_marker" >/dev/null
@@ -126,9 +130,11 @@ delete_drive_ok "$fresh"
 
 # --- resume the original paused sandbox with the correct key --------------
 http_post "/sandboxes/$sandbox/resume" '{}'
-expect_code 204 "resume key-test sandbox after key recovery"
+expect_code 201 "resume key-test sandbox after key recovery"
 wait_sandbox_ready "$sandbox" 300 || die "key-test sandbox did not resume"
-device=$(guest_require_one_drive "$sandbox" 64)
+guest_require_one_drive "$sandbox" "$kd" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_read_marker "$sandbox" "$device" /mnt/data "$marker" >/dev/null
 delete_sandbox_ok "$sandbox"
 wait_drive_state "$kd" ready 90 || fail_assert "key-test drive ready after delete"

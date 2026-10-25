@@ -12,7 +12,9 @@ marker="DRIVE_E2E_S05_${RUN_ID//[^[:alnum:]]/_}_$(random_urlsafe 8)"
 drive=$(create_drive 128 true ext4 false)
 sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$drive" false /mnt/data)]" 600)
 wait_sandbox_ready "$sandbox" 300 || die "sandbox with drive did not become ready"
-device=$(guest_require_one_drive "$sandbox" 128)
+guest_require_one_drive "$sandbox" "$drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_write_marker "$sandbox" "$device" /mnt/data "$marker" 8
 # Capture the thin device id while the drive is mapped: the catalog is a
 # RocksDB database, so the live device-mapper table is the only readable
@@ -34,9 +36,11 @@ expect_code 409 "delete attached drive returns 409"
 wait_drive_state "$drive" attached 30 || fail_assert "drive still attached after refused delete"
 
 http_post "/sandboxes/$sandbox/resume" '{}'
-expect_code 204 "resume sandbox"
+expect_code 201 "resume sandbox (201 + Sandbox body)"
 wait_sandbox_ready "$sandbox" 300 || die "sandbox did not resume"
-device=$(guest_require_one_drive "$sandbox" 128)
+guest_require_one_drive "$sandbox" "$drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_read_marker "$sandbox" "$device" /mnt/data "$marker" >/dev/null
 
 # --- crash restart while paused -------------------------------------------
@@ -53,9 +57,11 @@ assert_eq "$LAST_HTTP_CODE" "200" "paused sandbox record restored after crash re
 assert_eq "$(json_get '.state')" "paused" "restored sandbox is still paused"
 save_host_snapshot after-crash-restart
 http_post "/sandboxes/$sandbox/resume" '{}'
-expect_code 204 "resume sandbox after crash restart"
+expect_code 201 "resume sandbox after crash restart"
 wait_sandbox_ready "$sandbox" 300 || die "sandbox did not resume after crash restart"
-device=$(guest_require_one_drive "$sandbox" 128)
+guest_require_one_drive "$sandbox" "$drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_read_marker "$sandbox" "$device" /mnt/data "$marker" >/dev/null
 delete_sandbox_ok "$sandbox"
 wait_drive_state "$drive" ready 120 || fail_assert "drive ready after crash-restart sandbox delete"
@@ -83,7 +89,9 @@ assert_eq "$(json_get '.state')" "ready" "drive remains ready after stale-mappin
 # Attach again: the thin volume (and its data) survived mapping repairs.
 sandbox=$(create_sandbox_with_drives "[$(attach_drive_json "$drive" false /mnt/data)]" 600)
 wait_sandbox_ready "$sandbox" 300 || die "post-reconcile sandbox did not become ready"
-device=$(guest_require_one_drive "$sandbox" 128)
+guest_require_one_drive "$sandbox" "$drive" || die "cannot resolve the attached drive in guest"
+device=$DRIVE_DEV
+assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
 guest_read_marker "$sandbox" "$device" /mnt/data "$marker" >/dev/null
 delete_sandbox_ok "$sandbox"
 wait_drive_state "$drive" ready 90 || fail_assert "drive ready after post-reconcile delete"
