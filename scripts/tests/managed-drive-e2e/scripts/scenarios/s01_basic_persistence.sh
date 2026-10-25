@@ -26,7 +26,7 @@ guest_must "$sandbox" "
   set -eu
   mkdir -p /mnt/data
   mount -t ext4 -o ro '$device' /mnt/data
-  sha256sum -c /mnt/data/checksums.txt
+  ( cd /mnt/data && sha256sum -c checksums.txt )
   umount /mnt/data
 " checksum-after-write
 delete_sandbox_ok "$sandbox"

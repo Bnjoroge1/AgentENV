@@ -179,7 +179,7 @@ while IFS= read -r id; do
 done < "$new_ids"
 dm_after="$SCENARIO_EVIDENCE/disconnect-dm-after.txt"
 dmsetup ls --noheadings 2>/dev/null | awk '$1 ~ /^aenv-drive-/ {print $1}' | sort -u > "$dm_after" || true
-untracked=$(comm -13 "$dm_before" "$dm_after" | grep -v '^aenv-drive-ledger$' | sed '/^$/d' | wc -l | tr -d ' ')
+untracked=$(comm -13 "$dm_before" "$dm_after" | grep -v '^aenv-drive-ledger$' | sed '/^$/d' | wc -l | tr -d ' ' || true)
 assert_eq "$untracked" "0" "disconnected drive create left no untracked device-mapper object"
 
 scenario_finish passed passed

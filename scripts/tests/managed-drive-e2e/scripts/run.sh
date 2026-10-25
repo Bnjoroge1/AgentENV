@@ -111,7 +111,7 @@ run_main_scenario s09_validation_negative "$E2E_ROOT/scripts/scenarios/s09_valid
 cp "$SERVER_LOG" "$EVIDENCE_DIR/logs/server-main.log" 2>/dev/null || true
 cp "$STATE/ownership.jsonl" "$EVIDENCE_DIR/ownership-main.jsonl" 2>/dev/null || true
 stop_server KILL
-kill_own_runtime_children || true
+kill_our_processes || true
 pool_cleanup || true
 
 run_profile_scenario() {

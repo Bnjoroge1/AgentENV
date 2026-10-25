@@ -45,10 +45,61 @@ loop_detach_owned() {
   losetup -d "$dev" 2>/dev/null || true
 }
 
+device_pool_target() {
+  dmsetup table "$1" 2>/dev/null | awk '$3 == "thin" { print $4; exit }'
+}
+
+target_pool_exists() {
+  local target=$1
+  [[ -n "$target" ]] || return 1
+  # A thin table may address the pool by name or by "major:minor".
+  # `dmsetup info` resolves names only, so query device numbers through sysfs.
+  if [[ "$target" == *:* ]]; then
+    [[ -e "/sys/dev/block/$target" ]]
+    return
+  fi
+  dmsetup info "$target" >/dev/null 2>&1
+}
+
+# A stale ledger is the only mapping that blocks a new run: DriveManager
+# refuses to initialize while `aenv-drive-ledger` names another pool. Removing
+# stale drive mappings is left to `pool_cleanup`, because a mapping whose
+# creator is still in uninterruptible I/O cannot be removed and must not wedge
+# startup.
+remove_stale_ledger() {
+  local target
+  drive_dm_exists aenv-drive-ledger || return 0
+  target=$(device_pool_target aenv-drive-ledger)
+  target_pool_exists "$target" && return 0
+  log "removing stale engine ledger (pool ${target:-unknown} no longer exists)"
+  dmsetup remove aenv-drive-ledger >/dev/null 2>&1 ||
+    dmsetup remove -f aenv-drive-ledger >/dev/null 2>&1 || true
+}
+
+# Remove every drive mapping whose pool no longer exists. Used during cleanup
+# only; a crashed run's leftover mappings are otherwise harmless.
+remove_stale_engine_mappings() {
+  local name target crypt
+  remove_stale_ledger
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    target=$(device_pool_target "$name")
+    target_pool_exists "$target" && continue
+    crypt="${name}-crypt"
+    if drive_dm_exists "$crypt"; then
+      cryptsetup close "$crypt" >/dev/null 2>&1 || dmsetup remove "$crypt" >/dev/null 2>&1 || true
+    fi
+    log "removing stale drive mapping $name (pool ${target:-unknown} no longer exists)"
+    dmsetup remove "$name" >/dev/null 2>&1 || dmsetup remove -f "$name" >/dev/null 2>&1 || true
+  done < <(dmsetup ls --noheadings 2>/dev/null |
+    awk '$1 ~ /^aenv-drive-/ && $1 != "aenv-drive-ledger" { print $1 }')
+}
+
 pool_prepare() {
   need_cmd dmsetup
   need_cmd losetup
   need_cmd truncate
+  remove_stale_ledger
   local envfile data_file meta_file data_loop meta_loop data_sectors meta_sectors table status
   envfile=$(pool_env_path)
   if load_pool_env && dmsetup info "$POOL" >/dev/null 2>&1; then
@@ -70,7 +121,12 @@ pool_prepare() {
   own loop "$data_loop" "{\"backing\":\"$data_file\"}"
   own loop "$meta_loop" "{\"backing\":\"$meta_file\"}"
   log "creating private thin pool $POOL uuid=$POOL_UUID (data ${POOL_DATA_MB}MiB, meta ${POOL_META_MB}MiB, loops $data_loop/$meta_loop)"
-  if ! dmsetup create "$POOL" --uuid "$POOL_UUID" --table "0 $data_sectors thin-pool $meta_loop $data_loop 128 32768 1 skip_block_zeroing"; then
+  # `error_if_no_space` makes an exhausted pool fail writes with EIO instead
+  # of queueing them forever. Without it the kernel default is
+  # `queue_if_no_space`, and a LUKS format or guest write against an exhausted
+  # pool blocks in uninterruptible I/O, wedging the harness container and any
+  # process holding the mapping.
+  if ! dmsetup create "$POOL" --uuid "$POOL_UUID" --table "0 $data_sectors thin-pool $meta_loop $data_loop 128 32768 2 skip_block_zeroing error_if_no_space"; then
     loop_detach_owned "$meta_loop" "$meta_file" || true
     loop_detach_owned "$data_loop" "$data_file" || true
     die "dmsetup create $POOL failed"
@@ -156,13 +212,37 @@ remove_ledger_for_pool() {
   local table
   drive_dm_exists aenv-drive-ledger || return 0
   table=$(dmsetup table aenv-drive-ledger 2>/dev/null || true)
-  pool_dev=$(dmsetup info -c --noheadings -o major,minor "$POOL" 2>/dev/null | tr -d ' ' || true)
+  # `dmsetup info -c -o major,minor` prints "major,minor"; thin tables use
+  # "major:minor". Normalize before comparing or the ledger is never removed.
+  pool_dev=$(dmsetup info -c --noheadings -o major,minor "$POOL" 2>/dev/null | tr -d ' ' | tr ',' ':' || true)
   # The ledger table may address the pool by name or by device number.
   if awk -v pool="$POOL" -v dev="$pool_dev" \
       '$3 == "thin" && ($4 == pool || $4 == dev) { found=1 } END { exit !found }' <<<"$table"; then
     log "removing engine ledger aenv-drive-ledger bound to $POOL"
     dmsetup remove aenv-drive-ledger >/dev/null 2>&1 || true
   fi
+}
+
+# Remove every drive mapping whose thin table still points at this run's pool.
+# The ownership inventory covers normal scenarios; this sweep is what makes a
+# killed server or a failed exhaustion profile recoverable, because a thin
+# mapping holds the pool open and blocks `dmsetup remove $POOL`.
+remove_pool_bound_mappings() {
+  local name target pool_dev
+  pool_dev=$(dmsetup info -c --noheadings -o major,minor "$POOL" 2>/dev/null | tr -d ' ' | tr ',' ':' || true)
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    target=$(dmsetup table "$name" 2>/dev/null | awk '$3 == "thin" { print $4; exit }')
+    [[ -n "$target" ]] || continue
+    [[ "$target" == "$POOL" || ( -n "$pool_dev" && "$target" == "$pool_dev" ) ]] || continue
+    if drive_dm_exists "$name-crypt"; then
+      cryptsetup close "$name-crypt" >/dev/null 2>&1 ||
+        dmsetup remove "$name-crypt" >/dev/null 2>&1 || true
+    fi
+    log "detaching drive mapping $name bound to $POOL"
+    dmsetup remove "$name" >/dev/null 2>&1 || true
+  done < <(dmsetup ls --noheadings 2>/dev/null |
+    awk '$1 ~ /^aenv-drive-/ && $1 != "aenv-drive-ledger" { print $1 }')
 }
 
 # Removing the pool destroys every thin volume in its metadata, mapped or
@@ -175,13 +255,14 @@ pool_cleanup() {
   envfile=$(pool_env_path)
   cleanup_owned_mappings
   remove_ledger_for_pool
+  remove_pool_bound_mappings
   if dmsetup info "$POOL" >/dev/null 2>&1; then
     # Removing the pool destroys every thin volume in its metadata. If the
-    # removal is refused (busy mapping), fall back to deleting mapped thin
-    # volumes explicitly, then retry once.
+    # removal is refused (busy mapping), detach every remaining mapping bound
+    # to this pool and retry once.
     if ! dmsetup remove "$POOL" >/dev/null 2>&1; then
-      # Something still holds a mapping: detach owned devices and retry.
       cleanup_owned_mappings
+      remove_pool_bound_mappings
       dmsetup remove "$POOL" >/dev/null 2>&1 || true
     fi
   fi
@@ -194,6 +275,9 @@ pool_cleanup() {
     dmsetup info "$POOL" >&2 || true
     return 1
   fi
+  # Our own ledger/mappings are stale once the pool is gone; a failed earlier
+  # step leaves them behind, so sweep them here too.
+  remove_stale_engine_mappings
   log "private thin pool removed: $POOL"
   return 0
 }

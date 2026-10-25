@@ -65,7 +65,7 @@ guest_must "$sandbox" "
   if mountpoint -q /mnt/ro; then umount /mnt/ro; fi
   mount -t ext4 -o ro '$device' /mnt/ro
   head -n 1 /mnt/ro/marker.txt
-  sha256sum -c /mnt/ro/checksums.txt
+  ( cd /mnt/ro && sha256sum -c checksums.txt )
 " ro-read
 assert_contains "$(guest_stdout ro-read)" "$marker" "guest reads the marker from the read-only drive"
 assert_contains "$(guest_stdout ro-read)" "marker.txt: OK" "read-only marker checksum verifies"
@@ -90,7 +90,7 @@ else
 fi
 guest_must "$sandbox" "
   set -eu
-  sha256sum -c /mnt/ro/checksums.txt
+  ( cd /mnt/ro && sha256sum -c checksums.txt )
 " ro-integrity-after-raw-probe
 
 guest_must "$sandbox" "set -eu; umount /mnt/ro" ro-cleanup
