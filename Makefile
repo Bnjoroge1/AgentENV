@@ -58,7 +58,7 @@ TARGET_PROFILE_DIR = $${CARGO_TARGET_DIR:-$$(pwd)/target}/$(PROFILE)
 	fmt clippy \
 	mutants coverage \
 	test test-unit test-integration prepare-agent-test-state test-agent test-agent-integration test-envd test-ublk \
-	test-e2e test-e2e-compose test-e2e-k8s test-e2e-all test-buildkit test-buildkit-users \
+	test-e2e test-e2e-compose test-e2e-k8s test-e2e-all test-buildkit test-buildkit-users test-drive-e2e \
 	bench bench-snapshot bench-ublk bench-orchestrator-store \
 	ci-deps ci-deps-protoc \
 	firecracker-client envd-http-client agentenv-server custom-extension-client start-server start-server-release \
@@ -168,6 +168,12 @@ test-envd:
 test-ublk:
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-ublk -p overlaybd -p uvm-ublk-daemon
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p overlaybd --test oss_backend_rustfs -- --ignored
+
+# Real-guest managed-drive E2E (cold-image matrix) in the harness container.
+# Requires DRIVE_E2E_DEPS to point at the runtime dependency tree.
+test-drive-e2e:
+	$(MAKE) build-server build-aenv build-ublk PROFILE=debug
+	bash $(TEST_SCRIPTS_DIR)/managed-drive-e2e/scripts/ci-run.sh
 
 bench:
 	$(MAKE) install-ublk PROFILE=release

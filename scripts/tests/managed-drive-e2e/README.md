@@ -89,6 +89,26 @@ DRIVE_E2E_BOOT_MODE=cold DRIVE_E2E_NON_R2_CASE=1 ./scripts/run.sh
 `--privileged` and the listed device mappings are required for dm-thin, LUKS2,
 KVM, TAP, and ublk.
 
+### CI
+
+`.github/workflows/drive-tests.yml` runs the cold-image matrix on the preloop
+runner. `make test-drive-e2e` is the same entrypoint locally:
+
+```bash
+DRIVE_E2E_DEPS=/path/to/aenv/deps make test-drive-e2e
+```
+
+It builds `server`, `aenv`, and `uvm-ublk-daemon` (debug), builds the harness
+image, seeds the loopback registry from `ubuntu:24.04`, and runs the matrix in
+the same privileged container documented above. The R2-golden profile is never
+used in CI: the runner has no repository credentials.
+
+Only one harness may run per host at a time. The engine's
+`aenv-drive-ledger` mapping has a single global name, so a second concurrent
+run fails closed with "existing drive ledger mapping does not belong to the
+configured pool". Startup and cleanup remove mappings whose pool no longer
+exists, so a crashed run does not poison the next one.
+
 ## What runs
 
 The default path starts one isolated server on loopback `127.0.0.1:18080` and
