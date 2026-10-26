@@ -98,10 +98,13 @@ runner. `make test-drive-e2e` is the same entrypoint locally:
 DRIVE_E2E_DEPS=/path/to/aenv/deps make test-drive-e2e
 ```
 
-It builds `server`, `aenv`, and `uvm-ublk-daemon` (debug), builds the harness
-image, seeds the loopback registry from `ubuntu:24.04`, and runs the matrix in
-the same privileged container documented above. The R2-golden profile is never
-used in CI: the runner has no repository credentials.
+It builds `server`, `aenv`, and `uvm-ublk-daemon` (debug) unless
+`DRIVE_E2E_BUILD_DIR` already points at a directory holding them; the workflow
+stages the three binaries and deletes the ~12 GiB cargo tree so the harness has
+the room it needs. It then builds the harness image, seeds the loopback registry
+from `ubuntu:24.04`, and runs the matrix in the same privileged container
+documented above. The R2-golden profile is never used in CI: the runner has no
+repository credentials.
 
 The container shares the host PID namespace (`--pid=host`). On kernels older
 than 7.0 the ublk driver accepts `START_DEV` only when the daemon's `getpid()`

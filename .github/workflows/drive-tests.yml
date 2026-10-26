@@ -68,7 +68,22 @@ jobs:
           ghcr_username: ${{ github.actor }}
           ghcr_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Build managed-drive E2E binaries
-        run: make build-server build-aenv build-ublk PROFILE=debug
+        shell: bash
+        run: |
+          set -euo pipefail
+          make build-server build-aenv build-ublk PROFILE=debug
+          # The debug tree is ~12 GiB. The harness needs that room for its thin
+          # pool, registry and image conversion, so keep only the three binaries.
+          target="${CARGO_TARGET_DIR:-$PWD/target}/debug"
+          stage="$RUNNER_TEMP/drive-e2e-bin"
+          mkdir -p "$stage"
+          cp "$target/server" "$target/aenv" "$target/uvm-ublk-daemon" "$stage/"
+          # A persistent self-hosted cache lives outside the workspace and is
+          # shared with other jobs; only reclaim a tree the job owns.
+          case "$target" in
+            "$GITHUB_WORKSPACE"/*) rm -rf "$target" ;;
+          esac
+          echo "DRIVE_E2E_BUILD_DIR=$stage" >> "$GITHUB_ENV"
       - name: Managed-drive real E2E (cold-image matrix)
         shell: bash
         env:

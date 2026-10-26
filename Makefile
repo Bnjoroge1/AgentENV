@@ -170,9 +170,12 @@ test-ublk:
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p overlaybd --test oss_backend_rustfs -- --ignored
 
 # Real-guest managed-drive E2E (cold-image matrix) in the harness container.
-# Requires DRIVE_E2E_DEPS to point at the runtime dependency tree.
+# Requires DRIVE_E2E_DEPS to point at the runtime dependency tree. Builds the
+# binaries unless DRIVE_E2E_BUILD_DIR already holds them: CI stages the three
+# binaries and frees the cargo target tree, which would otherwise take the room
+# the harness needs for its thin pool and image conversion.
 test-drive-e2e:
-	$(MAKE) build-server build-aenv build-ublk PROFILE=debug
+	$(if $(DRIVE_E2E_BUILD_DIR),,$(MAKE) build-server build-aenv build-ublk PROFILE=debug)
 	bash $(TEST_SCRIPTS_DIR)/managed-drive-e2e/scripts/ci-run.sh
 
 bench:
