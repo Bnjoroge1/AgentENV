@@ -3463,9 +3463,9 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<NewColdSandb
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct NewDrive {
-    /// Drive size in MiB, fixed at creation.
+    /// Drive size in MiB, fixed at creation. Must be at least 32 MiB to hold the LUKS2 header.
     #[serde(rename = "sizeMB")]
-    #[validate(range(min = 1u64))]
+    #[validate(range(min = 32u64))]
     pub size_mb: u64,
 
     /// Must be true. Managed drives always use LUKS2 with a per-drive key wrapped by the node master key, because the LUKS header UUID is the verifiable on-device identity used to reject stale or foreign volumes. Setting false returns 400; there is no operator override.
