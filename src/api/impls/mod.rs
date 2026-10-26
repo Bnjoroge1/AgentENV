@@ -164,6 +164,30 @@ impl ApiImpl {
             server_error(err)
         }
     }
+
+    /// Map an attached-drive resolution error onto the sandbox-create response
+    /// that carries the same status.
+    ///
+    /// The error already holds the intended code (`DriveError::status_code`:
+    /// 400/404/409/503/500), so collapsing everything that is not 400 into the
+    /// 500 variant answered an unknown drive with HTTP 500 while the body said
+    /// `{"code":404}`.
+    fn attached_drive_response<R>(
+        err: models::Error,
+        bad_request: impl FnOnce(models::Error) -> R,
+        not_found: impl FnOnce(models::Error) -> R,
+        conflict: impl FnOnce(models::Error) -> R,
+        unavailable: impl FnOnce(models::Error) -> R,
+        server_error: impl FnOnce(models::Error) -> R,
+    ) -> R {
+        match err.code {
+            400 => bad_request(err),
+            404 => not_found(err),
+            409 => conflict(err),
+            503 => unavailable(err),
+            _ => server_error(err),
+        }
+    }
 }
 
 #[async_trait]

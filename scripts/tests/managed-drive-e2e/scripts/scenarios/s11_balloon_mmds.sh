@@ -31,7 +31,8 @@ balloon_features=""
 for d in /sys/bus/virtio/devices/*; do
   [ -r "\$d/device" ] || continue
   id=\$(cat "\$d/device" | tr -d '[:space:]')
-  case "\$id" in 0x05|0x5|5) balloon_device_id="\$id" ;; esac
+  # sysfs prints 0x0005, not 0x05; arithmetic accepts both forms.
+  if [ "\$((id))" -eq 5 ]; then balloon_device_id="\$id"; fi
   if [ -e "\$d/driver" ]; then
     drv=\$(basename "\$(readlink -f "\$d/driver")")
     if [ "\$drv" = "virtio_balloon" ]; then

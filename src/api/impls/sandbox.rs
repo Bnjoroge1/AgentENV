@@ -782,9 +782,12 @@ impl Sandboxes<()> for ApiImpl {
             Ok(resolved) => resolved,
             Err(err) => {
                 warn!(error = %err.message, "failed to resolve attached drives");
-                return Ok(Self::client_or_server_response(
+                return Ok(Self::attached_drive_response(
                     err,
                     SandboxesColdPostResponse::Status400_BadRequest,
+                    SandboxesColdPostResponse::Status404_NotFound,
+                    SandboxesColdPostResponse::Status409_Conflict,
+                    SandboxesColdPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode,
                     SandboxesColdPostResponse::Status500_ServerError,
                 ));
             }
@@ -1099,9 +1102,12 @@ impl Sandboxes<()> for ApiImpl {
                 )
                 .await;
                 cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
-                return Ok(Self::client_or_server_response(
+                return Ok(Self::attached_drive_response(
                     err,
                     SandboxesPostResponse::Status400_BadRequest,
+                    SandboxesPostResponse::Status404_NotFound,
+                    SandboxesPostResponse::Status409_Conflict,
+                    SandboxesPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode,
                     SandboxesPostResponse::Status500_ServerError,
                 ));
             }
