@@ -105,7 +105,10 @@ fmt:
 	$(CARGO) fmt --all -- --check
 
 clippy:
-	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
+	# clippy 1.99's `double_must_use` fires on the `#[must_use]` that
+	# `async_trait` puts on the future it generates for methods returning an
+	# already-`#[must_use]` type. The attribute is macro output, not our code.
+	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings -A clippy::double_must_use
 
 mutants:
 	$(CARGO) adev mutants
