@@ -50,6 +50,34 @@ on_run_exit() {
 }
 trap on_run_exit EXIT
 
+# Optional prefix filter for focused local runs: DRIVE_E2E_ONLY=s03,s04 runs
+# only the scenarios whose name starts with one of the comma- or space-separated
+# prefixes. Setup, teardown and the profile cleanup still run.
+only_filter="${DRIVE_E2E_ONLY:-}"
+scenario_selected() {
+  local name=$1 prefix
+  [[ -z "$only_filter" ]] && return 0
+  # lib.sh sets IFS=$'\n\t', so split explicitly instead of relying on it.
+  # `read` drops a final line that has no terminator, so add one.
+  while IFS= read -r prefix; do
+    [[ -n "$prefix" ]] || continue
+    [[ "$name" == "$prefix"* ]] && return 0
+  done < <(printf '%s\n' "$only_filter" | tr ', ' '\n')
+  return 1
+}
+
+# A filter that matches nothing would otherwise report a green, empty run.
+if [[ -n "$only_filter" ]]; then
+  selected=0
+  for name in s01 s02 s03 s04 s05 s06 s07 s08 s09 s10a s10b s11; do
+    scenario_selected "$name" && selected=$((selected + 1))
+  done
+  (( selected > 0 )) || {
+    printf 'DRIVE_E2E_ONLY=%s selects no scenario\n' "$only_filter" >&2
+    exit 78
+  }
+fi
+
 # Preflight is read-only.
 "$E2E_ROOT/scripts/preflight.sh"
 cp "$EVIDENCE_DIR/preflight.txt" "$SCENARIO_EVIDENCE/preflight.txt" 2>/dev/null || true
@@ -63,19 +91,6 @@ pool_prepare
 start_server initial
 bootstrap_template
 cp "$SERVER_LOG" "$EVIDENCE_DIR/logs/server-main-setup.log" 2>/dev/null || true
-
-# Optional prefix filter for focused local runs: DRIVE_E2E_ONLY=s03,s04 runs
-# only the scenarios whose name starts with one of the comma- or space-separated
-# prefixes. Setup, teardown and the profile cleanup still run.
-only_filter="${DRIVE_E2E_ONLY:-}"
-scenario_selected() {
-  local name=$1 prefix
-  [[ -z "$only_filter" ]] && return 0
-  for prefix in ${only_filter//,/ }; do
-    [[ "$name" == "$prefix"* ]] && return 0
-  done
-  return 1
-}
 
 run_main_scenario() {
   local name=$1 script=$2 result status rc
