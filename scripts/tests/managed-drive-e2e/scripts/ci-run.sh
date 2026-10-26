@@ -91,7 +91,10 @@ for device in /dev/kvm /dev/mapper/control /dev/loop-control /dev/net/tun /dev/u
 done
 
 optional_env=()
-if [[ -n "${DRIVE_E2E_KEEP_STATE:-}" ]]; then
+# CI keeps the state until collect_state_logs copies the server/daemon logs into
+# the evidence tree, then removes it.
+optional_env+=(--env "DRIVE_E2E_KEEP_STATE=1")
+if [[ -n "${DRIVE_E2E_KEEP_STATE:-}" && "${DRIVE_E2E_KEEP_STATE}" != "1" ]]; then
   optional_env+=(--env "DRIVE_E2E_KEEP_STATE=$DRIVE_E2E_KEEP_STATE")
 fi
 if [[ -n "${DRIVE_E2E_MIN_FREE_GIB:-}" ]]; then
@@ -107,7 +110,36 @@ cleanup_evidence_owner() {
   docker run --rm --mount "type=bind,src=$EVIDENCE_ROOT,dst=/evidence" "$IMAGE" \
     chown -R "$(id -u):$(id -g)" /evidence >/dev/null 2>&1 || true
 }
-trap cleanup_evidence_owner EXIT
+
+# The server and ublk-daemon logs live under the per-run state directory, which
+# the harness deletes after a clean run. Keep them in the uploaded evidence so a
+# failing guest boot reports why, then remove the root-owned state.
+collect_state_logs() {
+  [[ -d "$STATE_ROOT" ]] || return 0
+  docker run --rm \
+    --mount "type=bind,src=$STATE_ROOT,dst=/state" \
+    --mount "type=bind,src=$EVIDENCE_ROOT,dst=/evidence" \
+    --env RUN_ID="$RUN_ID" \
+    "$IMAGE" sh -c '
+      for dir in /state/"$RUN_ID"-*; do
+        [ -d "$dir" ] || continue
+        dest="/evidence/$RUN_ID/state/$(basename "$dir")"
+        mkdir -p "$dest"
+        for sub in logs home/logs home/overlaybd; do
+          [ -d "$dir/$sub" ] || continue
+          out="$dest/$(printf %s "$sub" | tr / -)"
+          mkdir -p "$out"
+          cp -a "$dir/$sub/." "$out/" 2>/dev/null || true
+        done
+        rm -rf "$dir"
+      done' >/dev/null 2>&1 || true
+}
+
+on_ci_exit() {
+  collect_state_logs
+  cleanup_evidence_owner
+}
+trap on_ci_exit EXIT
 
 printf 'running managed-drive E2E: run=%s image=%s build=%s deps=%s evidence=%s/%s\n' \
   "$RUN_ID" "$IMAGE" "$BUILD_DIR" "$DEPS_DIR" "$EVIDENCE_ROOT" "$RUN_ID"
