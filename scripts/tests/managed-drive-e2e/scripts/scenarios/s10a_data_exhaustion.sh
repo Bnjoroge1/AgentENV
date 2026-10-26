@@ -20,7 +20,7 @@ s10a_exit() {
   local rc=$?
   set +e
   stop_server KILL
-  kill_our_processes
+  kill_our_processes --keep-registry
   pool_cleanup
   set -e
   if (( rc != 0 )); then scenario_finish failed failed; fi
@@ -88,7 +88,7 @@ recovered=$(create_drive 64 true ext4 false)
 delete_drive_ok "$recovered"
 
 stop_server KILL
-kill_our_processes
+kill_our_processes --keep-registry
 pool_cleanup || fail_assert "private data-exhaustion pool cleanup"
 scenario_finish passed passed
 trap - EXIT

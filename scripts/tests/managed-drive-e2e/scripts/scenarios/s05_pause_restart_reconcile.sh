@@ -48,7 +48,7 @@ http_post "/sandboxes/$sandbox/pause" '{}'
 expect_code 204 "pause sandbox before crash restart"
 wait_sandbox_state "$sandbox" paused 90 || fail_assert "sandbox paused before crash"
 stop_server KILL
-kill_our_processes
+kill_our_processes --keep-registry
 sleep 1
 start_server restart
 assert_eq "$(curl -sS -H "X-API-Key: $API_KEY" "$API_BASE/drives/$drive" | jq -r '.state')" "attached" "reconcile retained the paused drive attachment"

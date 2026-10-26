@@ -282,26 +282,33 @@ pool_cleanup() {
   return 0
 }
 
+# Terminate the runtime processes this run owns. `--keep-registry` leaves the
+# loopback registry alone: scenarios restart the server mid-run and later cold
+# boots still need the seeded image.
 kill_our_processes() {
-  local pid cmd
+  local keep_registry=0 pid cmd
+  [[ "${1:-}" == "--keep-registry" ]] && keep_registry=1
+  case_pattern() {
+    case "$1" in
+      *firecracker*|*uvm-ublk*|*"$SERVER_BIN"*) return 0 ;;
+      *"$REGISTRY_BIN"*) (( keep_registry == 0 )) && return 0 ;;
+    esac
+    return 1
+  }
   for pid in $(our_process_pids); do
     [[ "$pid" == "$$" ]] && continue
     cmd=$(proc_cmdline "$pid")
-    case "$cmd" in
-      *firecracker*|*uvm-ublk*|*"$SERVER_BIN"*|*"$REGISTRY_BIN"*)
-        log "cleanup: terminating owned process pid=$pid"
-        kill -TERM "$pid" 2>/dev/null || true
-        ;;
-    esac
+    if case_pattern "$cmd"; then
+      log "cleanup: terminating owned process pid=$pid"
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
   done
   sleep 1
   for pid in $(our_process_pids); do
     [[ "$pid" == "$$" ]] && continue
     cmd=$(proc_cmdline "$pid")
-    case "$cmd" in
-      *firecracker*|*uvm-ublk*|*"$SERVER_BIN"*|*"$REGISTRY_BIN"*)
-        kill -KILL "$pid" 2>/dev/null || true
-        ;;
-    esac
+    if case_pattern "$cmd"; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
   done
 }

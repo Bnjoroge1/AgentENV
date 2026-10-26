@@ -296,6 +296,9 @@ http_request() {
   slug=$(printf '%s_%s' "$method" "$path" | tr -c '[:alnum:]_-' '_' | cut -c1-120)
   out="$SCENARIO_EVIDENCE/api/${counter}-${slug}.json"
   local -a args=(--silent --show-error --max-time "$HTTP_TIMEOUT" --output "$TMP_BODY" --write-out '%{http_code}' -X "$method")
+  # Keep the response headers with the body: a status that disagrees with the
+  # JSON `code` is otherwise impossible to diagnose from the evidence.
+  args+=(--dump-header "${out%.json}.headers")
   args+=(-H 'accept: application/json')
   if [[ "$auth" == "yes" ]]; then args+=(-H "X-API-Key: $API_KEY"); fi
   if [[ -n "$body" ]]; then args+=(-H 'content-type: application/json' --data-binary "$body"); fi
@@ -876,7 +879,11 @@ guest_exec() {
   local sandbox=$1 script=$2 name=${3:-guest}
   local out="$SCENARIO_EVIDENCE/guest/${name}.out"
   local err="$SCENARIO_EVIDENCE/guest/${name}.err"
-  local rc
+  local rc errexit=0
+  # Restore the caller's errexit state instead of forcing it on: helpers such as
+  # guest_expect_fail run with errexit disabled on purpose, and re-enabling it
+  # here made a non-zero rc abort the scenario before it could assert on it.
+  case $- in *e*) errexit=1 ;; esac
   set +e
   (
     export XDG_CONFIG_HOME="$STATE/cli"
@@ -884,7 +891,7 @@ guest_exec() {
     timeout "$GUEST_TIMEOUT" "$AENV_BIN" exec "$sandbox" -- bash -c "$script"
   ) >"$out" 2>"$err"
   rc=$?
-  set -e
+  if (( errexit == 1 )); then set -e; fi
   printf '%s\n' "$rc" > "$SCENARIO_EVIDENCE/guest/${name}.rc"
   return $rc
 }

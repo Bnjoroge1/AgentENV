@@ -59,7 +59,7 @@ fault_symlink() { rm -f "$key_path"; ln -s "$backup" "$key_path"; }
 run_manager_unavailable_case() {
   local name=$1
   stop_server KILL
-  kill_our_processes
+  kill_our_processes --keep-registry
   "fault_$name"
   start_server "key-$name"
   http_get "/drives"
@@ -92,7 +92,7 @@ delete_sandbox_ok "$wrong_sandbox"
 wait_drive_state "$wrong" ready 90 || fail_assert "wrong-key drive ready"
 
 stop_server KILL
-kill_our_processes
+kill_our_processes --keep-registry
 rm -f "$key_path"
 random_urlsafe 32 > "$key_path"
 chmod 600 "$key_path"
