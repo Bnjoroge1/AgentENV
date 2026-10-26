@@ -108,10 +108,12 @@ pub(crate) struct DmCryptEngine {
     dmsetup: PathBuf,
     cryptsetup: PathBuf,
     mkfs_ext4: PathBuf,
+    /// `--iter-time` for new headers; `None` keeps cryptsetup's default.
+    luks_iter_time_ms: Option<u64>,
 }
 
 impl DmCryptEngine {
-    pub(crate) fn new(pool: String) -> Result<Self, DriveError> {
+    pub(crate) fn new(pool: String, luks_iter_time_ms: Option<u64>) -> Result<Self, DriveError> {
         validate_dm_name(&pool)?;
         Ok(Self {
             pool,
@@ -119,6 +121,7 @@ impl DmCryptEngine {
             dmsetup: resolve_binary("dmsetup", "lvm2/dmsetup")?,
             cryptsetup: resolve_binary("cryptsetup", "cryptsetup")?,
             mkfs_ext4: resolve_binary("mkfs.ext4", "e2fsprogs")?,
+            luks_iter_time_ms,
         })
     }
 
@@ -412,30 +415,8 @@ impl DriveEngine for DmCryptEngine {
         validate_device_path(device)?;
         super::state::canonical_uuid(drive_id)?;
         let device = path_text(device)?;
-        run_checked(
-            self.crypt(),
-            &[
-                "luksFormat".to_owned(),
-                "--type".to_owned(),
-                "luks2".to_owned(),
-                "--uuid".to_owned(),
-                drive_id.to_owned(),
-                "--batch-mode".to_owned(),
-                "--key-file".to_owned(),
-                "-".to_owned(),
-                "--keyfile-size".to_owned(),
-                key.len().to_string(),
-                "--cipher".to_owned(),
-                "aes-xts-plain64".to_owned(),
-                "--key-size".to_owned(),
-                LUKS_KEY_SIZE_BITS.to_string(),
-                "--pbkdf".to_owned(),
-                "argon2id".to_owned(),
-                device,
-            ],
-            Some(key),
-            LUKS_FORMAT_TIMEOUT,
-        )?;
+        let args = luks_format_args(&device, key.len(), drive_id, self.luks_iter_time_ms);
+        run_checked(self.crypt(), &args, Some(key), LUKS_FORMAT_TIMEOUT)?;
         Ok(())
     }
 
@@ -999,6 +980,44 @@ fn trusted_binary(path: &Path, require_root_owner: bool) -> Result<bool, DriveEr
     Ok(true)
 }
 
+/// Arguments for `cryptsetup luksFormat`.
+///
+/// `iter_time_ms` maps to `--iter-time`, which only changes how much CPU the
+/// header's KDF is calibrated for; the header stays LUKS2 + AES-XTS and the
+/// cost is recorded in the header, so reopening a cheaply formatted volume is
+/// cheap too. `None` keeps cryptsetup's default.
+fn luks_format_args(
+    device: &str,
+    key_len: usize,
+    drive_id: &str,
+    iter_time_ms: Option<u64>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "luksFormat".to_owned(),
+        "--type".to_owned(),
+        "luks2".to_owned(),
+        "--uuid".to_owned(),
+        drive_id.to_owned(),
+        "--batch-mode".to_owned(),
+        "--key-file".to_owned(),
+        "-".to_owned(),
+        "--keyfile-size".to_owned(),
+        key_len.to_string(),
+        "--cipher".to_owned(),
+        "aes-xts-plain64".to_owned(),
+        "--key-size".to_owned(),
+        LUKS_KEY_SIZE_BITS.to_string(),
+        "--pbkdf".to_owned(),
+        "argon2id".to_owned(),
+    ];
+    if let Some(iter_time_ms) = iter_time_ms {
+        args.push("--iter-time".to_owned());
+        args.push(iter_time_ms.to_string());
+    }
+    args.push(device.to_owned());
+    args
+}
+
 fn command_failure(command: &str, stderr: &str, code: Option<i32>) -> DriveError {
     let stderr: String = stderr.chars().take(MAX_STDERR_CHARS).collect();
     let code = code.map_or_else(|| "signal".to_owned(), |code| code.to_string());
@@ -1481,5 +1500,31 @@ mod tests {
             !still_present,
             "process {pid} was killed but left as an unreaped zombie"
         );
+    }
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    #[test]
+    fn luks_format_args_keep_production_shape_without_iter_time() {
+        let args = luks_format_args("/dev/mapper/x", 64, "uuid", None);
+        assert_eq!(args[0], "luksFormat");
+        assert!(args.contains(&"--type".to_string()));
+        assert!(args.contains(&"luks2".to_string()));
+        assert!(args.contains(&"argon2id".to_string()));
+        assert!(!args.contains(&"--iter-time".to_string()));
+        assert_eq!(args.last().unwrap(), "/dev/mapper/x");
+    }
+
+    #[test]
+    fn luks_format_args_carry_a_test_iter_time() {
+        let args = luks_format_args("/dev/mapper/x", 64, "uuid", Some(50));
+        let idx = args
+            .iter()
+            .position(|a| a == "--iter-time")
+            .expect("iter-time flag");
+        assert_eq!(args[idx + 1], "50");
     }
 }

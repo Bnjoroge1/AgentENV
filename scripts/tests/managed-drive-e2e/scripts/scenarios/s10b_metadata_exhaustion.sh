@@ -14,7 +14,9 @@ export DRIVE_E2E_DATA_LIMIT_PERCENT="${DRIVE_E2E_S10B_DATA_LIMIT_PERCENT:-90}"
 # A 2 MiB metadata device grows ~6.6 KiB per 40 MiB thin volume, so ~240
 # API creates reach the high seventies. Admit at 70% so the fill loop crosses
 # the limit inside the job instead of spending its whole budget creating volumes.
-export DRIVE_E2E_META_LIMIT_PERCENT="${DRIVE_E2E_S10B_META_LIMIT_PERCENT:-70}"
+# Admission projects `used + reserve`, so a 30% limit is crossed after
+# roughly 36 volumes instead of 90; the mechanism under test is unchanged.
+export DRIVE_E2E_META_LIMIT_PERCENT="${DRIVE_E2E_S10B_META_LIMIT_PERCENT:-30}"
 
 set -Eeuo pipefail
 E2E_ROOT="${E2E_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"

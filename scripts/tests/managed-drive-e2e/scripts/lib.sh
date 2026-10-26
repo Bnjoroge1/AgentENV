@@ -58,6 +58,10 @@ META_LIMIT_PERCENT="${DRIVE_E2E_META_LIMIT_PERCENT:-80}"
 # Admission projects `used + metadata_reserve_blocks`, so the raw percentage
 # stops below the limit by design.
 META_RESERVE_BLOCKS="${DRIVE_E2E_META_RESERVE_BLOCKS:-16}"
+# Test-only LUKS KDF cost. A real header is still LUKS2 + AES-XTS; only the
+# Argon2id calibration is lowered, because formatting ~200 volumes at the
+# production cost dominated the matrix runtime.
+LUKS_ITER_TIME_MS="${DRIVE_E2E_LUKS_ITER_TIME_MS:-50}"
 MIN_FREE_BYTES="${DRIVE_E2E_MIN_FREE_BYTES:-1073741824}"
 HTTP_TIMEOUT="${DRIVE_E2E_HTTP_TIMEOUT:-90}"
 GUEST_TIMEOUT="${DRIVE_E2E_GUEST_TIMEOUT:-180}"
@@ -522,6 +526,7 @@ max_drives_per_sandbox = $MAX_DRIVES_PER_SANDBOX
 data_usage_limit_percent = $DATA_LIMIT_PERCENT
 metadata_usage_limit_percent = $META_LIMIT_PERCENT
 metadata_reserve_blocks = $META_RESERVE_BLOCKS
+luks_iter_time_ms = $LUKS_ITER_TIME_MS
 minimum_free_bytes = $MIN_FREE_BYTES
 state_dir = "$STATE/home/drives"
 

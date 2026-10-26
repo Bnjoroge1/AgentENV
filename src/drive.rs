@@ -491,7 +491,10 @@ impl DriveManager {
             .filter(|pool| !pool.is_empty())
             .ok_or_else(|| DriveError::Unavailable("configure [drive].thin_pool".to_owned()))?;
         let limits = DriveLimits::from_config(config)?;
-        let engine: Arc<dyn DriveEngine> = Arc::new(DmCryptEngine::new(pool.to_owned())?);
+        let engine: Arc<dyn DriveEngine> = Arc::new(DmCryptEngine::new(
+            pool.to_owned(),
+            config.luks_iter_time_ms,
+        )?);
         Self::open(config.state_dir.clone(), engine, limits)
     }
 

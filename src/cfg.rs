@@ -342,6 +342,13 @@ pub struct DriveConfig {
     /// Free dm-thin metadata blocks kept in reserve for pool metadata growth.
     #[config(default = 16u64, env = "AENV_DRIVE_METADATA_RESERVE_BLOCKS")]
     pub metadata_reserve_blocks: u64,
+    /// `cryptsetup --iter-time` for new LUKS2 headers, in milliseconds.
+    ///
+    /// Unset keeps cryptsetup's calibrated default (about two seconds of CPU).
+    /// The integration harness lowers it so that formatting many volumes does
+    /// not dominate the run; the header is still a real LUKS2 header.
+    #[config(env = "AENV_DRIVE_LUKS_ITER_TIME_MS")]
+    pub luks_iter_time_ms: Option<u64>,
     /// Refuse new drives while the drive state directory's filesystem has less
     /// free space than this many bytes.
     #[config(default = 10737418240u64, env = "AENV_DRIVE_MINIMUM_FREE_BYTES")]
@@ -1083,6 +1090,9 @@ impl AppConfig {
         }
         if drive.metadata_reserve_blocks == 0 {
             bail!("drive.metadata_reserve_blocks must be greater than 0");
+        }
+        if drive.luks_iter_time_ms == Some(0) {
+            bail!("drive.luks_iter_time_ms must be greater than 0 when set");
         }
         Ok(())
     }

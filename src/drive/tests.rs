@@ -1811,6 +1811,7 @@ async fn disabled_manager_returns_unavailable_status() {
         data_usage_limit_percent: 90,
         metadata_usage_limit_percent: 80,
         metadata_reserve_blocks: 16,
+        luks_iter_time_ms: None,
         minimum_free_bytes: 0,
     };
     let error = match DriveManager::from_config(&config) {
