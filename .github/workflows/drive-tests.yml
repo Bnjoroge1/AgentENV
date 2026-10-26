@@ -70,11 +70,15 @@ jobs:
       - name: Build managed-drive E2E binaries
         run: make build-server build-aenv build-ublk PROFILE=debug
       - name: Managed-drive real E2E (cold-image matrix)
-        env:
-          DRIVE_E2E_DEPS: ${{ env.AENV_DEPS_PATH }}
-        run: make test-drive-e2e
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${AENV_DEPS_PATH:?sandbox-ci-setup did not export AENV_DEPS_PATH}"
+          export DRIVE_E2E_DEPS="$AENV_DEPS_PATH"
+          docker version >/dev/null
+          make test-drive-e2e
       - name: Upload E2E evidence
-        if: always()
+        if: always() && hashFiles('scripts/tests/managed-drive-e2e/evidence/**') != ''
         uses: actions/upload-artifact@v6
         with:
           name: managed-drive-e2e-evidence
