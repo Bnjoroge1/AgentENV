@@ -80,7 +80,9 @@ jobs:
           docker version >/dev/null
           make test-drive-e2e
       - name: Upload E2E evidence
-        if: always() && hashFiles('scripts/tests/managed-drive-e2e/evidence/**') != ''
+        # Always attempt the upload: the evidence tree is created by the run
+        # itself, so a hashFiles() gate evaluated before the run would skip it.
+        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: managed-drive-e2e-evidence
