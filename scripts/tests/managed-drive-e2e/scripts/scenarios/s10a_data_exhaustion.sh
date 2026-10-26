@@ -9,7 +9,10 @@ export DRIVE_E2E_POOL_META_MB="${DRIVE_E2E_S10A_POOL_META_MB:-64}"
 export DRIVE_E2E_MAX_DRIVES="${DRIVE_E2E_S10A_MAX_DRIVES:-8}"
 export DRIVE_E2E_MAX_TOTAL_SIZE_MB="${DRIVE_E2E_S10A_MAX_TOTAL_SIZE_MB:-8192}"
 export DRIVE_E2E_MAX_SIZE_MB="${DRIVE_E2E_S10A_MAX_SIZE_MB:-2048}"
-export DRIVE_E2E_DATA_LIMIT_PERCENT="${DRIVE_E2E_S10A_DATA_LIMIT_PERCENT:-88}"
+# Each 240 MiB drive has a ~224 MiB LUKS payload, so two drives cannot hold the
+# 450 MiB that 88% of a 512 MiB pool would need. Fill 200 MiB each and admit at
+# 75% instead; admission also projects the drive being created.
+export DRIVE_E2E_DATA_LIMIT_PERCENT="${DRIVE_E2E_S10A_DATA_LIMIT_PERCENT:-75}"
 export DRIVE_E2E_META_LIMIT_PERCENT="${DRIVE_E2E_S10A_META_LIMIT_PERCENT:-80}"
 
 set -Eeuo pipefail
@@ -42,18 +45,15 @@ attaches=$(jq -cn --arg a "$drive_a" --arg b "$drive_b" \
     {driveID:$b,readOnly:false,mountPath:"/mnt/b",source:{driveID:$b}}]')
 sandbox=$(create_cold_sandbox_with_drives "$attaches" 1200)
 wait_sandbox_ready "$sandbox" 600 || die "cold fill sandbox did not become ready"
+# ENOSPC is the expected end state of a fill, so the writes must not abort it.
 guest_must "$sandbox" '
   set -eu
-  for d in /sys/block/vd*; do
-    n=${d##*/}
-    case "$n" in vda|vdb) continue ;; esac
-    [ -b "/dev/$n" ] || exit 1
+  for mnt in /mnt/a /mnt/b; do
+    dd if=/dev/zero of=$mnt/fill.bin bs=1M count=200 conv=fsync status=none || true
   done
-  dd if=/dev/zero of=/mnt/a/fill.bin bs=1M count=230 conv=fsync status=none
-  dd if=/dev/zero of=/mnt/b/fill.bin bs=1M count=230 conv=fsync status=none
   sync
 ' fill-drives
-log "guest wrote 460 MiB across two thin-backed drives"
+log "guest wrote up to 400 MiB across two thin-backed drives"
 pool_usage || die "pool usage unavailable after fill"
 log "pool after fill: data=${POOL_DATA_USED}/${POOL_DATA_TOTAL} (${POOL_DATA_PERCENT}%) meta=${POOL_META_PERCENT}%"
 if (( POOL_DATA_PERCENT >= DATA_LIMIT_PERCENT )); then

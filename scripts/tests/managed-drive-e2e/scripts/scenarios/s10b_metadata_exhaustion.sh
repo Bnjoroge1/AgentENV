@@ -65,10 +65,18 @@ fi
 if (( ${#created[@]} > 0 )); then
   assert_eq "$(http_get /drives; json_get 'length')" "${#created[@]}" "catalog contains exactly the created drives"
 fi
-if (( ${POOL_META_PERCENT:-0} >= META_LIMIT_PERCENT )); then
-  _ok "metadata usage ${POOL_META_PERCENT}% reached the ${META_LIMIT_PERCENT}% limit"
+# `admit_create` refuses when used + metadata_reserve_blocks crosses the
+# percentage limit, so raw usage legitimately stops a reserve short of it.
+meta_total="${POOL_META_TOTAL:-0}"
+if (( meta_total > 0 )); then
+  reserve_percent=$(( (META_RESERVE_BLOCKS * 100 + meta_total - 1) / meta_total ))
+  if (( ${POOL_META_PERCENT:-0} + reserve_percent >= META_LIMIT_PERCENT )); then
+    _ok "metadata usage ${POOL_META_PERCENT}% plus the ${reserve_percent}% reserve reaches the ${META_LIMIT_PERCENT}% limit"
+  else
+    fail_assert "metadata usage ${POOL_META_PERCENT:-?}% plus the ${reserve_percent}% reserve is below the ${META_LIMIT_PERCENT}% limit"
+  fi
 else
-  fail_assert "metadata usage ${POOL_META_PERCENT:-?}% did not reach the limit"
+  fail_assert "pool metadata totals are unavailable"
 fi
 
 # Recovery: delete drives until a create succeeds, then prove a fresh create.
