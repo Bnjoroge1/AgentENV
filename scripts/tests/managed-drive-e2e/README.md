@@ -103,6 +103,13 @@ image, seeds the loopback registry from `ubuntu:24.04`, and runs the matrix in
 the same privileged container documented above. The R2-golden profile is never
 used in CI: the runner has no repository credentials.
 
+The container shares the host PID namespace (`--pid=host`). On kernels older
+than 7.0 the ublk driver accepts `START_DEV` only when the daemon's `getpid()`
+equals the init-namespace tgid it recorded at `open(/dev/ublkcN)`; in a private
+PID namespace the call fails with `EINVAL` before the first guest boots. The
+harness only signals processes whose command line contains its own state
+directory, so sharing the namespace does not expose unrelated host processes.
+
 Only one harness may run per host at a time. The engine's
 `aenv-drive-ledger` mapping has a single global name, so a second concurrent
 run fails closed with "existing drive ledger mapping does not belong to the

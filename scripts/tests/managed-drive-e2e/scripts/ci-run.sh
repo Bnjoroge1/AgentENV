@@ -144,8 +144,14 @@ trap on_ci_exit EXIT
 printf 'running managed-drive E2E: run=%s image=%s build=%s deps=%s evidence=%s/%s\n' \
   "$RUN_ID" "$IMAGE" "$BUILD_DIR" "$DEPS_DIR" "$EVIDENCE_ROOT" "$RUN_ID"
 
+# The ublk daemon runs inside this container. Kernels older than 7.0 accept
+# UBLK_CMD_START_DEV only when the pid the daemon passes equals the init-namespace
+# tgid recorded at open(/dev/ublkcN); in a private PID namespace getpid() never
+# matches and START_DEV fails with EINVAL. Share the host PID namespace. Process
+# cleanup in the harness is scoped to this run's state directory, so it cannot
+# touch unrelated host processes.
 docker run --rm --init --name "drive-e2e-$RUN_ID" \
-  --network bridge --privileged "${device_args[@]}" \
+  --network bridge --pid=host --privileged "${device_args[@]}" \
   --mount "type=bind,src=$E2E_ROOT,dst=/e2e" \
   --mount "type=bind,src=$BUILD_DIR,dst=/build,readonly" \
   --mount "type=bind,src=$DEPS_DIR,dst=/node-deps,readonly" \
