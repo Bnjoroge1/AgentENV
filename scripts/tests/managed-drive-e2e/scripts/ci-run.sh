@@ -94,6 +94,20 @@ optional_env=()
 if [[ -n "${DRIVE_E2E_KEEP_STATE:-}" ]]; then
   optional_env+=(--env "DRIVE_E2E_KEEP_STATE=$DRIVE_E2E_KEEP_STATE")
 fi
+if [[ -n "${DRIVE_E2E_MIN_FREE_GIB:-}" ]]; then
+  optional_env+=(--env "DRIVE_E2E_MIN_FREE_GIB=$DRIVE_E2E_MIN_FREE_GIB")
+fi
+
+# The harness writes evidence as root (it runs uid 0 in the container) and
+# enables umask 077 after creating the top-level tree, so nested run
+# directories are not readable by the CI user. Hand the tree back after every
+# run, including failures.
+cleanup_evidence_owner() {
+  [[ -d "$EVIDENCE_ROOT" ]] || return 0
+  docker run --rm --mount "type=bind,src=$EVIDENCE_ROOT,dst=/evidence" "$IMAGE" \
+    chown -R "$(id -u):$(id -g)" /evidence >/dev/null 2>&1 || true
+}
+trap cleanup_evidence_owner EXIT
 
 printf 'running managed-drive E2E: run=%s image=%s build=%s deps=%s evidence=%s/%s\n' \
   "$RUN_ID" "$IMAGE" "$BUILD_DIR" "$DEPS_DIR" "$EVIDENCE_ROOT" "$RUN_ID"

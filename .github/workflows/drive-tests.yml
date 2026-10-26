@@ -71,6 +71,8 @@ jobs:
         run: make build-server build-aenv build-ublk PROFILE=debug
       - name: Managed-drive real E2E (cold-image matrix)
         shell: bash
+        env:
+          DRIVE_E2E_MIN_FREE_GIB: "10"
         run: |
           set -euo pipefail
           : "${AENV_DEPS_PATH:?sandbox-ci-setup did not export AENV_DEPS_PATH}"

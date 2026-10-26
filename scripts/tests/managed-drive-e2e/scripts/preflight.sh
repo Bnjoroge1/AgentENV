@@ -84,8 +84,10 @@ fi
 [[ -w "$STATE_ROOT" ]] || problems+=("state root is not writable: $STATE_ROOT")
 [[ -w "$EVIDENCE_ROOT" ]] || problems+=("evidence root is not writable: $EVIDENCE_ROOT")
 avail_kb=$(df -Pk "$STATE_ROOT" | awk 'NR==2 {print $4}')
-if [[ -z "$avail_kb" || "$avail_kb" -lt $((20 * 1024 * 1024)) ]]; then
-  problems+=("less than 20 GiB free on the harness filesystem (${avail_kb:-?} KiB)")
+min_free_gib="${DRIVE_E2E_MIN_FREE_GIB:-20}"
+[[ "$min_free_gib" =~ ^[0-9]+$ ]] || problems+=("DRIVE_E2E_MIN_FREE_GIB is not an integer: $min_free_gib")
+if [[ -z "$avail_kb" || "$avail_kb" -lt $((min_free_gib * 1024 * 1024)) ]]; then
+  problems+=("less than ${min_free_gib} GiB free on the harness filesystem (${avail_kb:-?} KiB)")
 fi
 mem_avail=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
 if [[ -z "$mem_avail" || "$mem_avail" -lt $((6 * 1024 * 1024)) ]]; then
