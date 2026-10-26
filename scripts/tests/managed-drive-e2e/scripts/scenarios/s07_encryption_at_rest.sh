@@ -93,8 +93,8 @@ sample="$SCENARIO_EVIDENCE/host/argv-samples.txt"
 : > "$sample"
 (
   for _ in $(seq 1 80); do
-    for p in /proc/[0-9]*/cmdline; do
-      line=$(tr '\0' ' ' < "$p" 2>/dev/null || true)
+    for p in /proc/[0-9]*; do
+      line=$(proc_cmdline "${p##*/}")
       case "$line" in
         *cryptsetup*|*dmsetup*|*mkfs.ext4*|*"$SERVER_BIN"*|*firecracker*|*uvm-ublk*)
           printf '%s\n' "$line" >> "$sample" ;;

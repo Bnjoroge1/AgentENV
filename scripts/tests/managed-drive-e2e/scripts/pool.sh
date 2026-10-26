@@ -286,7 +286,7 @@ kill_our_processes() {
   local pid cmd
   for pid in $(our_process_pids); do
     [[ "$pid" == "$$" ]] && continue
-    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    cmd=$(proc_cmdline "$pid")
     case "$cmd" in
       *firecracker*|*uvm-ublk*|*"$SERVER_BIN"*|*"$REGISTRY_BIN"*)
         log "cleanup: terminating owned process pid=$pid"
@@ -297,7 +297,7 @@ kill_our_processes() {
   sleep 1
   for pid in $(our_process_pids); do
     [[ "$pid" == "$$" ]] && continue
-    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    cmd=$(proc_cmdline "$pid")
     case "$cmd" in
       *firecracker*|*uvm-ublk*|*"$SERVER_BIN"*|*"$REGISTRY_BIN"*)
         kill -KILL "$pid" 2>/dev/null || true

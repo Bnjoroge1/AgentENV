@@ -1192,12 +1192,20 @@ dm_assert_absent() {
   if drive_dm_exists "$name"; then fail_assert "$description (dm $name still exists)"; else _ok "$description"; fi
 }
 
+# The command line of a pid, empty once the process has exited. The harness
+# shares the host PID namespace, so /proc lists unrelated short-lived processes
+# that vanish between the glob and the read; the shell itself prints the failed
+# redirection, so the whole group is silenced rather than just `tr`.
+proc_cmdline() {
+  { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null || true
+}
+
 # Process/cmdline scans: only our own state path or owned pids are considered.
 our_process_pids() {
   local pid cmd
   for pid in /proc/[0-9]*; do
     pid=${pid##*/}
-    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    cmd=$(proc_cmdline "$pid")
     [[ "$cmd" == *"$STATE"* ]] && printf '%s\n' "$pid"
   done
 }
@@ -1207,7 +1215,7 @@ scan_cmdlines_for() {
   local pid cmd found=0
   for pid in /proc/[0-9]*; do
     pid=${pid##*/}
-    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    cmd=$(proc_cmdline "$pid")
     [[ "$cmd" == *"$needle"* ]] && { found=1; printf '%s %s\n' "$pid" "$cmd" >> "$SCENARIO_EVIDENCE/host/cmdline-matches.txt"; }
   done
   return $((1 - found))
@@ -1228,7 +1236,7 @@ save_host_snapshot() {
     done
     echo "--- our processes ---"
     for pid in $(our_process_pids); do
-      echo "pid=$pid $(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null || true)"
+      echo "pid=$pid $(proc_cmdline "$pid")"
     done
   } > "$SCENARIO_EVIDENCE/host/${name}.txt"
 }
