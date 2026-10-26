@@ -2962,6 +2962,19 @@ where
         Ok(())
     }
 
+    pub(crate) async fn set_paused_state_for_test(
+        &self,
+        sandbox_id: &SandboxId,
+        paused_state: Option<Arc<dyn PausedSandboxState>>,
+    ) -> Result<()> {
+        let Some(mut metadata) = self.store.get(sandbox_id).await? else {
+            return Err(OrchestratorError::SandboxNotFound(*sandbox_id));
+        };
+        metadata.paused_state = paused_state;
+        self.store.update(metadata).await?;
+        Ok(())
+    }
+
     pub(crate) async fn set_template_builder_for_test(&self, sandbox_id: &SandboxId) -> Result<()> {
         let Some(mut metadata) = self.store.get(sandbox_id).await? else {
             return Err(OrchestratorError::SandboxNotFound(*sandbox_id));
