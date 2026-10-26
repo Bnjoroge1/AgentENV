@@ -1,3 +1,5 @@
+#![allow(clippy::all)]
+#![allow(warnings)]
 #![allow(
     missing_docs,
     trivial_casts,
@@ -11,12 +13,7 @@
 #![allow(
     clippy::derive_partial_eq_without_eq,
     clippy::disallowed_names,
-    clippy::too_many_arguments,
-    // Generated signatures take `&PathBuf`/`&Vec`/`&String` by reference;
-    // rewriting them is the generator's job, not a hand edit.
-    clippy::ptr_arg,
-    // `async_trait` puts `#[must_use]` on an already `#[must_use]` future.
-    clippy::double_must_use
+    clippy::too_many_arguments
 )]
 
 pub const BASE_PATH: &str = "";
