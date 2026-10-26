@@ -1227,6 +1227,7 @@ mod tests {
         cfg::AppConfig,
         image::ImageResolver,
         orchestrator::{FileBackedSandboxPersister, Orchestrator},
+        sandbox::{PausedSandboxState, RuntimeArtifactSet},
         snapshot::mock::mock_snapshot_manager,
         template::TemplateBuilder,
     };
@@ -1825,6 +1826,25 @@ mod tests {
         spawn_upstream(proxy_app_for_sandbox(sandbox_id).await).await
     }
 
+    #[derive(Debug)]
+    struct TestPausedState {
+        port: u16,
+    }
+
+    impl PausedSandboxState for TestPausedState {
+        fn encode(&self) -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        fn runtime_artifacts(&self) -> RuntimeArtifactSet {
+            RuntimeArtifactSet::empty()
+        }
+
+        fn control_plane_port(&self) -> Option<u16> {
+            Some(self.port)
+        }
+    }
+
     async fn get_status(app: &axum::Router, uri: &str, headers: &[(&str, &str)]) -> StatusCode {
         let mut request = Request::builder()
             .uri(uri)
@@ -2119,10 +2139,27 @@ mod tests {
                 crate::orchestrator::SandboxState::Running,
             )
             .await;
-        let target_port = ConfigManager::global_config()
-            .tools
-            .control_plane_port
-            .to_string();
+        // The first half asserts the non-secure behaviour, so make that state
+        // explicit instead of relying on whatever default the test config has.
+        api.orchestrator()
+            .set_secure_for_test(&sandbox_id, false)
+            .await
+            .unwrap();
+        // Point the sandbox's effective envd port at a test upstream instead of
+        // the configured control-plane port. Otherwise the proxy forwards to
+        // whatever happens to listen on that port in the test environment, and
+        // an unrelated 401 from that listener looks like a proxy auth failure.
+        let upstream = start_upstream_server().await;
+        api.orchestrator()
+            .set_paused_state_for_test(
+                &sandbox_id,
+                Some(Arc::new(TestPausedState {
+                    port: upstream.port(),
+                })),
+            )
+            .await
+            .unwrap();
+        let target_port = upstream.port().to_string();
         let app = server::new(Arc::clone(&api));
         let sandbox_id_text = sandbox_id.to_string();
         let route = [

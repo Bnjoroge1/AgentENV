@@ -167,7 +167,7 @@ impl ApiImpl {
                 CreateSandboxRequest {
                     source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
                     extra_drives: drives,
-                    extra_drives_in_snapshot: false,
+                    captured_extra_drives: 0,
                     timeout: Some(Duration::from_secs(
                         u64::from(body.timeout.unwrap_or(3600)) + 3900,
                     )),

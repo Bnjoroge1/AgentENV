@@ -6,8 +6,8 @@ use crate::common;
 
 use agentenv::cfg::ConfigManager;
 use agentenv::sandbox::{
-    ExtraDrive, FirecrackerSandbox, FirecrackerSandboxConfig, OverlaybdConfig, SandboxBackend,
-    SandboxExecutor, SandboxLaunchConfig,
+    ExtraDrive, FirecrackerSandbox, FirecrackerSandboxConfig, FirecrackerSnapshotManifest,
+    OverlaybdConfig, SandboxBackend, SandboxExecutor, SandboxLaunchConfig,
 };
 use agentenv::snapshot::{
     CommittedAttachedDrive, OverlaybdLayerRef, SnapshotAlias, SnapshotId, SnapshotManager,
@@ -305,7 +305,10 @@ async fn frozen_volumes_survive_deletion_without_vm_snapshot() -> Result<()> {
         .extra_drives
         .iter_mut()
         .find(|drive| drive.mount_path() == Path::new("/archive"))
-        .ok_or_else(|| anyhow!("archive drive missing"))?;
+        .ok_or_else(|| anyhow!("archive drive missing"))?
+    else {
+        anyhow::bail!("archive drive should be OverlayBD-backed");
+    };
     *sub_path = Some(PathBuf::from("nested"));
     config.common.stdout_path = Some(root.path().join("replacement-serial"));
     config.common.default_user = Some("nobody".to_owned());
@@ -498,6 +501,35 @@ async fn writable_attached_overlaybd_drive_preserves_metadata_and_mount_mode() -
     sandbox.stop().await?;
 
     Ok(())
+}
+
+#[test]
+fn managed_drive_is_explicitly_refused_by_a_snapshot_manifest() {
+    // Managed drives are engine-owned resources, not portable snapshot
+    // artifacts. A manifest must refuse them instead of silently dropping a
+    // drive that Firecracker still captured in its VM state.
+    let managed = ExtraDrive::try_new_managed(
+        "00000000-0000-4000-8000-000000000001",
+        false,
+        "/mnt/managed",
+        None::<PathBuf>,
+    )
+    .expect("managed drive");
+
+    let error = FirecrackerSnapshotManifest::new(
+        "vm_state.bin",
+        "mem_image.json",
+        4096,
+        "rootfs.json",
+        4096,
+        &[managed],
+    )
+    .expect_err("managed drives must be refused by the manifest builder");
+
+    assert!(
+        error.to_string().contains("cannot be captured"),
+        "unexpected error: {error}"
+    );
 }
 
 fn unique_alias_for_test(prefix: &str) -> String {

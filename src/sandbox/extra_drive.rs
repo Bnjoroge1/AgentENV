@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
+use crate::drive::DriveManager;
 use crate::sandbox::ublk::{OverlaybdRuntimeHandle, UblkDeviceManager};
 
 pub const DEFAULT_EXTRA_DRIVE_MOUNT_ROOT: &str = "/mnt";
@@ -44,6 +45,30 @@ pub enum ExtraDrive {
         #[serde(default)]
         volume: bool,
     },
+    /// A managed drive resource (`/drives/{driveID}`) attached directly to
+    /// Firecracker, bypassing OverlayBD/ublk.
+    ///
+    /// `drive_id` is the managed-drive resource UUID chosen by the caller;
+    /// the engine-resolved backing path is deliberately **not** serialized.
+    /// It is obtained from the drive backend at prepare time and is stable
+    /// across pause/resume because the reservation is retained. This keeps
+    /// host paths out of persisted state and prevents a snapshot from
+    /// implicitly inheriting a disk.
+    Managed {
+        /// Public managed-drive resource UUID.
+        drive_id: String,
+        /// Firecracker drive id derived deterministically from `drive_id`.
+        /// The resource UUID contains hyphens, which Firecracker drive ids
+        /// cannot contain, so the two identifiers are kept separate.
+        fc_drive_id: String,
+        read_only: bool,
+        #[serde(default)]
+        mount_path: PathBuf,
+        /// Optional sub-path inside the drive root to bind-mount onto
+        /// `mount_path`. Same semantics as the Overlaybd variant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_path: Option<PathBuf>,
+    },
 }
 
 impl ExtraDrive {
@@ -61,6 +86,30 @@ impl ExtraDrive {
             mount_path,
             None::<PathBuf>,
         )
+    }
+    /// Build a managed drive attachment from a drive resource UUID.
+    ///
+    /// The resource must already exist (created through the drive API); its
+    /// backing device is resolved later by the drive backend. The caller's
+    /// UUID is only validated here so a malformed id fails before any
+    /// reservation is attempted.
+    pub fn try_new_managed(
+        drive_id: impl Into<String>,
+        read_only: bool,
+        mount_path: impl Into<PathBuf>,
+        sub_path: Option<impl Into<PathBuf>>,
+    ) -> Result<Self> {
+        let drive_id = drive_id.into();
+        let fc_drive_id = managed_fc_drive_id(&drive_id)?;
+        let mount_path = normalize_mount_path_for_drive(&drive_id, mount_path.into())?;
+        let sub_path = sub_path.map(validate_sub_path).transpose()?;
+        Ok(Self::Managed {
+            drive_id,
+            fc_drive_id,
+            read_only,
+            mount_path,
+            sub_path,
+        })
     }
 
     pub fn try_new_overlaybd_with_mount_path(
@@ -93,38 +142,59 @@ impl ExtraDrive {
     pub fn drive_id(&self) -> &str {
         match self {
             Self::Overlaybd { drive_id, .. } => drive_id,
+            Self::Managed { fc_drive_id, .. } => fc_drive_id,
         }
+    }
+
+    /// The managed-drive resource UUID when this attachment is a managed
+    /// drive. `None` for OverlayBD drives.
+    pub fn managed_drive_id(&self) -> Option<&str> {
+        match self {
+            Self::Overlaybd { .. } => None,
+            Self::Managed { drive_id, .. } => Some(drive_id),
+        }
+    }
+
+    /// Whether this drive is backed by a managed drive resource.
+    pub fn is_managed(&self) -> bool {
+        matches!(self, Self::Managed { .. })
     }
 
     pub fn read_only(&self) -> bool {
         match self {
-            Self::Overlaybd { read_only, .. } => *read_only,
+            Self::Overlaybd { read_only, .. } | Self::Managed { read_only, .. } => *read_only,
         }
     }
 
-    pub(crate) fn image_config_path(&self) -> &Path {
+    /// The OverlayBD image config backing this drive, if it is an OverlayBD
+    /// drive. Managed drives have no image config.
+    pub(crate) fn image_config_path(&self) -> Option<&Path> {
         match self {
             Self::Overlaybd {
                 image_config_path, ..
-            } => image_config_path,
+            } => Some(image_config_path),
+            Self::Managed { .. } => None,
         }
     }
 
     pub fn mount_path(&self) -> &Path {
         match self {
-            Self::Overlaybd { mount_path, .. } => mount_path,
+            Self::Overlaybd { mount_path, .. } | Self::Managed { mount_path, .. } => mount_path,
         }
     }
 
     pub fn sub_path(&self) -> Option<&Path> {
         match self {
-            Self::Overlaybd { sub_path, .. } => sub_path.as_deref(),
+            Self::Overlaybd { sub_path, .. } | Self::Managed { sub_path, .. } => {
+                sub_path.as_deref()
+            }
         }
     }
 
     pub(crate) fn virtual_size(&self) -> Option<u64> {
         match self {
             Self::Overlaybd { virtual_size, .. } => *virtual_size,
+            Self::Managed { .. } => None,
         }
     }
 
@@ -142,12 +212,14 @@ impl ExtraDrive {
                 snapshot_output_dir,
                 ..
             } => snapshot_output_dir.as_deref(),
+            Self::Managed { .. } => None,
         }
     }
 
     pub(crate) fn is_volume(&self) -> bool {
         match self {
             Self::Overlaybd { volume, .. } => *volume,
+            Self::Managed { .. } => false,
         }
     }
 
@@ -171,6 +243,8 @@ impl ExtraDrive {
                 snapshot_output_dir: output_dir,
                 volume: true,
             },
+            // Managed drives never back the cache-volume subsystem.
+            Self::Managed { .. } => self.clone(),
         }
     }
 
@@ -195,6 +269,8 @@ impl ExtraDrive {
                 snapshot_output_dir: snapshot_output_dir.clone(),
                 volume: *volume,
             },
+            // Managed drives have no OverlayBD image config to rewrite.
+            Self::Managed { .. } => self.clone(),
         }
     }
 
@@ -223,6 +299,10 @@ impl ExtraDrive {
                 snapshot_output_dir: snapshot_output_dir.clone(),
                 volume: *volume,
             }),
+            // Managed drive size is fixed when the drive resource is created.
+            Self::Managed { drive_id, .. } => {
+                anyhow::bail!("managed drive '{drive_id}' does not support a virtual size override")
+            }
         }
     }
 }
@@ -247,6 +327,36 @@ pub fn validate_drive_id(drive_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Derive the Firecracker drive id for a managed drive resource UUID.
+///
+/// Firecracker drive ids are embedded in API paths and must use the same
+/// restricted alphabet as every other attached drive id, while the public
+/// managed drive identifier is a hyphenated UUID. The mapping is
+/// deterministic so a paused state and a resumed VM address the same device.
+pub fn managed_fc_drive_id(drive_id: &str) -> Result<String> {
+    let parsed = uuid::Uuid::parse_str(drive_id.trim())
+        .with_context(|| format!("managed drive driveID must be a UUID: {drive_id}"))?;
+    anyhow::ensure!(
+        parsed.hyphenated().to_string() == drive_id,
+        "managed drive driveID must be a canonical lowercase hyphenated UUID: {drive_id}"
+    );
+    Ok(format!("managed_{}", parsed.simple()))
+}
+
+/// Validate a persisted managed drive's derived Firecracker id.
+///
+/// Persisted state is not trusted to carry an arbitrary device id: it must be
+/// exactly the deterministic derivation of its resource UUID, so a corrupted
+/// or forged paused state cannot address an unexpected Firecracker device.
+pub fn validate_managed_drive_ids(drive_id: &str, fc_drive_id: &str) -> Result<()> {
+    let expected = managed_fc_drive_id(drive_id)?;
+    anyhow::ensure!(
+        expected == fc_drive_id,
+        "managed drive '{drive_id}' has inconsistent Firecracker drive id '{fc_drive_id}'"
+    );
+    Ok(())
+}
+
 pub fn validate_mount_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         anyhow::bail!(
@@ -259,11 +369,10 @@ pub fn validate_mount_path(path: &Path) -> Result<()> {
     }
     let raw = path
         .to_str()
-        .context("attached drive mountPath must be valid UTF-8")?;
+        .ok_or_else(|| anyhow::anyhow!("attached drive mountPath must be UTF-8"))?;
     if raw.chars().any(char::is_whitespace) || raw.contains(',') || raw.contains(':') {
         anyhow::bail!(
-            "attached drive mountPath must not contain whitespace, commas, or colons: {}",
-            path.display()
+            "attached drive mountPath must not contain whitespace, commas, or colons: {raw}"
         );
     }
     if path
@@ -358,6 +467,13 @@ pub(crate) struct DriveMount {
     pub(crate) drive_id: String,
     pub(crate) attachment_path: PathBuf,
     pub(crate) read_only: bool,
+    /// Firecracker cache policy for managed drives; `None` for OverlayBD
+    /// drives, which run under the daemon's own policy.
+    pub(crate) cache_type: Option<firecracker_client::models::drive::CacheType>,
+    /// Whether Firecracker opens the backing file with O_DIRECT. Managed
+    /// drives are block devices, so direct I/O is safe and avoids double
+    /// caching; OverlayBD ublk devices use true as well.
+    pub(crate) direct: bool,
 }
 
 pub(crate) struct PreparedDrives {
@@ -431,6 +547,7 @@ impl PreparedDrives {
 
 pub(crate) async fn prepare_extra_drives(
     extra_drives: &[ExtraDrive],
+    sandbox_id: &str,
     global_config_path: &Path,
     sandbox_work_dir: &Path,
     runtime_upper_mode: UpperMode,
@@ -441,13 +558,75 @@ pub(crate) async fn prepare_extra_drives(
     let mut runtimes = Vec::with_capacity(extra_drives.len());
 
     for drive in extra_drives {
+        // Managed drives bypass OverlayBD/ublk: the drive backend owns the
+        // backing device and resolves its engine path. `reserve` is atomic and
+        // idempotent for the same (drive, sandbox) pair, so the same call
+        // re-resolves a retained reservation when a paused sandbox resumes.
+        if let ExtraDrive::Managed {
+            drive_id,
+            fc_drive_id,
+            read_only,
+            ..
+        } = drive
+        {
+            validate_managed_drive_ids(drive_id, fc_drive_id)?;
+            // Preserve the typed backend error through the launch context chain
+            // so the API can map NotFound/Conflict to 4xx instead of a blanket
+            // 500. Never embed a host path in the surfaced message.
+            let manager = DriveManager::global()
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("managed drive '{drive_id}' is unavailable"))?;
+            let lease = manager
+                .reserve(drive_id, sandbox_id, *read_only)
+                .await
+                .map_err(anyhow::Error::new)
+                .with_context(|| format!("reserve managed drive '{drive_id}'"))?;
+            anyhow::ensure!(
+                lease.drive_id.as_str() == drive_id.as_str(),
+                "managed drive backend returned a different drive id for '{drive_id}'"
+            );
+            anyhow::ensure!(
+                lease.read_only == *read_only,
+                "managed drive '{drive_id}' reservation read_only={} does not match attachment read_only={read_only}",
+                lease.read_only
+            );
+            anyhow::ensure!(
+                lease.backing_path.is_absolute(),
+                "managed drive '{drive_id}' resolved to a non-absolute backing path"
+            );
+            // Slot-restored drives inherit a writable virtio-block flag from
+            // the snapshot placeholder. Only host-enforced LUKS read-only
+            // prevents a guest-root writer from bypassing the guest `ro`
+            // mount, so fail closed for unencrypted read-only attachments.
+            if lease.read_only && !lease.encrypted {
+                return Err(anyhow::Error::new(crate::drive::DriveError::Invalid(
+                    format!(
+                        "read-only managed drive '{drive_id}' must be encrypted: the host cannot enforce read-only on an unencrypted backing device"
+                    ),
+                )));
+            }
+            mounts.push(DriveMount {
+                drive_id: fc_drive_id.clone(),
+                attachment_path: lease.backing_path.clone(),
+                read_only: lease.read_only,
+                // Writable managed drives must flush through to the backing
+                // device; read-only devices keep Firecracker's default.
+                cache_type: (!lease.read_only)
+                    .then_some(firecracker_client::models::drive::CacheType::Writeback),
+                direct: true,
+            });
+            continue;
+        }
+
         let result = async {
             let runtime_dir = drive.runtime_dir(sandbox_work_dir);
             let (requested_virtual_size, known_source_virtual_size) = mode.device_sizes(drive);
             let allow_shrink = mode.allow_shrink();
             let runtime_device = UblkDeviceManager::global()
                 .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                    source_image_config: drive.image_config_path(),
+                    source_image_config: drive
+                        .image_config_path()
+                        .expect("overlaybd drive always has an image config"),
                     global_config: global_config_path,
                     runtime_dir: &runtime_dir,
                     read_only: drive.read_only(),
@@ -503,6 +682,8 @@ pub(crate) async fn prepare_extra_drives(
                     drive_id: drive.drive_id().to_string(),
                     attachment_path: PathBuf::from(symlink_name),
                     read_only: drive.read_only(),
+                    cache_type: None,
+                    direct: true,
                 });
                 cleanup_paths.push(symlink_path);
                 runtimes.push(OverlaybdRuntimeHandle {
@@ -652,6 +833,101 @@ mod tests {
             .expect_err("runtime virtual size should be non-zero");
 
         assert!(err.to_string().contains("virtual size must be non-zero"));
+    }
+
+    const MANAGED_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn managed_drive_derives_a_firecracker_safe_id() {
+        let drive = ExtraDrive::try_new_managed(
+            MANAGED_ID,
+            true,
+            ExtraDrive::default_mount_path(MANAGED_ID),
+            None::<PathBuf>,
+        )
+        .expect("managed drive should parse");
+
+        assert_eq!(drive.drive_id(), "managed_00000000000040008000000000000001");
+        assert_eq!(drive.managed_drive_id(), Some(MANAGED_ID));
+        assert!(drive.is_managed());
+        assert_eq!(
+            drive.mount_path(),
+            Path::new("/mnt/00000000-0000-4000-8000-000000000001")
+        );
+        assert!(drive.read_only());
+        assert!(drive.image_config_path().is_none());
+        assert_eq!(drive.virtual_size(), None);
+        assert!(!drive.is_volume());
+    }
+
+    #[test]
+    fn managed_drive_rejects_non_uuid_ids() {
+        for drive_id in ["data", "not-a-uuid", ""] {
+            let err = ExtraDrive::try_new_managed(
+                drive_id,
+                true,
+                ExtraDrive::default_mount_path("managed"),
+                None::<PathBuf>,
+            )
+            .expect_err("managed drive id must be a canonical UUID");
+            assert!(
+                err.to_string().contains("must be a UUID"),
+                "unexpected error for {drive_id:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_drive_rejects_non_canonical_uuid() {
+        for drive_id in [
+            "0A1B2C3D-4E5F-4A6B-8C7D-0E1F2A3B4C5D".to_owned(),
+            MANAGED_ID.replace('-', ""),
+        ] {
+            let err = ExtraDrive::try_new_managed(
+                &drive_id,
+                true,
+                ExtraDrive::default_mount_path("managed"),
+                None::<PathBuf>,
+            )
+            .expect_err("managed drive id must be canonical");
+            assert!(
+                err.to_string().contains("canonical"),
+                "unexpected error for {drive_id:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_drive_rejects_virtual_size_overrides() {
+        let drive = ExtraDrive::try_new_managed(
+            MANAGED_ID,
+            true,
+            ExtraDrive::default_mount_path(MANAGED_ID),
+            None::<PathBuf>,
+        )
+        .expect("managed drive should parse");
+
+        let err = drive
+            .try_with_virtual_size(1024)
+            .expect_err("managed size is fixed at resource creation");
+        assert!(err.to_string().contains("does not support a virtual size"));
+    }
+
+    #[test]
+    fn managed_drive_rejects_inconsistent_persisted_firecracker_id() {
+        let err = validate_managed_drive_ids(MANAGED_ID, "managed_other")
+            .expect_err("persisted fc id must be the deterministic derivation");
+        assert!(err.to_string().contains("inconsistent"));
+
+        validate_managed_drive_ids(MANAGED_ID, "managed_00000000000040008000000000000001")
+            .expect("matching derivation must validate");
+    }
+
+    #[test]
+    fn managed_drive_mount_path_is_validated_like_other_drives() {
+        let err = ExtraDrive::try_new_managed(MANAGED_ID, true, "/proc/data", None::<PathBuf>)
+            .expect_err("reserved mount path should fail");
+        assert!(err.to_string().contains("reserved path"));
     }
 
     #[test]

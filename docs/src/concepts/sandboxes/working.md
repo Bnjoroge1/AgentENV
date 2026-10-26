@@ -132,6 +132,12 @@ curl -X POST \
 |---|---|---|
 | `count` | `1` | Number of children to create; minimum 1, maximum 100. |
 | `timeout` | Source sandbox's TTL duration | TTL for each child, measured from the fork time. |
+| `attachedDrives` | None | Managed drives to attach to the fork, using the same schema as sandbox start. Drives are exclusive, so `count` must be `1` when this field is set. |
+
+The source sandbox must not have managed drives attached when it is captured
+for a fork. Such a request is refused with `400` and the source stays
+`Running`; fork a diskless golden instead and attach new drive IDs to the
+child. Existing volume mounts are handled independently.
 
 A successful request returns an array with one result for each requested child.
 Each entry contains either a `sandbox` object—including its `sandboxID`—or an

@@ -96,6 +96,7 @@ dependencies = [
 name = "agentenv"
 version = "0.2.1"
 dependencies = [
+ "aes-gcm",
  "agentenv-observability",
  "agentenv_http_server",
  "anyhow",
@@ -171,6 +172,7 @@ dependencies = [
  "uvm-ublk-daemon",
  "warm-pool",
  "which 8.0.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -225,7 +227,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "testcontainers",
- "testcontainers-modules",
+ "tokio",
 ]
 
 [[package]]
@@ -7510,15 +7512,6 @@ dependencies = [
  "tokio-tar",
  "tokio-util",
  "url",
-]
-
-[[package]]
-name = "testcontainers-modules"
-version = "0.11.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d43ed4e8f58424c3a2c6c56dbea6643c3c23e8666a34df13c54f0a184e6c707"
-dependencies = [
- "testcontainers",
 ]
 
 [[package]]

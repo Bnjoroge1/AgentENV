@@ -58,6 +58,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 rocksdb = "0.24.0"
 tower = "0.5.2"
 anyhow = "1.0.100"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+zeroize = "1"
 tempfile = "3.22.0"
 nix = { version = "0.31", features = ["sched", "mount", "fs", "signal", "user", "resource", "uio"] }
 libc = "0.2"

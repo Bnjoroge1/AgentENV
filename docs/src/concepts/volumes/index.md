@@ -1,9 +1,10 @@
 # Volumes
 
-> **Beta:** The volume feature is still in beta. For workloads that can use a
-> drive supplied only when cold-starting a sandbox, the `attachedDrives`
-> feature on `POST /sandboxes-cold` is more extensively tested. See the
-> [API reference](../../api/index.md) for the extra-drive request schema.
+> **Beta:** The volume feature is still in beta. For node-local scratch disks,
+> use [managed drives](../drives/index.md), which allocate engine-owned block
+> devices and support both warm and cold sandbox starts. OCI-backed
+> `attachedDrives` remain available for image-sourced drives; see the
+> [API reference](../../api/index.md) for the request schema.
 
 Volumes are persistent block filesystems managed independently from sandboxes.
 A volume has a stable ID, a unique name, a fixed size, and an access mode. You can

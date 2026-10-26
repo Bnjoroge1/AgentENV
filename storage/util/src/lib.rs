@@ -1,3 +1,8 @@
+// `async_trait` expands trait methods into functions returning a boxed future,
+// which is already `#[must_use]`; clippy's `double_must_use` then flags the
+// macro-generated attribute. The attribute is not written in this crate.
+#![allow(clippy::double_must_use)]
+
 pub mod aligned_buffer;
 mod always_send;
 pub mod compact_writer;

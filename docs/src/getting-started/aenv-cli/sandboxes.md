@@ -21,6 +21,7 @@ CLI obtains and manages the access token automatically.
 | `--memory <MiB>` | Memory in MiB; only valid with `--cold`. Defaults to `[machine].mem_size_mib` on the server. Aliases: `--memory-mb`, `--mem`. |
 | `--disk-size-mb <MiB>` | Root filesystem size; only valid with `--cold`. Defaults to the source image's virtual size; an explicit value must be at least 1024 and divisible by 1024 MiB. Alias: `--disk-mb`. |
 | `--volume <MOUNT_PATH=VOLUME>` | Mount a persistent volume by ID or name. Available for warm and cold starts; repeatable. |
+| `--drive-id <DRIVE_ID[:ro\|rw]>` | Attach a managed drive by UUID. Mounts read-only at `/mnt/{DRIVE_ID}`; `:rw` opts into writes. Available for warm and cold starts; repeatable. |
 | `-d, --detach` | Print the sandbox ID and exit without attaching a shell |
 
 CPU, memory, and disk overrides are supported only for cold starts.

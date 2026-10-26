@@ -119,3 +119,4 @@ The compose manifest also wires node heartbeat reporting from runtime nodes to s
 - `AENV_OBSERVABILITY_SCHEDULER_ENDPOINT` is set to `http://scheduler:9090`.
 - `SANDBOX_PROXY_DOMAINS`, when set, is passed through as both
   `GATEWAY_SANDBOX_PROXY_DOMAINS` and `AENV_SANDBOX_PROXY_DOMAINS`.
+- `pid: host` is set on `agentenv-a` and `agentenv-b`. The uvm-ublk daemon needs the host PID namespace: the ublk kernel driver rejects `START_DEV` with `EINVAL` unless the daemon's `getpid()` is its init-namespace pid. These services already run `privileged` with `/dev` mounted, so they can also see and signal host processes; run the stack on a dedicated host.

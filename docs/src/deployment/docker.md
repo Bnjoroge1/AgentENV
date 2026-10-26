@@ -52,6 +52,13 @@ docker run --rm -it \
 
 The `--privileged` flag is required for Firecracker's network namespace operations (veth pairs, iptables). The server auto-downloads runtime assets on first start and is accessible at `http://127.0.0.1:8000` once ready.
 
+[Managed drives](../concepts/drives/index.md) are disabled by default and are
+not provided by this container. Enabling them requires an existing host
+dm-thin pool plus DAC access to `/dev/mapper/control` for the service user.
+`--privileged` or `CAP_SYS_ADMIN` alone does not provision a pool, and host
+device permissions must not be loosened to compensate. The image does include
+`cryptsetup` and `dmsetup` for pool operations.
+
 On normal startup, the server generates the API key inside the container at
 `/workspace/env/secrets/api-key`. Read it while the container is running with:
 

@@ -236,3 +236,84 @@ impl LocalKvStore {
         .context("join RocksDB prefix scan task")?
     }
 }
+
+impl LocalKvStore {
+    /// Synchronous counterpart to [`Self::open`].
+    ///
+    /// Drive catalog code needs a RocksDB handle from two contexts that must
+    /// not drive a nested async runtime: the synchronous
+    /// `DriveManager::open` entry point, and closures already running on
+    /// Tokio's blocking thread pool (via `spawn_blocking`), where `.await`
+    /// is not available. This shares the identical `Options`/durability
+    /// configuration as [`Self::open`] and does not change that method's
+    /// behavior or any other caller.
+    pub fn open_blocking(
+        path: impl Into<PathBuf>,
+        durability: LocalStoreDurability,
+    ) -> anyhow::Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create RocksDB parent dir {}", parent.display()))?;
+        }
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let db = DB::open(&options, &path)
+            .with_context(|| format!("open RocksDB {}", path.display()))?;
+        Ok(Self {
+            db: Arc::new(db),
+            durability,
+        })
+    }
+
+    /// Synchronous counterpart to [`Self::get`], for the same blocking
+    /// contexts as [`Self::open_blocking`].
+    pub fn get_blocking(&self, key: impl Into<Vec<u8>>) -> anyhow::Result<Option<Vec<u8>>> {
+        self.db.get(key.into()).context("get RocksDB value")
+    }
+
+    /// Synchronous counterpart to [`Self::write_batch`], for the same
+    /// blocking contexts as [`Self::open_blocking`]. A single-element batch
+    /// is the blocking equivalent of one put or delete.
+    pub fn write_batch_blocking(
+        &self,
+        ops: impl IntoIterator<Item = LocalKvBatchOp>,
+    ) -> anyhow::Result<()> {
+        let ops = ops.into_iter().collect::<Vec<_>>();
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::default();
+        for op in ops {
+            match op {
+                LocalKvBatchOp::Put { key, value } => batch.put(key, value),
+                LocalKvBatchOp::Delete { key } => batch.delete(key),
+            }
+        }
+        let write_options = self.durability.write_options();
+        self.db
+            .write_opt(batch, &write_options)
+            .context("write RocksDB batch")
+    }
+
+    /// Synchronous counterpart to [`Self::scan_prefix`], for the same
+    /// blocking contexts as [`Self::open_blocking`].
+    pub fn scan_prefix_blocking(
+        &self,
+        prefix: impl Into<Vec<u8>>,
+    ) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let prefix = prefix.into();
+        let mut entries = Vec::new();
+        for item in self
+            .db
+            .iterator(IteratorMode::From(&prefix, Direction::Forward))
+        {
+            let (key, value) = item.context("iterate RocksDB prefix")?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            entries.push((key.into_vec(), value.into_vec()));
+        }
+        Ok(entries)
+    }
+}

@@ -114,6 +114,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub volume: VolumeConfig,
     #[config(nested)]
+    pub drive: DriveConfig,
+    #[config(nested)]
     pub orchestrator: OrchestratorConfig,
     #[config(nested)]
     pub snapshot: SnapshotConfig,
@@ -302,6 +304,73 @@ pub struct VolumeConfig {
     /// Maximum number of persistent volumes a sandbox may mount.
     #[config(default = 4usize)]
     pub max_volume_count: usize,
+}
+
+/// Managed scratch drive settings.
+///
+/// Managed drives allocate engine-owned block devices from an existing
+/// dm-thin pool. They are disabled by default: both `enabled` and `thin_pool`
+/// must be configured before the API or sandbox attachment paths accept drive
+/// requests. There is no sparse-file or plaintext fallback.
+#[derive(Debug, Config, Clone)]
+pub struct DriveConfig {
+    /// Master switch for the managed drive API and sandbox attachments.
+    #[config(default = false, env = "AENV_DRIVE_ENABLED")]
+    pub enabled: bool,
+    /// Existing dm-thin pool name (for example `aenv-drives`). Empty or unset
+    /// keeps managed drives unavailable even when `enabled` is true.
+    #[config(env = "AENV_DRIVE_THIN_POOL")]
+    pub thin_pool: Option<String>,
+    /// Maximum size of a single managed drive in MiB.
+    #[config(default = 262144u64, env = "AENV_DRIVE_MAX_SIZE_MB")]
+    pub max_size_mb: u64,
+    /// Maximum aggregate size of all persisted drives in MiB.
+    #[config(default = 1048576u64, env = "AENV_DRIVE_MAX_TOTAL_SIZE_MB")]
+    pub max_total_size_mb: u64,
+    /// Maximum number of drives retained on this node.
+    #[config(default = 256usize, env = "AENV_DRIVE_MAX_DRIVES")]
+    pub max_drives: usize,
+    /// Maximum number of managed drives a single sandbox may attach.
+    #[config(default = 8usize, env = "AENV_DRIVE_MAX_DRIVES_PER_SANDBOX")]
+    pub max_drives_per_sandbox: usize,
+    /// Refuse new drives once the thin pool's data usage reaches this percent.
+    #[config(default = 90u8, env = "AENV_DRIVE_DATA_USAGE_LIMIT_PERCENT")]
+    pub data_usage_limit_percent: u8,
+    /// Refuse new drives once the thin pool's metadata usage reaches this percent.
+    #[config(default = 80u8, env = "AENV_DRIVE_METADATA_USAGE_LIMIT_PERCENT")]
+    pub metadata_usage_limit_percent: u8,
+    /// Free dm-thin metadata blocks kept in reserve for pool metadata growth.
+    #[config(default = 16u64, env = "AENV_DRIVE_METADATA_RESERVE_BLOCKS")]
+    pub metadata_reserve_blocks: u64,
+    /// `cryptsetup --iter-time` for new LUKS2 headers, in milliseconds.
+    ///
+    /// Unset keeps cryptsetup's calibrated default (about two seconds of CPU).
+    /// The integration harness lowers it so that formatting many volumes does
+    /// not dominate the run; the header is still a real LUKS2 header.
+    #[config(env = "AENV_DRIVE_LUKS_ITER_TIME_MS")]
+    pub luks_iter_time_ms: Option<u64>,
+    /// Refuse new drives while the drive state directory's filesystem has less
+    /// free space than this many bytes.
+    #[config(default = 10737418240u64, env = "AENV_DRIVE_MINIMUM_FREE_BYTES")]
+    pub minimum_free_bytes: u64,
+    /// Durable drive metadata, master-key directory, and per-drive secrets.
+    #[config(
+        default = "$AENV_HOME/drives",
+        env = "AENV_DRIVE_STATE_DIR",
+        parse_env = parse_required_path
+    )]
+    pub state_dir: PathBuf,
+}
+
+impl DriveConfig {
+    /// Managed drives require both the master switch and a configured pool.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+            && self
+                .thin_pool
+                .as_deref()
+                .is_some_and(|pool| !pool.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Config, Clone)]
@@ -666,6 +735,7 @@ impl_config_default!(
     EnvdConfig,
     SandboxConfig,
     VolumeConfig,
+    DriveConfig,
     MachineConfig,
     SnapshotConfig,
     SnapshotImagePublishConfig,
@@ -923,6 +993,7 @@ impl AppConfig {
 
         self.snapshot.local_cache_path =
             resolve_path(&self.home_path, config_dir, &self.snapshot.local_cache_path);
+        self.drive.state_dir = resolve_path(&self.home_path, config_dir, &self.drive.state_dir);
 
         if self.snapshot.repository_backend == SnapshotRepositoryBackendKind::PosixFs {
             let posix_fs = self
@@ -975,7 +1046,54 @@ impl AppConfig {
         self.validate_overlaybd_global_config_paths()?;
         self.validate_disk_rate_limit()?;
         self.validate_volume_limits()?;
+        self.validate_drive_limits()?;
         self.validate_template_builder()?;
+        Ok(())
+    }
+
+    fn validate_drive_limits(&self) -> Result<()> {
+        let drive = &self.drive;
+        if drive.enabled
+            && drive
+                .thin_pool
+                .as_deref()
+                .is_none_or(|pool| pool.trim().is_empty())
+        {
+            bail!("drive.thin_pool must be set when drive.enabled is true");
+        }
+        if drive.max_size_mb == 0 {
+            bail!("drive.max_size_mb must be greater than 0");
+        }
+        if drive.max_size_mb > u64::MAX / (1024 * 1024) {
+            bail!(
+                "drive.max_size_mb must be at most {}",
+                u64::MAX / (1024 * 1024)
+            );
+        }
+        if drive.max_total_size_mb == 0 {
+            bail!("drive.max_total_size_mb must be greater than 0");
+        }
+        if drive.max_total_size_mb < drive.max_size_mb {
+            bail!("drive.max_total_size_mb must be at least drive.max_size_mb");
+        }
+        if drive.max_drives == 0 {
+            bail!("drive.max_drives must be greater than 0");
+        }
+        if drive.max_drives_per_sandbox == 0 || drive.max_drives_per_sandbox > drive.max_drives {
+            bail!("drive.max_drives_per_sandbox must be between 1 and drive.max_drives");
+        }
+        if !(1..=100).contains(&drive.data_usage_limit_percent) {
+            bail!("drive.data_usage_limit_percent must be between 1 and 100");
+        }
+        if !(1..=100).contains(&drive.metadata_usage_limit_percent) {
+            bail!("drive.metadata_usage_limit_percent must be between 1 and 100");
+        }
+        if drive.metadata_reserve_blocks == 0 {
+            bail!("drive.metadata_reserve_blocks must be greater than 0");
+        }
+        if drive.luks_iter_time_ms == Some(0) {
+            bail!("drive.luks_iter_time_ms must be greater than 0 when set");
+        }
         Ok(())
     }
 
@@ -1525,6 +1643,60 @@ mod tests {
                 None => result.expect("supported memory snapshot options should be valid"),
             }
         }
+    }
+
+    #[test]
+    fn validate_drive_requires_pool_when_enabled() {
+        let mut config = AppConfig::default();
+        config.drive.enabled = true;
+        config.drive.thin_pool = None;
+        let err = config.validate_drive_limits().unwrap_err();
+        assert!(
+            err.to_string().contains("drive.thin_pool must be set"),
+            "unexpected error: {err}"
+        );
+
+        config.drive.thin_pool = Some("  ".to_owned());
+        assert!(config.validate_drive_limits().is_err());
+
+        config.drive.thin_pool = Some("aenv-drives".to_owned());
+        config.validate_drive_limits().unwrap();
+        assert!(config.drive.enabled());
+    }
+
+    #[test]
+    fn validate_drive_rejects_inconsistent_limits() {
+        let mut config = AppConfig::default();
+        config.drive.max_size_mb = 0;
+        assert!(config.validate_drive_limits().is_err());
+
+        let mut config = AppConfig::default();
+        config.drive.max_total_size_mb = config.drive.max_size_mb - 1;
+        assert!(config.validate_drive_limits().is_err());
+
+        let mut config = AppConfig::default();
+        config.drive.max_drives_per_sandbox = config.drive.max_drives + 1;
+        assert!(config.validate_drive_limits().is_err());
+
+        let mut config = AppConfig::default();
+        config.drive.data_usage_limit_percent = 0;
+        assert!(config.validate_drive_limits().is_err());
+
+        let mut config = AppConfig::default();
+        config.drive.metadata_usage_limit_percent = 101;
+        assert!(config.validate_drive_limits().is_err());
+
+        let mut config = AppConfig::default();
+        config.drive.metadata_reserve_blocks = 0;
+        assert!(config.validate_drive_limits().is_err());
+    }
+
+    #[test]
+    fn validate_drive_is_optional_when_disabled() {
+        let mut config = AppConfig::default();
+        config.drive.enabled = false;
+        config.drive.thin_pool = None;
+        config.validate_drive_limits().unwrap();
     }
 
     #[test]

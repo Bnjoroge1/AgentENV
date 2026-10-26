@@ -1,0 +1,108 @@
+name: Drive Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      log_level:
+        description: "Log level for the tests"
+        required: false
+  pull_request:
+    paths:
+      - "src/drive.rs"
+      - "src/drive/**"
+      - "src/api/impls/attached_drives.rs"
+      - "src/api/impls/sandbox.rs"
+      - "src/api/openapi.yml"
+      - "src/api/generated/**"
+      - "src/sandbox/extra_drive.rs"
+      - "src/sandbox/firecracker/**"
+      - "src/orchestrator/**"
+      - "crates/aenv/**"
+      - "scripts/tests/managed-drive-e2e/**"
+      - "config/**"
+      - "Makefile"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/actions/**"
+      - ".github/workflows/drive-tests.yml"
+  push:
+    paths:
+      - "src/drive.rs"
+      - "src/drive/**"
+      - "src/api/impls/attached_drives.rs"
+      - "src/api/impls/sandbox.rs"
+      - "src/api/openapi.yml"
+      - "src/api/generated/**"
+      - "src/sandbox/extra_drive.rs"
+      - "src/sandbox/firecracker/**"
+      - "src/orchestrator/**"
+      - "crates/aenv/**"
+      - "scripts/tests/managed-drive-e2e/**"
+      - "config/**"
+      - "Makefile"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/actions/**"
+      - ".github/workflows/drive-tests.yml"
+
+env:
+  RUST_LOG: ${{ github.event.inputs.log_level || 'info' }}
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  drive-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-ci-setup
+        with:
+          ci_deps_target: ci-deps
+      - uses: ./.github/actions/sandbox-ci-setup
+        with:
+          ghcr_username: ${{ github.actor }}
+          ghcr_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build managed-drive E2E binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          make build-server build-aenv build-ublk PROFILE=debug
+          # The debug tree is ~12 GiB. The harness needs that room for its thin
+          # pool, registry and image conversion, so keep only the three binaries.
+          target="${CARGO_TARGET_DIR:-$PWD/target}/debug"
+          stage="$RUNNER_TEMP/drive-e2e-bin"
+          mkdir -p "$stage"
+          cp "$target/server" "$target/aenv" "$target/uvm-ublk-daemon" "$stage/"
+          # A persistent self-hosted cache lives outside the workspace and is
+          # shared with other jobs; only reclaim a tree the job owns.
+          case "$target" in
+            "$GITHUB_WORKSPACE"/*) rm -rf "$target" ;;
+          esac
+          echo "DRIVE_E2E_BUILD_DIR=$stage" >> "$GITHUB_ENV"
+      - name: Managed-drive real E2E (cold-image matrix)
+        shell: bash
+        env:
+          DRIVE_E2E_MIN_FREE_GIB: "10"
+        run: |
+          set -euo pipefail
+          : "${AENV_DEPS_PATH:?sandbox-ci-setup did not export AENV_DEPS_PATH}"
+          export DRIVE_E2E_DEPS="$AENV_DEPS_PATH"
+          docker version >/dev/null
+          make test-drive-e2e
+      - name: Upload E2E evidence
+        # Always attempt the upload: the evidence tree is created by the run
+        # itself, so a hashFiles() gate evaluated before the run would skip it.
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: managed-drive-e2e-evidence
+          path: scripts/tests/managed-drive-e2e/evidence
+          retention-days: 14
+          if-no-files-found: ignore
+      - uses: ./.github/actions/sandbox-artifacts-cleanup
+        if: always()

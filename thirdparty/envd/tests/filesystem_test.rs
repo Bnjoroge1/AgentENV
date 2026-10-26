@@ -6,12 +6,12 @@ use envd::filesystem::{
 use tonic::Request;
 
 mod common;
-use common::TEST_ENVD_ADDR;
+use common::test_envd_addr;
 
 /// Verifies filesystem operations: MakeDir, Stat, Move, ListDir, Remove.
 #[tokio::test]
 async fn test_filesystem_lifecycle() -> Result<()> {
-    let mut client = FilesystemClient::connect(TEST_ENVD_ADDR, None).await?;
+    let mut client = FilesystemClient::connect(&test_envd_addr(), None).await?;
 
     let tmp = tempfile::TempDir::new()?;
     let base_path = tmp

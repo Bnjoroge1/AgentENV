@@ -17,7 +17,9 @@ use crate::orchestrator::{
     CreateSandboxRequest, NewTimeout, OrchestratorError, SandboxForkChildSpec, SandboxLaunchSource,
     SandboxListFilter, SandboxMetadata, SandboxState, SandboxTimeoutAction,
 };
-use crate::sandbox::{normalize_mount_path, CustomExtensionParams, ExtraDrive};
+use crate::sandbox::{
+    normalize_mount_path, CustomExtensionParams, ExtraDrive, SandboxCaptureError,
+};
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{
     SnapshotAlias, SnapshotId, SnapshotPublishMetadata, SnapshotPublishSource, SnapshotVolume,
@@ -128,6 +130,74 @@ fn volume_mounts_from_model(
         }
     }
     Ok(Some(result))
+}
+
+/// Reject duplicate drive ids and overlapping guest mount paths across every
+/// attached drive and volume mount in a launch request.
+///
+/// The Firecracker config layer validates this too, but by then the API has
+/// already reserved volumes and, for managed drives, would have reserved
+/// engine resources. Rejecting here keeps invalid requests from leaking either
+/// reservation, and it catches collisions between the two independent lists
+/// (`attachedDrives` and `volumeMounts`) that are otherwise validated
+/// separately.
+fn validate_extra_drive_layout(extra_drives: &[ExtraDrive]) -> Result<(), models::Error> {
+    let mut drive_ids: HashSet<&str> = HashSet::with_capacity(extra_drives.len());
+    let mut mount_paths: Vec<std::path::PathBuf> = Vec::with_capacity(extra_drives.len());
+    for drive in extra_drives {
+        if !drive_ids.insert(drive.drive_id()) {
+            return Err(models::Error::new(
+                400,
+                format!("duplicate attached drive driveID: {}", drive.drive_id()),
+            ));
+        }
+        let mount_path = normalize_mount_path(drive.mount_path().to_path_buf())
+            .map_err(|error| models::Error::new(400, error.to_string()))?;
+        if mount_paths
+            .iter()
+            .any(|existing| existing.starts_with(&mount_path) || mount_path.starts_with(existing))
+        {
+            return Err(models::Error::new(
+                400,
+                format!(
+                    "attached drive mountPath overlaps another attached drive or volume mount: {}",
+                    mount_path.display()
+                ),
+            ));
+        }
+        mount_paths.push(mount_path);
+    }
+    Ok(())
+}
+
+/// Extract a typed drive error from a failed sandbox launch.
+///
+/// The drive backend's typed error is preserved through the sandbox launch
+/// context chain; stringifying it would turn a missing drive (404) or an
+/// already-attached drive (409) into an opaque 500.
+fn drive_error_from_launch(error: &OrchestratorError) -> Option<crate::drive::DriveError> {
+    match error {
+        OrchestratorError::SandboxOperationFailed { source, .. } => source
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::drive::DriveError>().cloned()),
+        _ => None,
+    }
+}
+
+/// Extract an explicit snapshot/fork policy refusal, which is a client error
+/// that leaves the source sandbox running.
+fn capture_refusal_from_launch(error: &OrchestratorError) -> Option<String> {
+    match error {
+        OrchestratorError::SandboxOperationFailed { source, .. } => {
+            source
+                .chain()
+                .find_map(|cause| match cause.downcast_ref::<SandboxCaptureError>() {
+                    Some(capture) if capture.is_refused() => Some(capture.to_string()),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -712,9 +782,12 @@ impl Sandboxes<()> for ApiImpl {
             Ok(resolved) => resolved,
             Err(err) => {
                 warn!(error = %err.message, "failed to resolve attached drives");
-                return Ok(Self::client_or_server_response(
+                return Ok(Self::attached_drive_response(
                     err,
                     SandboxesColdPostResponse::Status400_BadRequest,
+                    SandboxesColdPostResponse::Status404_NotFound,
+                    SandboxesColdPostResponse::Status409_Conflict,
+                    SandboxesColdPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode,
                     SandboxesColdPostResponse::Status500_ServerError,
                 ));
             }
@@ -766,6 +839,16 @@ impl Sandboxes<()> for ApiImpl {
         let image_configs = build_image_configs(&resolved_rootfs, &resolved_attached);
         let mut extra_drives: Vec<_> = resolved_attached.into_iter().map(|r| r.drive).collect();
         extra_drives.extend(volume_drives);
+        if let Err(error) = validate_extra_drive_layout(&extra_drives) {
+            let _ = finish_volume_reservation(
+                &self.volume_manager,
+                pending_volume_owner.as_deref(),
+                None,
+                &reserved_volume_ids,
+            )
+            .await;
+            return Ok(SandboxesColdPostResponse::Status400_BadRequest(error));
+        }
 
         let request = CreateSandboxRequest {
             source: SandboxLaunchSource::Image {
@@ -778,7 +861,7 @@ impl Sandboxes<()> for ApiImpl {
                 image_configs: Box::new(image_configs),
             },
             extra_drives: Vec::new(),
-            extra_drives_in_snapshot: false,
+            captured_extra_drives: 0,
             timeout: duration_from_secs(body.timeout),
             timeout_action: match body.auto_pause {
                 Some(false) => SandboxTimeoutAction::Delete,
@@ -853,9 +936,22 @@ impl Sandboxes<()> for ApiImpl {
                     Some(message) => Ok(SandboxesColdPostResponse::Status400_BadRequest(
                         Self::error(400, message),
                     )),
-                    None => Ok(SandboxesColdPostResponse::Status500_ServerError(
-                        Self::internal_error(&err),
-                    )),
+                    None => {
+                        if let Some(drive_error) = drive_error_from_launch(&err) {
+                            let status = drive_error.status_code();
+                            let error = Self::error(i32::from(status), drive_error.to_string());
+                            return Ok(match status {
+                                404 => SandboxesColdPostResponse::Status404_NotFound(error),
+                                409 => SandboxesColdPostResponse::Status409_Conflict(error),
+                                503 => SandboxesColdPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode(error),
+                                500 => SandboxesColdPostResponse::Status500_ServerError(error),
+                                _ => SandboxesColdPostResponse::Status400_BadRequest(error),
+                            });
+                        }
+                        Ok(SandboxesColdPostResponse::Status500_ServerError(
+                            Self::internal_error(&err),
+                        ))
+                    }
                 }
             }
         }
@@ -940,7 +1036,7 @@ impl Sandboxes<()> for ApiImpl {
             )));
         }
 
-        let extra_drives_in_snapshot =
+        let snapshot_has_captured_volumes =
             body.volume_mounts.is_none() && !snapshot.committed().volume_snapshots.is_empty();
         let (requested_volume_mounts, restored_volume_ids) = if let Some(mounts) =
             body.volume_mounts.as_deref()
@@ -980,10 +1076,125 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
+        // Caller-supplied attached drives are launch-time additions. The
+        // source snapshot never captures a managed drive (snapshot/fork refuse
+        // while one is attached), so every managed attachment here is new and
+        // occupies a reserved drive slot after any restored volume slot.
+        let image_resolver = self.image_resolver();
+        let resolved_attached = match timer
+            .time(
+                "resolve_attached_drives",
+                resolve_attached_drives(
+                    body.attached_drives.as_deref().unwrap_or_default(),
+                    image_resolver.as_ref(),
+                ),
+            )
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                warn!(error = %err.message, "failed to resolve attached drives");
+                let _ = finish_volume_reservation(
+                    &self.volume_manager,
+                    pending_volume_owner.as_deref(),
+                    None,
+                    &reserved_volume_ids,
+                )
+                .await;
+                cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
+                return Ok(Self::attached_drive_response(
+                    err,
+                    SandboxesPostResponse::Status400_BadRequest,
+                    SandboxesPostResponse::Status404_NotFound,
+                    SandboxesPostResponse::Status409_Conflict,
+                    SandboxesPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode,
+                    SandboxesPostResponse::Status500_ServerError,
+                ));
+            }
+        };
+        let attached_drives: Vec<_> = resolved_attached
+            .into_iter()
+            .map(|resolved| resolved.drive)
+            .collect();
+        // Restored volumes already own the first reserved slots. Keep them
+        // first so their captured device indices do not shift, then append the
+        // new managed/image drives that need post-load path patches.
+        let captured_extra_drives = if snapshot_has_captured_volumes {
+            volume_drives.len()
+        } else {
+            0
+        };
+        let mut extra_drives = Vec::with_capacity(attached_drives.len() + volume_drives.len());
+        if captured_extra_drives > 0 {
+            extra_drives.extend(volume_drives);
+            extra_drives.extend(attached_drives);
+        } else {
+            extra_drives.extend(attached_drives);
+            extra_drives.extend(volume_drives);
+        }
+        if let Err(error) = validate_extra_drive_layout(&extra_drives) {
+            let _ = finish_volume_reservation(
+                &self.volume_manager,
+                pending_volume_owner.as_deref(),
+                None,
+                &reserved_volume_ids,
+            )
+            .await;
+            cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
+            return Ok(SandboxesPostResponse::Status400_BadRequest(error));
+        }
+        // A launch-time drive may not reuse a captured device id: Firecracker
+        // already owns that slot and adding a duplicate would either be
+        // rejected deep in startup or silently change the captured topology.
+        let captured_drive_ids: HashSet<String> = snapshot
+            .manifest()
+            .extra_drives()
+            .iter()
+            .map(|drive| drive.drive_id().to_string())
+            .collect();
+        let volume_slots = snapshot.manifest().volume_drive_slots;
+        if extra_drives.len() > volume_slots {
+            let _ = finish_volume_reservation(
+                &self.volume_manager,
+                pending_volume_owner.as_deref(),
+                None,
+                &reserved_volume_ids,
+            )
+            .await;
+            cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
+            return Ok(SandboxesPostResponse::Status400_BadRequest(Self::error(
+                400,
+                format!(
+                    "snapshot supports at most {volume_slots} launch-time drives, requested {}",
+                    extra_drives.len()
+                ),
+            )));
+        }
+        if let Some(duplicate) = extra_drives
+            .iter()
+            .find(|drive| captured_drive_ids.contains(drive.drive_id()))
+        {
+            let _ = finish_volume_reservation(
+                &self.volume_manager,
+                pending_volume_owner.as_deref(),
+                None,
+                &reserved_volume_ids,
+            )
+            .await;
+            cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
+            return Ok(SandboxesPostResponse::Status400_BadRequest(Self::error(
+                400,
+                format!(
+                    "attached drive driveID '{}' collides with a drive captured in the source snapshot",
+                    duplicate.drive_id()
+                ),
+            )));
+        }
+
         let request = CreateSandboxRequest {
             source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
-            extra_drives: volume_drives,
-            extra_drives_in_snapshot,
+            extra_drives,
+            captured_extra_drives,
             timeout: duration_from_secs(body.timeout),
             timeout_action: match body.auto_pause {
                 Some(false) => SandboxTimeoutAction::Delete,
@@ -1044,11 +1255,134 @@ impl Sandboxes<()> for ApiImpl {
                 )
                 .await;
                 cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
+                if let Some(drive_error) = drive_error_from_launch(&err) {
+                    let status = drive_error.status_code();
+                    let error = Self::error(i32::from(status), drive_error.to_string());
+                    return Ok(match status {
+                        404 => SandboxesPostResponse::Status404_NotFound(error),
+                        409 => SandboxesPostResponse::Status409_Conflict(error),
+                        503 => {
+                            SandboxesPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode(
+                                error,
+                            )
+                        }
+                        500 => SandboxesPostResponse::Status500_ServerError(error),
+                        _ => SandboxesPostResponse::Status400_BadRequest(error),
+                    });
+                }
                 Ok(SandboxesPostResponse::Status500_ServerError(
                     Self::internal_error(&err),
                 ))
             }
         }
+    }
+
+    async fn v2_sandboxes_post(
+        &self,
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        body: &models::NewSandboxV2,
+    ) -> Result<V2SandboxesPostResponse, ()> {
+        let body = models::NewSandbox {
+            template_id: body.template_id.clone(),
+            timeout: Some(body.timeout.unwrap_or(300)),
+            auto_pause: body.auto_pause,
+            auto_resume: body.auto_resume.clone(),
+            secure: Some(true),
+            allow_internet_access: body.allow_internet_access,
+            network: body.network.clone(),
+            metadata: body.metadata.clone(),
+            env_vars: body.env_vars.clone(),
+            custom_extension_params: body.custom_extension_params.clone(),
+            mcp: body.mcp.clone(),
+            volume_mounts: body.volume_mounts.clone(),
+            // The v2 request cannot carry managed-drive attachments.
+            attached_drives: None,
+        };
+        Ok(
+            match self
+                .sandboxes_post(method, host, cookies, claims, &body)
+                .await?
+            {
+                SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                    body,
+                    x_agentenv_sandbox_id,
+                } => V2SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
+                    body,
+                    x_agentenv_sandbox_id,
+                },
+                SandboxesPostResponse::Status400_BadRequest(error) => {
+                    V2SandboxesPostResponse::Status400_BadRequest(error)
+                }
+                SandboxesPostResponse::Status401_AuthenticationError(error) => {
+                    V2SandboxesPostResponse::Status401_AuthenticationError(error)
+                }
+                // Only drive attachment errors map to these two, and a v2 request
+                // carries no `attachedDrives`; keep the match exhaustive with the
+                // nearest v2 status instead of a catch-all.
+                SandboxesPostResponse::Status404_NotFound(error) => {
+                    V2SandboxesPostResponse::Status400_BadRequest(error)
+                }
+                SandboxesPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode(error) => {
+                    V2SandboxesPostResponse::Status500_ServerError(error)
+                }
+                SandboxesPostResponse::Status409_Conflict(error) => {
+                    V2SandboxesPostResponse::Status409_Conflict(error)
+                }
+                SandboxesPostResponse::Status500_ServerError(error) => {
+                    V2SandboxesPostResponse::Status500_ServerError(error)
+                }
+            },
+        )
+    }
+
+    async fn v2_sandboxes_sandbox_id_connect_post(
+        &self,
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::V2SandboxesSandboxIdConnectPostPathParams,
+        body: &Option<models::ConnectSandboxV2>,
+    ) -> Result<V2SandboxesSandboxIdConnectPostResponse, ()> {
+        use SandboxesSandboxIdConnectPostResponse as V1;
+        use V2SandboxesSandboxIdConnectPostResponse as V2;
+
+        let path_params = models::SandboxesSandboxIdConnectPostPathParams {
+            sandbox_id: path_params.sandbox_id.clone(),
+        };
+        let body = models::ConnectSandbox {
+            timeout: body.as_ref().and_then(|body| body.timeout).unwrap_or(300),
+        };
+        Ok(
+            match self
+                .sandboxes_sandbox_id_connect_post(
+                    method,
+                    host,
+                    cookies,
+                    claims,
+                    &path_params,
+                    &body,
+                )
+                .await?
+            {
+                V1::Status200_TheSandboxWasAlreadyRunning(body) => {
+                    V2::Status200_TheSandboxWasAlreadyRunning(body)
+                }
+                V1::Status201_TheSandboxWasResumedSuccessfully(body) => {
+                    V2::Status201_TheSandboxWasResumedSuccessfully(body)
+                }
+                V1::Status400_BadRequest(error) => V2::Status400_BadRequest(error),
+                V1::Status401_AuthenticationError(error) => {
+                    V2::Status401_AuthenticationError(error)
+                }
+                V1::Status404_NotFound(error) => V2::Status404_NotFound(error),
+                V1::Status409_Conflict(error) => V2::Status409_Conflict(error),
+                V1::Status500_ServerError(error) => V2::Status500_ServerError(error),
+            },
+        )
     }
 
     async fn sandboxes_sandbox_id_connect_post(
@@ -1227,6 +1561,31 @@ impl Sandboxes<()> for ApiImpl {
                 Self::error(400, "count must be between 1 and 100"),
             ));
         }
+        let requested_drives = body
+            .as_ref()
+            .and_then(|body| body.attached_drives.as_deref())
+            .unwrap_or_default();
+        if !requested_drives.is_empty() && count != 1 {
+            return Ok(SandboxesSandboxIdForkPostResponse::Status400_BadRequest(
+                Self::error(
+                    400,
+                    "attachedDrives are exclusive per fork child; fork with count=1 when attaching drives",
+                ),
+            ));
+        }
+        let image_resolver = self.image_resolver();
+        let resolved_fork_drives =
+            match resolve_attached_drives(requested_drives, image_resolver.as_ref()).await {
+                Ok(drives) => drives,
+                Err(error) => {
+                    return Ok(match error.code {
+                        404 => SandboxesSandboxIdForkPostResponse::Status404_NotFound(error),
+                        409 => SandboxesSandboxIdForkPostResponse::Status409_Conflict(error),
+                        500 => SandboxesSandboxIdForkPostResponse::Status500_ServerError(error),
+                        _ => SandboxesSandboxIdForkPostResponse::Status400_BadRequest(error),
+                    });
+                }
+            };
         if !source_metadata.volume_mounts.is_empty() {
             if let Err(error) = self.orchestrator.snapshot_volume_mounts(sandbox_id).await {
                 return Ok(SandboxesSandboxIdForkPostResponse::Status500_ServerError(
@@ -1276,6 +1635,30 @@ impl Sandboxes<()> for ApiImpl {
                 }
             }
         };
+        let mut child_specs = child_specs;
+        if !resolved_fork_drives.is_empty() {
+            let drives = resolved_fork_drives
+                .into_iter()
+                .map(|resolved| resolved.drive)
+                .collect::<Vec<_>>();
+            let Some(spec) = child_specs.first_mut() else {
+                cleanup_fork_volume_children(&self.volume_manager, &child_volume_ids).await;
+                return Ok(SandboxesSandboxIdForkPostResponse::Status500_ServerError(
+                    Self::error(500, "fork specification could not be built"),
+                ));
+            };
+            let mut all_drives = spec.extra_drives.clone();
+            all_drives.extend(drives);
+            if let Err(error) = validate_extra_drive_layout(&all_drives) {
+                cleanup_fork_volume_children(&self.volume_manager, &child_volume_ids).await;
+                return Ok(match error.code {
+                    404 => SandboxesSandboxIdForkPostResponse::Status404_NotFound(error),
+                    409 => SandboxesSandboxIdForkPostResponse::Status409_Conflict(error),
+                    _ => SandboxesSandboxIdForkPostResponse::Status400_BadRequest(error),
+                });
+            }
+            spec.extra_drives = all_drives;
+        }
         let new_timeout = body
             .as_ref()
             .and_then(|body| body.timeout)
@@ -1335,6 +1718,22 @@ impl Sandboxes<()> for ApiImpl {
             }),
             Err(err) => {
                 cleanup_fork_volume_children(&self.volume_manager, &child_volume_ids).await;
+                if let Some(message) = capture_refusal_from_launch(&err) {
+                    return Ok(SandboxesSandboxIdForkPostResponse::Status400_BadRequest(
+                        Self::error(400, message),
+                    ));
+                }
+                if let Some(drive_error) = drive_error_from_launch(&err) {
+                    let status = drive_error.status_code();
+                    let error = Self::error(i32::from(status), drive_error.to_string());
+                    return Ok(match status {
+                        404 => SandboxesSandboxIdForkPostResponse::Status404_NotFound(error),
+                        409 => SandboxesSandboxIdForkPostResponse::Status409_Conflict(error),
+                        503 => SandboxesSandboxIdForkPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode(error),
+                        400 => SandboxesSandboxIdForkPostResponse::Status400_BadRequest(error),
+                        _ => SandboxesSandboxIdForkPostResponse::Status500_ServerError(error),
+                    });
+                }
                 Ok(SandboxesSandboxIdForkPostResponse::Status500_ServerError(
                     err.into(),
                 ))
@@ -1605,6 +2004,13 @@ impl Sandboxes<()> for ApiImpl {
                 );
             }
             Err(err) => {
+                if let Some(message) = capture_refusal_from_launch(&err) {
+                    return Ok(
+                        SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest(Self::error(
+                            400, message,
+                        )),
+                    );
+                }
                 return Ok(
                     SandboxesSandboxIdSnapshotsPostResponse::Status500_ServerError(
                         Self::internal_error(&err),
@@ -2148,6 +2554,69 @@ mod tests {
 
         let error = network_policy_from_update(&body).unwrap_err();
         assert!(error.to_string().contains("IPv6 CIDRs"));
+    }
+
+    const LAYOUT_MANAGED_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn managed_layout_drive(mount_path: &str) -> ExtraDrive {
+        ExtraDrive::try_new_managed(
+            LAYOUT_MANAGED_ID,
+            false,
+            mount_path,
+            None::<std::path::PathBuf>,
+        )
+        .expect("managed drive")
+    }
+
+    #[test]
+    fn extra_drive_layout_rejects_volume_mount_overlap() {
+        let attached = managed_layout_drive("/mnt/00000000-0000-4000-8000-000000000001");
+        let volume = ExtraDrive::try_new_overlaybd_with_mount_path(
+            "vol",
+            "/tmp/volume.json",
+            false,
+            "/mnt/00000000-0000-4000-8000-000000000001/nested",
+            None::<std::path::PathBuf>,
+        )
+        .expect("volume drive");
+
+        let error = validate_extra_drive_layout(&[attached, volume])
+            .expect_err("a volume mount under an attached drive must be rejected");
+        assert_eq!(error.code, 400);
+        assert!(error.message.contains("overlaps"));
+    }
+
+    #[test]
+    fn extra_drive_layout_rejects_duplicate_ids_across_lists() {
+        let attached = managed_layout_drive("/mnt/attached");
+        let duplicate = ExtraDrive::try_new_overlaybd_with_mount_path(
+            attached.drive_id().to_string(),
+            "/tmp/volume.json",
+            false,
+            "/mnt/volume",
+            None::<std::path::PathBuf>,
+        )
+        .expect("volume drive");
+
+        let error = validate_extra_drive_layout(&[attached, duplicate])
+            .expect_err("duplicate drive ids must be rejected");
+        assert_eq!(error.code, 400);
+        assert!(error.message.contains("duplicate attached drive driveID"));
+    }
+
+    #[test]
+    fn extra_drive_layout_accepts_disjoint_mounts() {
+        let attached = managed_layout_drive("/mnt/attached");
+        let volume = ExtraDrive::try_new_overlaybd_with_mount_path(
+            "vol",
+            "/tmp/volume.json",
+            false,
+            "/mnt/volume",
+            None::<std::path::PathBuf>,
+        )
+        .expect("volume drive");
+
+        validate_extra_drive_layout(&[attached, volume]).expect("disjoint mounts must pass");
     }
 
     #[test]

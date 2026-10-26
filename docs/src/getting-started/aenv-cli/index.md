@@ -2,7 +2,7 @@
 
 `aenv` is the native CLI for AgentENV. It wraps the HTTP API and envd gRPC
 endpoints into a developer-friendly interface for managing templates,
-sandboxes, persistent volumes, and snapshots.
+sandboxes, persistent volumes, managed drives, and snapshots.
 
 ## Installation
 

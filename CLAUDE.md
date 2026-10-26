@@ -117,7 +117,7 @@ make clippy                               # all targets/features, -D warnings
 make test-unit                            # selected unit and capability tests
 make test                                 # agent, envd, and storage suites
 make test-agent-integration                # includes snapshot OSS E2E tests
-make test-ublk                             # includes OverlayBD and MinIO tests
+make test-ublk                             # includes OverlayBD and RustFS tests
 cargo test -p agentenv --lib test_name      # focused unit test
 make -C services test                      # gateway and scheduler tests
 make -C services fmt-check vet             # Go lint

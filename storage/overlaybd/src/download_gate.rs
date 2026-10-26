@@ -155,6 +155,9 @@ pub(crate) async fn gate_block_read(running: &AtomicBool) -> Option<BkReadPermit
 
 /// One admission check: admit immediately unless foreground reads are in
 /// flight and the background floor is used up.
+// `fetch_update` is deprecated on newer stable in favour of `try_update`, which
+// older stables do not have; keep one implementation that works on both.
+#[allow(deprecated)]
 fn try_admit_block_read(running: &AtomicBool) -> Option<BkReadPermit> {
     if !running.load(Ordering::SeqCst) {
         return None;

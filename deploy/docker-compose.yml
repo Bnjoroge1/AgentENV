@@ -95,6 +95,11 @@ services:
       args:
         APT_MIRROR_BASE: ${APT_MIRROR_BASE:-}
     container_name: agentenv-a
+    # pid: host lets the uvm-ublk daemon share the host PID namespace. The ublk
+    # kernel driver accepts START_DEV only when the daemon's getpid() equals the
+    # init-namespace tgid of the process that opened /dev/ublkcN; in a private
+    # container PID namespace it fails with EINVAL.
+    pid: host
     environment:
       <<: *agentenv-environment
       AENV_NODE_ID: node-a
@@ -102,6 +107,8 @@ services:
   agentenv-b:
     <<: *agentenv-base
     container_name: agentenv-b
+    # Host PID namespace for the uvm-ublk daemon; see agentenv-a.
+    pid: host
     environment:
       <<: *agentenv-environment
       AENV_NODE_ID: node-b

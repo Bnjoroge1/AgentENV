@@ -1,4 +1,5 @@
 pub(crate) mod buildkit;
+pub mod drives;
 pub mod files;
 pub mod sandboxes;
 pub mod snapshots;

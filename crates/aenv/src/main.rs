@@ -60,6 +60,8 @@ enum Cmd {
     Template(commands::template::Args),
     /// Persistent volume operations
     Volume(commands::volume::Args),
+    /// Managed scratch drive operations
+    Drive(commands::drive::Args),
 }
 
 fn main() -> Result<()> {
@@ -83,5 +85,6 @@ fn main() -> Result<()> {
         Cmd::Snapshot(a) => commands::snapshot::run(a),
         Cmd::Template(a) => commands::template::run(a),
         Cmd::Volume(a) => commands::volume::run(a),
+        Cmd::Drive(a) => commands::drive::run(a),
     }
 }

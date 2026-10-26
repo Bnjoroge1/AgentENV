@@ -4,6 +4,7 @@ pub mod completion;
 pub mod connect;
 pub mod delete;
 pub mod download;
+pub mod drive;
 pub mod exec;
 pub mod list;
 pub mod pause;

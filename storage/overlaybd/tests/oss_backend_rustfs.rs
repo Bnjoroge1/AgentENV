@@ -1,4 +1,4 @@
-use agentenv_test_support::minio::{MinioFixture, MINIO_PASS, MINIO_USER};
+use agentenv_test_support::rustfs::{RustfsFixture, RUSTFS_PASS, RUSTFS_USER};
 use anyhow::Error;
 use overlaybd::backend::oss::OssBackend;
 use overlaybd::config::OssConfig;
@@ -8,13 +8,13 @@ use overlaybd::config::OssConfig;
 const PROBE_PART_SIZE: usize = 16 * 1024 * 1024;
 const PROBE_CONCURRENCY: usize = 4;
 
-// Run with: cargo test -p overlaybd --test oss_backend_minio -- --ignored
+// Run with: cargo test -p overlaybd --test oss_backend_rustfs -- --ignored
 
-fn backend(fixture: &MinioFixture) -> OssBackend {
+fn backend(fixture: &RustfsFixture) -> OssBackend {
     let config = OssConfig {
         enable: true,
-        access_key_id: MINIO_USER.to_string(),
-        secret_access_key: MINIO_PASS.to_string(),
+        access_key_id: RUSTFS_USER.to_string(),
+        secret_access_key: RUSTFS_PASS.to_string(),
         security_token: String::new(),
         credential_process: String::new(),
         default_region: fixture.region.clone(),
@@ -26,7 +26,7 @@ fn backend(fixture: &MinioFixture) -> OssBackend {
     OssBackend::new(&config).expect("create oss backend")
 }
 
-fn backend_with_bad_credentials(fixture: &MinioFixture) -> OssBackend {
+fn backend_with_bad_credentials(fixture: &RustfsFixture) -> OssBackend {
     let config = OssConfig {
         enable: true,
         access_key_id: "wrong-key".to_string(),
@@ -48,20 +48,20 @@ fn error_chain_contains(err: &Error, needle: &str) -> bool {
 
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn minio_upload_and_read_back() {
-    let fixture = MinioFixture::start().await.expect("start minio");
+async fn rustfs_upload_and_read_back() {
+    let fixture = RustfsFixture::start().await.expect("start rustfs");
     let backend = backend(&fixture);
 
-    let payload = b"hello from minio integration test".to_vec();
+    let payload = b"hello from rustfs integration test".to_vec();
     let url = fixture.object_url("layers/test-object");
     backend
         .upload_bytes(&url, payload.clone())
         .await
-        .expect("upload to minio");
+        .expect("upload to rustfs");
 
     let file = backend
         .open_with_size_hint(&url, None)
-        .expect("open from minio");
+        .expect("open from rustfs");
     let size = file.size().await.expect("get size");
     assert_eq!(size, payload.len() as u64);
 
@@ -86,8 +86,8 @@ async fn minio_upload_and_read_back() {
 
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn minio_wrong_credentials_returns_error() {
-    let fixture = MinioFixture::start().await.expect("start minio");
+async fn rustfs_wrong_credentials_returns_error() {
+    let fixture = RustfsFixture::start().await.expect("start rustfs");
     let backend = backend(&fixture);
     let url = fixture.object_url("auth-test/object");
 
@@ -116,8 +116,8 @@ async fn minio_wrong_credentials_returns_error() {
 
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn minio_head_returns_correct_size() {
-    let fixture = MinioFixture::start().await.expect("start minio");
+async fn rustfs_head_returns_correct_size() {
+    let fixture = RustfsFixture::start().await.expect("start rustfs");
     let backend = backend(&fixture);
 
     for &sz in &[0usize, 1, 512, 4096, 1024 * 1024] {
@@ -138,8 +138,8 @@ async fn minio_head_returns_correct_size() {
 
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn minio_upload_overwrite() {
-    let fixture = MinioFixture::start().await.expect("start minio");
+async fn rustfs_upload_overwrite() {
+    let fixture = RustfsFixture::start().await.expect("start rustfs");
     let backend = backend(&fixture);
     let url = fixture.object_url("overwrite-test/obj");
 
@@ -163,8 +163,8 @@ async fn minio_upload_overwrite() {
 
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn minio_read_nonexistent_object_returns_error() {
-    let fixture = MinioFixture::start().await.expect("start minio");
+async fn rustfs_read_nonexistent_object_returns_error() {
+    let fixture = RustfsFixture::start().await.expect("start rustfs");
     let backend = backend(&fixture);
     let url = fixture.object_url("does-not-exist/phantom");
 
@@ -186,8 +186,8 @@ async fn minio_read_nonexistent_object_returns_error() {
 
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn minio_upload_path_streams_a_file_larger_than_one_part() {
-    let fixture = MinioFixture::start().await.expect("start minio");
+async fn rustfs_upload_path_streams_a_file_larger_than_one_part() {
+    let fixture = RustfsFixture::start().await.expect("start rustfs");
     let backend = backend(&fixture);
     let url = fixture.object_url("stream-test/layer");
 
@@ -202,7 +202,7 @@ async fn minio_upload_path_streams_a_file_larger_than_one_part() {
     backend
         .upload_path(&url, temp.path(), PROBE_PART_SIZE, PROBE_CONCURRENCY, None)
         .await
-        .expect("stream upload to minio");
+        .expect("stream upload to rustfs");
 
     let file = backend
         .open_with_size_hint(&url, None)
@@ -222,8 +222,8 @@ async fn minio_upload_path_streams_a_file_larger_than_one_part() {
 
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn minio_object_size_distinguishes_missing_from_empty() {
-    let fixture = MinioFixture::start().await.expect("start minio");
+async fn rustfs_object_size_distinguishes_missing_from_empty() {
+    let fixture = RustfsFixture::start().await.expect("start rustfs");
     let backend = backend(&fixture);
 
     let missing = fixture.object_url("size-probe/absent");

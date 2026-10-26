@@ -171,6 +171,10 @@ fn run_server(project_root: &std::path::Path) -> Result<()> {
     // Port of fix_rust_axum_duplicate_auth_trait.py
     let mod_rs = server_dir.join("src/apis/mod.rs");
     fix_duplicate_auth_trait(&mod_rs)?;
+    // Generated signatures take `&PathBuf`/`&Vec`/`&String` by reference and
+    // `async_trait` marks already-`#[must_use]` futures `#[must_use]` again;
+    // newer clippy flags both. Silence them the way the other generated crates do.
+    prepend_allow_attrs(&server_dir.join("src/lib.rs"))?;
 
     util::cmd("cargo", &["fmt", "-p", "agentenv_http_server"])?;
     util::info("AENV server generated.");

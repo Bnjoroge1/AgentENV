@@ -244,11 +244,13 @@ mod tests {
         let child = command.spawn()?;
         let pid = child.id().context("spawned child has no pid")?;
 
-        for _ in 0..100 {
+        // A loaded CI runner can take longer than 100 ms to exec the child's
+        // shell and touch the marker; poll for it instead of assuming a budget.
+        for _ in 0..500 {
             if marker.exists() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(marker.exists(), "child did not start");
 

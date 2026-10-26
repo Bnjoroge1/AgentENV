@@ -54,6 +54,10 @@ impl dyn PausedSandboxState {
 pub enum SandboxCaptureError {
     #[error("{0}")]
     Recoverable(#[source] anyhow::Error),
+    /// A client-visible policy refusal. The sandbox was never mutated and
+    /// remains running, so API layers can return a 4xx instead of a 500.
+    #[error("{0}")]
+    Refused(#[source] anyhow::Error),
     #[error("{0}")]
     Terminal(#[source] anyhow::Error),
 }
@@ -63,12 +67,22 @@ impl SandboxCaptureError {
         Self::Recoverable(err)
     }
 
+    /// Build a policy refusal that must not stop or reset the sandbox.
+    pub fn refused(err: anyhow::Error) -> Self {
+        Self::Refused(err)
+    }
+
     pub fn terminal(err: anyhow::Error) -> Self {
         Self::Terminal(err)
     }
 
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Terminal(_))
+    }
+
+    /// Whether this error is an explicit, non-terminal client refusal.
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused(_))
     }
 }
 

@@ -11,6 +11,7 @@
   - [Templates](./getting-started/aenv-cli/templates.md)
   - [Snapshots](./getting-started/aenv-cli/snapshots.md)
   - [Volumes](./getting-started/aenv-cli/volumes.md)
+  - [Managed Drives](./getting-started/aenv-cli/drives.md)
   - [Shell Completion](./getting-started/aenv-cli/shell-completion.md)
 
 # Deployment
@@ -53,6 +54,7 @@
   - [Create and Mount Volumes](./concepts/volumes/create-and-mount.md)
   - [Manage Volumes](./concepts/volumes/manage.md)
   - [Sandbox Forks and Snapshots](./concepts/volumes/sandbox-forks-and-snapshots.md)
+- [Managed Drives](./concepts/drives/index.md)
 - [Custom Extension](./concepts/custom-extension/index.md)
   - [Lifecycle Hooks](./concepts/custom-extension/lifecycle-hooks.md)
   - [Use the Extension](./concepts/custom-extension/connect-and-use.md)

@@ -75,7 +75,13 @@ Cold-start options:
 | `--memory <MiB>` | `[machine].mem_size_mib` from your config file | Set sandbox memory. Aliases: `--memory-mb`, `--mem`. |
 | `--disk-size-mb <MiB>` | Source image virtual size | Set root filesystem size. The value must be greater than zero and divisible by 1024 MiB. Alias: `--disk-mb`. |
 | `--volume <mount-path>=<volume>` | None | Mount a persistent volume by ID or name. Repeat the option to mount multiple volumes. |
+| `--drive-id <drive-id[:ro\|rw]>` | None | Attach a managed drive by UUID, read-only unless `:rw` is given. Repeatable. |
 | `-d`, `--detach` | Off | Print the sandbox ID and exit instead of attaching an interactive shell. |
+
+`--cpu`, `--memory`, and `--disk-size-mb` are cold-start-only. A template or
+snapshot start does not accept them and reuses the CPU, memory, and rootfs size
+recorded in the template or snapshot. `memoryMB` defaults to
+`[machine].mem_size_mib` and must be at least 128 MiB on a cold start.
 
 Cold-started sandboxes also use secure sandbox authentication by default.
 
