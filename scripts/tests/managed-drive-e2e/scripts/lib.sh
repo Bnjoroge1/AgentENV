@@ -253,7 +253,9 @@ assert_file_absent() {
 assert_secret_absent_from_evidence() {
   local secret=$1 label=$2
   local hits
-  hits=$(grep -R -a -l -F -- "$secret" "$EVIDENCE_DIR" 2>/dev/null | wc -l | tr -d ' ')
+  # The harness runs with pipefail: grep exits 1 when nothing matches, which
+  # would abort the scenario instead of recording the (good) absent result.
+  hits=$({ grep -R -a -l -F -- "$secret" "$EVIDENCE_DIR" 2>/dev/null || true; } | wc -l | tr -d ' ')
   if [[ "$hits" == "0" ]]; then _ok "$label is absent from evidence"; else fail_assert "$label leaked into $hits evidence file(s)"; fi
 }
 
