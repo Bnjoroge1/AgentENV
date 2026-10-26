@@ -204,3 +204,36 @@ impl apis::default::Default<()> for ApiImpl {
         Ok(apis::default::HealthGetResponse::Status204_TheServiceIsHealthy)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Route an error with `code` and return which response variant received it.
+    fn route(code: i32) -> &'static str {
+        ApiImpl::attached_drive_response(
+            models::Error::new(code, "drive error".to_owned()),
+            |_| "400",
+            |_| "404",
+            |_| "409",
+            |_| "503",
+            |_| "500",
+        )
+    }
+
+    // An unknown drive used to answer HTTP 500 with `{"code":404}` in the body
+    // because every non-400 resolution error was collapsed into the 500 variant.
+    #[test]
+    fn attached_drive_errors_reach_the_response_that_carries_their_status() {
+        assert_eq!(route(400), "400");
+        assert_eq!(route(404), "404");
+        assert_eq!(route(409), "409");
+        assert_eq!(route(503), "503");
+    }
+
+    #[test]
+    fn attached_drive_errors_with_any_other_code_are_server_errors() {
+        assert_eq!(route(500), "500");
+        assert_eq!(route(418), "500");
+    }
+}

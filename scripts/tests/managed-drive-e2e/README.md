@@ -119,6 +119,20 @@ run fails closed with "existing drive ledger mapping does not belong to the
 configured pool". Startup and cleanup remove mappings whose pool no longer
 exists, so a crashed run does not poison the next one.
 
+#### Focused runs
+
+The full cold matrix takes about 30 minutes (the two exhaustion profiles
+dominate). To iterate on one scenario, pass these through
+`make test-drive-e2e` or `scripts/ci-run.sh`:
+
+| Variable | Effect |
+|---|---|
+| `DRIVE_E2E_ONLY=s03,s09` | Run only scenarios whose name starts with one of the comma- or space-separated prefixes. Setup and teardown still run. A filter that matches no scenario exits 78 instead of reporting a green empty run. |
+| `DRIVE_E2E_TRACE=s09` | Run the matching scenario under `bash -x`; the trace lands in its `logs/<scenario>.stdout.log`. |
+| `DRIVE_E2E_MIN_FREE_GIB=10` | Free-space preflight gate (default 20). |
+
+Example: `DRIVE_E2E_ONLY=s03 DRIVE_E2E_TRACE=s03 make test-drive-e2e`.
+
 ## What runs
 
 The default path starts one isolated server on loopback `127.0.0.1:18080` and
