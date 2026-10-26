@@ -53,7 +53,7 @@ printf 'raw scan driver=%s status=absent\n' "$thin" > "$SCENARIO_EVIDENCE/host/r
 control_thin_id=2000000
 control_thin="e2e-raw-scan-control"
 dmsetup message "$POOL" 0 "create_thin $control_thin_id"
-dmsetup create "$control_thin" --table "0 $((64 * 2048)) thin $POOL $control_thin_id"
+dmsetup create "$control_thin" --table "0 $((64 * 2048)) thin /dev/mapper/$POOL $control_thin_id"
 dmsetup mknodes "$control_thin" >/dev/null 2>&1 || true
 own dm "$control_thin" '{"role":"raw-scan-control"}'
 printf '%s' "$marker" | dd of="/dev/mapper/$control_thin" bs=1 seek=$((32 * 1024 * 1024)) conv=notrunc status=none

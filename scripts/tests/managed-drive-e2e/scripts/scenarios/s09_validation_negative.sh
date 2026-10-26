@@ -10,9 +10,14 @@ trap on_scenario_exit EXIT
 scenario_begin s09_validation_negative
 
 attach_body() {
-  local drives_json=$1
-  jq -cn --arg tpl "$(base_template)" --argjson drives "$drives_json" \
-    '{templateID:$tpl,timeout:300,secure:true,autoPause:false,attachedDrives:$drives}'
+  local drives_json=$1 body
+  # A silently empty body here would reach the server without a content type
+  # and come back 415, which reads like a validation result instead of a harness
+  # bug. Fail on the malformed input instead.
+  body=$(jq -cn --arg tpl "$(base_template)" --argjson drives "$drives_json" \
+    '{templateID:$tpl,timeout:300,secure:true,autoPause:false,attachedDrives:$drives}') ||
+    die "attach_body: attachedDrives is not valid JSON: $drives_json"
+  printf '%s' "$body"
 }
 
 # --- authentication --------------------------------------------------------
@@ -66,26 +71,26 @@ negative_attach() {
 }
 
 negative_attach hostpath \
-  "[{driveID:\"$drive\",readOnly:false,mountPath:\"/mnt/hp\",source:{hostPath:\"/tmp/forbidden\"}}]" \
+  "[{\"driveID\":\"$drive\",\"readOnly\":false,\"mountPath\":\"/mnt/hp\",\"source\":{\"hostPath\":\"/tmp/forbidden\"}}]" \
   "400 422" "public hostPath source is rejected"
 negative_attach both-sources \
-  "[{driveID:\"$drive\",readOnly:false,mountPath:\"/mnt/both\",source:{driveID:\"$drive\",image:\"docker.io/library/alpine:3.20\"}}]" \
+  "[{\"driveID\":\"$drive\",\"readOnly\":false,\"mountPath\":\"/mnt/both\",\"source\":{\"driveID\":\"$drive\",\"image\":\"docker.io/library/alpine:3.20\"}}]" \
   "400" "image + driveID source is rejected"
 negative_attach mismatched-id \
-  "[{driveID:\"$missing_uuid\",readOnly:false,mountPath:\"/mnt/mismatch\",source:{driveID:\"$drive\"}}]" \
+  "[{\"driveID\":\"$missing_uuid\",\"readOnly\":false,\"mountPath\":\"/mnt/mismatch\",\"source\":{\"driveID\":\"$drive\"}}]" \
   "400" "top-level driveID must equal source.driveID"
 negative_attach size-at-attach \
-  "[{driveID:\"$drive\",readOnly:false,mountPath:\"/mnt/size\",diskSizeMB:64,source:{driveID:\"$drive\"}}]" \
+  "[{\"driveID\":\"$drive\",\"readOnly\":false,\"mountPath\":\"/mnt/size\",\"diskSizeMB\":64,\"source\":{\"driveID\":\"$drive\"}}]" \
   "400" "diskSizeMB is rejected for a managed drive"
 negative_attach missing-drive \
-  "[{driveID:\"$missing_uuid\",readOnly:false,mountPath:\"/mnt/missing\",source:{driveID:\"$missing_uuid\"}}]" \
+  "[{\"driveID\":\"$missing_uuid\",\"readOnly\":false,\"mountPath\":\"/mnt/missing\",\"source\":{\"driveID\":\"$missing_uuid\"}}]" \
   "404" "attaching an unknown drive is a 404"
 negative_attach uppercase-id \
-  "[{driveID:\"${drive^^}\",readOnly:false,mountPath:\"/mnt/upper\",source:{driveID:\"${drive^^}\"}}]" \
+  "[{\"driveID\":\"${drive^^}\",\"readOnly\":false,\"mountPath\":\"/mnt/upper\",\"source\":{\"driveID\":\"${drive^^}\"}}]" \
   "400 404" "uppercase managed drive id is rejected"
 for path in "/" "/proc/raw" "/mnt/../escape" "/mnt/has:colon" "/mnt/has space" "/agentenv/data"; do
   negative_attach "mount-$(printf '%s' "$path" | tr -c '[:alnum:]' '_')" \
-    "[{driveID:\"$drive\",readOnly:false,mountPath:\"$path\",source:{driveID:\"$drive\"}}]" \
+    "[{\"driveID\":\"$drive\",\"readOnly\":false,\"mountPath\":\"$path\",\"source\":{\"driveID\":\"$drive\"}}]" \
     "400" "invalid mountPath rejected: $path"
 done
 wait_drive_state "$drive" ready 30 || fail_assert "drive remains ready after invalid attach attempts"
@@ -124,7 +129,7 @@ wait_drive_state "$drive" ready 60 || fail_assert "default readOnly drive ready 
 # --- deleted drive cannot be attached -------------------------------------
 delete_drive_ok "$drive"
 negative_attach deleted-drive \
-  "[{driveID:\"$drive\",readOnly:false,mountPath:\"/mnt/deleted\",source:{driveID:\"$drive\"}}]" \
+  "[{\"driveID\":\"$drive\",\"readOnly\":false,\"mountPath\":\"/mnt/deleted\",\"source\":{\"driveID\":\"$drive\"}}]" \
   "404" "attaching a deleted drive is a 404"
 
 # --- old raw-path CLI surface is gone -------------------------------------

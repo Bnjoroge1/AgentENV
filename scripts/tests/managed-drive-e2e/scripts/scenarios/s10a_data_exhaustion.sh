@@ -20,7 +20,7 @@ s10a_exit() {
   local rc=$?
   set +e
   stop_server KILL
-  kill_own_runtime_children
+  kill_our_processes
   pool_cleanup
   set -e
   if (( rc != 0 )); then scenario_finish failed failed; fi
@@ -30,6 +30,10 @@ trap s10a_exit EXIT
 scenario_begin s10a_data_exhaustion
 
 pool_prepare
+# The profile has its own state root, so the main pass's registry is gone by the
+# time this runs; the cold sandbox needs a seeded image in this state's registry.
+registry_start
+registry_seed_image
 start_server
 drive_a=$(create_drive 240 true ext4 false)
 drive_b=$(create_drive 240 true ext4 false)
@@ -84,7 +88,7 @@ recovered=$(create_drive 64 true ext4 false)
 delete_drive_ok "$recovered"
 
 stop_server KILL
-kill_own_runtime_children
+kill_our_processes
 pool_cleanup || fail_assert "private data-exhaustion pool cleanup"
 scenario_finish passed passed
 trap - EXIT

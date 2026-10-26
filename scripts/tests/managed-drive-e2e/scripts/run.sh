@@ -64,11 +64,34 @@ start_server initial
 bootstrap_template
 cp "$SERVER_LOG" "$EVIDENCE_DIR/logs/server-main-setup.log" 2>/dev/null || true
 
+# Optional prefix filter for focused local runs: DRIVE_E2E_ONLY=s03,s04 runs
+# only the scenarios whose name starts with one of the comma- or space-separated
+# prefixes. Setup, teardown and the profile cleanup still run.
+only_filter="${DRIVE_E2E_ONLY:-}"
+scenario_selected() {
+  local name=$1 prefix
+  [[ -z "$only_filter" ]] && return 0
+  for prefix in ${only_filter//,/ }; do
+    [[ "$name" == "$prefix"* ]] && return 0
+  done
+  return 1
+}
+
 run_main_scenario() {
   local name=$1 script=$2 result status rc
+  if ! scenario_selected "$name"; then
+    log "=== skipping scenario $name (DRIVE_E2E_ONLY=$only_filter)"
+    return 0
+  fi
   log "=== running scenario $name ==="
   set +e
-  "$script" > "$EVIDENCE_DIR/logs/${name}.stdout.log" 2>&1
+  # DRIVE_E2E_TRACE=<prefix> runs the matching scenario under `bash -x` so its
+  # own stdout log carries the failing command.
+  if [[ -n "${DRIVE_E2E_TRACE:-}" ]] && [[ "$name" == "$DRIVE_E2E_TRACE"* ]]; then
+    bash -x "$script" > "$EVIDENCE_DIR/logs/${name}.stdout.log" 2>&1
+  else
+    "$script" > "$EVIDENCE_DIR/logs/${name}.stdout.log" 2>&1
+  fi
   rc=$?
   set -e
   result="$EVIDENCE_DIR/scenarios/$name/result.json"
@@ -116,6 +139,10 @@ pool_cleanup || true
 
 run_profile_scenario() {
   local name=$1 script=$2 rc status result
+  if ! scenario_selected "$name"; then
+    log "=== skipping scenario $name (DRIVE_E2E_ONLY=$only_filter)"
+    return 0
+  fi
   log "=== running profile scenario $name ==="
   set +e
   "$script" > "$EVIDENCE_DIR/logs/${name}.stdout.log" 2>&1

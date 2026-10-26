@@ -302,9 +302,13 @@ impl DriveEngine for DmCryptEngine {
         if !self.thin_exists(name)? {
             return Ok(());
         }
+        // The device can still be held open for a moment after its consumer
+        // (the Firecracker process, or udev probing the mapping being removed)
+        // goes away, and a bare `dmsetup remove` then fails with EBUSY. `--retry`
+        // waits for the holder to drain instead of turning that into a 500.
         run_checked(
             self.dm(),
-            &["remove".to_owned(), name.to_owned()],
+            &["remove".to_owned(), "--retry".to_owned(), name.to_owned()],
             None,
             DEFAULT_COMMAND_TIMEOUT,
         )?;

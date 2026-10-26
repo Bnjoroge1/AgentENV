@@ -58,7 +58,10 @@ wait_sandbox_ready "$cli_sandbox" 300 || die "CLI-started sandbox did not become
 guest_require_one_drive "$cli_sandbox" "$local_drive" || die "cannot resolve the attached drive in guest"
 device=$DRIVE_DEV
 assert_eq "$DRIVE_GUEST_SECTORS" "$DRIVE_HOST_SECTORS" "guest capacity matches dm-crypt payload ($DRIVE_HOST_BYTES bytes)"
-guest_read_marker "$cli_sandbox" "$device" /mnt/data "$marker" >/dev/null
+# `aenv start --drive-id` already mounted the drive at /mnt/<drive-id>; mounting
+# the device at a second path fails with EBUSY, so read through the path the CLI
+# chose (the helper unmounts and remounts read-only at that same path).
+guest_read_marker "$cli_sandbox" "$device" "/mnt/$local_drive" "$marker" >/dev/null
 delete_sandbox_ok "$cli_sandbox"
 wait_drive_state "$local_drive" ready 90 || fail_assert "drive ready after CLI sandbox delete"
 

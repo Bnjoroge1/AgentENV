@@ -48,7 +48,7 @@ http_post "/sandboxes/$sandbox/pause" '{}'
 expect_code 204 "pause sandbox before crash restart"
 wait_sandbox_state "$sandbox" paused 90 || fail_assert "sandbox paused before crash"
 stop_server KILL
-kill_own_runtime_children
+kill_our_processes
 sleep 1
 start_server restart
 assert_eq "$(curl -sS -H "X-API-Key: $API_KEY" "$API_BASE/drives/$drive" | jq -r '.state')" "attached" "reconcile retained the paused drive attachment"
@@ -72,7 +72,7 @@ stop_server TERM
 thin_id="$drive_thin_id"
 [[ -n "$thin_id" ]] || die "drive thin id was not captured while attached"
 stale_thin=$(drive_thin_name "$drive")
-dmsetup create "$stale_thin" --table "0 $((128 * 2048)) thin $POOL $thin_id"
+dmsetup create "$stale_thin" --table "0 $((128 * 2048)) thin /dev/mapper/$POOL $thin_id"
 dmsetup mknodes "$stale_thin" >/dev/null 2>&1 || true
 own dm "$stale_thin" '{"role":"stale-mapping-probe"}'
 drive_dm_exists "$stale_thin" || die "could not create stale mapping probe"

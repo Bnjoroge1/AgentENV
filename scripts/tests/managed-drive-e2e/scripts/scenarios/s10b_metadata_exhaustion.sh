@@ -11,7 +11,10 @@ export DRIVE_E2E_MAX_DRIVES="${DRIVE_E2E_S10B_MAX_DRIVES:-2048}"
 export DRIVE_E2E_MAX_TOTAL_SIZE_MB="${DRIVE_E2E_S10B_MAX_TOTAL_SIZE_MB:-65536}"
 export DRIVE_E2E_MAX_SIZE_MB="${DRIVE_E2E_S10B_MAX_SIZE_MB:-4096}"
 export DRIVE_E2E_DATA_LIMIT_PERCENT="${DRIVE_E2E_S10B_DATA_LIMIT_PERCENT:-90}"
-export DRIVE_E2E_META_LIMIT_PERCENT="${DRIVE_E2E_S10B_META_LIMIT_PERCENT:-80}"
+# A 2 MiB metadata device grows ~6.6 KiB per 40 MiB thin volume, so ~240
+# API creates reach the high seventies. Admit at 70% so the fill loop crosses
+# the limit inside the job instead of spending its whole budget creating volumes.
+export DRIVE_E2E_META_LIMIT_PERCENT="${DRIVE_E2E_S10B_META_LIMIT_PERCENT:-70}"
 
 set -Eeuo pipefail
 E2E_ROOT="${E2E_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"

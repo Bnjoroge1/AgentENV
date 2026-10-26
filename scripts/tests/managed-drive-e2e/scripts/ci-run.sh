@@ -100,6 +100,12 @@ fi
 if [[ -n "${DRIVE_E2E_MIN_FREE_GIB:-}" ]]; then
   optional_env+=(--env "DRIVE_E2E_MIN_FREE_GIB=$DRIVE_E2E_MIN_FREE_GIB")
 fi
+# Focused local runs: limit the matrix and/or trace one scenario.
+for knob in DRIVE_E2E_ONLY DRIVE_E2E_TRACE; do
+  if [[ -n "${!knob:-}" ]]; then
+    optional_env+=(--env "$knob=${!knob}")
+  fi
+done
 
 # The harness writes evidence as root (it runs uid 0 in the container) and
 # enables umask 077 after creating the top-level tree, so nested run
