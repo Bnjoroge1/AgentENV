@@ -1292,6 +1292,8 @@ impl Sandboxes<()> for ApiImpl {
             custom_extension_params: body.custom_extension_params.clone(),
             mcp: body.mcp.clone(),
             volume_mounts: body.volume_mounts.clone(),
+            // The v2 request cannot carry managed-drive attachments.
+            attached_drives: None,
         };
         Ok(
             match self
@@ -1310,6 +1312,15 @@ impl Sandboxes<()> for ApiImpl {
                 }
                 SandboxesPostResponse::Status401_AuthenticationError(error) => {
                     V2SandboxesPostResponse::Status401_AuthenticationError(error)
+                }
+                // Only drive attachment errors map to these two, and a v2 request
+                // carries no `attachedDrives`; keep the match exhaustive with the
+                // nearest v2 status instead of a catch-all.
+                SandboxesPostResponse::Status404_NotFound(error) => {
+                    V2SandboxesPostResponse::Status400_BadRequest(error)
+                }
+                SandboxesPostResponse::Status503_ManagedDrivesAreNotAvailableOnThisNode(error) => {
+                    V2SandboxesPostResponse::Status500_ServerError(error)
                 }
                 SandboxesPostResponse::Status409_Conflict(error) => {
                     V2SandboxesPostResponse::Status409_Conflict(error)
