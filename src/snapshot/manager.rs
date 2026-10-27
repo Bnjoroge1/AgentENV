@@ -126,12 +126,23 @@ impl SnapshotManager {
         metadata: SnapshotPublishMetadata,
         captured_snapshot: CapturedSandboxSnapshot,
     ) -> crate::snapshot::RepositoryResult<SnapshotRecord> {
-        let manifest = captured_snapshot
-            .downcast_ref::<FirecrackerCapturedSnapshot>()
-            .map(|snapshot| snapshot.manifest().clone())
-            .ok_or_else(|| RepositoryError::Unsupported {
-                feature: "publishing captured snapshots for this sandbox backend".to_string(),
-            })?;
+        // Each backend tags its capture payload with its own type; the mock
+        // backend is a first-class backend (`--backend mock`) and publishes the
+        // synthetic artifacts it wrote so repository paths stay exercised.
+        let manifest = match captured_snapshot.downcast_ref::<FirecrackerCapturedSnapshot>() {
+            Some(snapshot) => snapshot.manifest().clone(),
+            None => match captured_snapshot
+                .downcast_ref::<crate::sandbox::mock::MockCapturedSnapshot>()
+            {
+                Some(snapshot) => snapshot.manifest().clone(),
+                None => {
+                    return Err(RepositoryError::Unsupported {
+                        feature: "publishing captured snapshots for this sandbox backend"
+                            .to_string(),
+                    })
+                }
+            },
+        };
 
         let record = self
             .repository

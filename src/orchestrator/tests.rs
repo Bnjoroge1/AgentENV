@@ -2149,7 +2149,7 @@ async fn resume_sandbox_build_failure_does_not_subtract_metrics_that_were_never_
     setup();
     let behavior = Arc::new(MockBehavior::new());
     behavior.push_action(
-        MockOperation::BuildFromSnapshot,
+        MockOperation::BuildFromPausedState,
         MockAction::Fail {
             message: "resume build failed".to_string(),
         },
@@ -2332,7 +2332,7 @@ async fn orchestrator_concurrent_resume_calls_all_return_running() -> Result<()>
     setup();
     let behavior = Arc::new(MockBehavior::new());
     behavior.push_action(
-        MockOperation::BuildFromSnapshot,
+        MockOperation::BuildFromPausedState,
         MockAction::SucceedAfter(Duration::from_millis(200)),
     );
     let orchestrator =
@@ -2515,7 +2515,7 @@ async fn orchestrator_keep_alive_during_resume_never_reports_resuming_state() ->
     setup();
     let behavior = Arc::new(MockBehavior::new());
     behavior.push_action(
-        MockOperation::BuildFromSnapshot,
+        MockOperation::BuildFromPausedState,
         MockAction::SucceedAfter(Duration::from_millis(200)),
     );
     let orchestrator =
@@ -3963,7 +3963,7 @@ async fn concurrent_resume_when_leader_build_fails_is_consistent() -> anyhow::Re
     setup();
     let behavior = Arc::new(MockBehavior::new());
     behavior.push_action(
-        MockOperation::BuildFromSnapshot,
+        MockOperation::BuildFromPausedState,
         MockAction::FailAfter {
             delay: Duration::from_millis(250),
             message: "forced concurrent resume failure".to_string(),
@@ -5242,7 +5242,7 @@ async fn create_sandbox_reports_build_failure_and_leaves_store_empty() -> Result
     setup();
     let behavior = Arc::new(MockBehavior::new());
     behavior.push_action(
-        MockOperation::Build,
+        MockOperation::BuildFromSnapshot,
         MockAction::Fail {
             message: "forced build failure".to_string(),
         },

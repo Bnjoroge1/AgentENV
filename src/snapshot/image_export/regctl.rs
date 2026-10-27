@@ -302,9 +302,17 @@ esac
 "#;
 
     pub(crate) fn install_fake_regctl(dir: &Path) -> PathBuf {
+        // Install atomically: write a private temp file, make it executable,
+        // then rename it into place. Writing the final path directly races with
+        // `fork`/`exec` in other tests running on parallel threads — the forked
+        // child inherits this thread's open write handle, and an `exec` of that
+        // path then fails with ETXTBSY ("Text file busy"). Renaming means the
+        // inode at the final path is never open for writing.
         let binary = dir.join("regctl");
-        fs::write(&binary, FAKE_REGCTL_SCRIPT).expect("write fake regctl");
-        fs::set_permissions(&binary, PermissionsExt::from_mode(0o755)).expect("chmod fake regctl");
+        let staging = dir.join(".regctl.staging");
+        fs::write(&staging, FAKE_REGCTL_SCRIPT).expect("write fake regctl");
+        fs::set_permissions(&staging, PermissionsExt::from_mode(0o755)).expect("chmod fake regctl");
+        fs::rename(&staging, &binary).expect("install fake regctl");
         binary
     }
 

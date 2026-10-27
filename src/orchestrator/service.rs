@@ -107,7 +107,7 @@ impl FailedLaunchStage {
 
 pub struct Orchestrator<
     S: MetadataStore = InMemoryMetadataStore,
-    F: SandboxBackendFactory = FirecrackerSandboxFactory,
+    F: SandboxBackendFactory = Arc<dyn SandboxBackendFactory>,
     P: SandboxPersister = FileBackedSandboxPersister,
 > {
     store: S,

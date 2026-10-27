@@ -4,8 +4,7 @@ pub(crate) mod custom_extension;
 mod envd;
 mod extra_drive;
 mod firecracker;
-#[cfg(test)]
-pub(crate) mod mock;
+pub mod mock;
 mod network;
 mod process;
 mod ublk;
@@ -33,6 +32,10 @@ pub use firecracker::{
     FirecrackerCapturedSnapshot, FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool,
     FirecrackerRuntimePolicy, FirecrackerSandbox, FirecrackerSandboxConfig,
     FirecrackerSandboxFactory, FirecrackerSnapshotConfig, FirecrackerSnapshotManifest,
+};
+pub use mock::{
+    ChaosActionKind, ChaosActionSpec, ChaosPolicy, MockAction, MockBackendFactory, MockBehavior,
+    MockOperation, MockSandboxBackend,
 };
 pub(crate) use network::{prepare_runtime as prepare_network_runtime, NetworkManager};
 pub use network::{

@@ -1718,7 +1718,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let orchestrator = Orchestrator::new(
             crate::orchestrator::InMemoryMetadataStore::new(),
-            crate::sandbox::FirecrackerSandboxFactory::new(),
+            Arc::new(crate::sandbox::FirecrackerSandboxFactory::new())
+                as Arc<dyn crate::sandbox::SandboxBackendFactory>,
             FileBackedSandboxPersister::new_for_test(root.path().to_path_buf()),
         )
         .await

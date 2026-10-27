@@ -38,7 +38,8 @@ pub(super) async fn test_api(
     let record = manager.publish(metadata, manifest).await?;
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
-        FirecrackerSandboxFactory::new(),
+        Arc::new(FirecrackerSandboxFactory::new())
+            as Arc<dyn crate::sandbox::SandboxBackendFactory>,
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;
