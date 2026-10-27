@@ -154,11 +154,28 @@ never a live server's state. Set `AENV_CONFIG_PATH` for non-default test configs
   `info` for lifecycle, `debug` for internals, `warn` for recoverable issues,
   `error` for unrecoverable failures. Update schemas/config/docs with contract changes.
 - Use Conventional Commit prefixes (`feat:`, `fix:`, `refactor:`, `ci:`, `chore:`).
-  Push to a fork; open PRs against `https://github.com/kvcache-ai/AgentENV/`.
-  Never push branches directly upstream. See [CONTRIBUTING.md](CONTRIBUTING.md).
+  See [CONTRIBUTING.md](CONTRIBUTING.md).
 - Use the [PR template](.github/pull_request_template.md) for pull requests and
   the appropriate [issue template](.github/ISSUE_TEMPLATE/) for issues, including
   CLI-created submissions. Fill required sections and report checks accurately.
+
+## Git Remotes
+
+This workspace uses four remotes. Push all working branches to `private`.
+
+| Remote | URL | Purpose |
+| --- | --- | --- |
+| `origin` | `git@github.com:preloopdev/AgentENV.git` | Preloop's public-facing fork of upstream. |
+| `private` | `git@github.com:preloopdev/AgentENV-private.git` | **Primary working remote.** All in-progress branches, experiments, and storage-design work push here, and PRs target its `main`. Private to the preloopdev org. |
+| `upstream` | `git@github.com:kvcache-ai/AgentENV.git` | Upstream project; fetch only. Never push branches here. |
+| `fork` | `git@github.com:Bnjoroge1/AgentENV.git` | Personal fork; fetch-only (`no-push`). Do not push here. |
+
+- **Push working branches to `private`**, e.g. `git push private <branch>`.
+  Storage-design and benchmarking work lives on `Bnjoroge/storage-design`.
+- Open PRs against `main` on `private` for internal review. Use `origin` for a
+  change that should be visible in Preloop's public fork, and `upstream` only
+  when a change is meant to be contributed back.
+- Never push branches directly to upstream `kvcache-ai/AgentENV`.
 
 ## Code Map
 
