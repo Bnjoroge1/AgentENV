@@ -1,0 +1,11 @@
+{
+  "runtime_id": "1.15.1-patch-v1",
+  "repository": "kvcache-ai/firecracker",
+  "tag": "aenv-deps",
+  "tag_commit": "90288c397d6d3fa576f9d367d997bdeebf835f10",
+  "release_id": 362193077,
+  "artifact": "firecracker-1.15.1-patch-v1-x86_64.tgz",
+  "asset_id": 508256146,
+  "artifact_sha256": "ac69af73ba5300332a9914397c8e81bdc6764711b5c190e6b8d748578bbae96b",
+  "executable_sha256": "280fda256adc3093d9e14d8291b77eb3b8bab33f734a7fb96f0ab048a8aa6f51"
+}
