@@ -22,6 +22,7 @@
 - [Kubernetes (Multi-Node)](./deployment/kubernetes.md)
 - [Manual Compile (Single Node)](./deployment/manual-compile.md)
 - [PVM Deployment (When KVM Is Unavailable)](./deployment/pvm.md)
+- [Upstream Releases and Runtime Upgrades](./deployment/upstream-upgrades.md)
 - [Upgrading Firecracker Runtimes](./deployment/firecracker-upgrades.md)
 
 # Use Cases

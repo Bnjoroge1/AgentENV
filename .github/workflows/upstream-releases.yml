@@ -1,0 +1,58 @@
+name: Track upstream releases
+
+# Deployed to the repository's default branch. The tracker runs only from that
+# branch's copy of scripts/release/, and publishes only with github.token:
+# no personal access token or other secret is ever read here. Tracker PRs are
+# created by github.token, so GitHub does not start pull_request workflows for
+# them; the lifecycle gate runs once a human pushes to or reopens such a PR.
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create draft update PRs (false is read-only discovery)
+        type: boolean
+        default: false
+      source:
+        description: Source to discover
+        type: choice
+        options: [all, agentenv, firecracker-fork, firecracker-official]
+        default: all
+
+permissions: {}
+
+concurrency:
+  group: upstream-release-tracker
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'preloopdev/AgentENV-private' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Plan, and publish draft PRs only when scheduled or requested
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+          SOURCE: ${{ inputs.source || 'all' }}
+          TARGET_REPOSITORY: ${{ github.repository }}
+          TARGET_BRANCH: ${{ vars.UPSTREAM_TARGET_BRANCH || 'main' }}
+        run: |
+          set -uo pipefail
+          args=(--dry-run)
+          if [[ "$PUBLISH" == true ]]; then args=(--publish); fi
+          if [[ "$SOURCE" != all ]]; then args+=(--source "$SOURCE"); fi
+          status=0
+          python3 scripts/release/track-upstream.py "${args[@]}" \
+            --repository "$TARGET_REPOSITORY" --base "$TARGET_BRANCH" > "$RUNNER_TEMP/upstream-plan.json" || status=$?
+          cat "$RUNNER_TEMP/upstream-plan.json"
+          exit "$status"
