@@ -31,7 +31,7 @@ OLD_SHA256 = os.environ.get(
     '280fda256adc3093d9e14d8291b77eb3b8bab33f734a7fb96f0ab048a8aa6f51')
 NEW_SHA256 = os.environ.get(
     'AENV_TEST_FIRECRACKER_NEW_SHA256',
-    '6d603f174525478cecbc1d56411458e3a5b9b1d29bd66f24e72754b0e51ced17')
+    '7273833e90ff5a0fead7ad5d6f27d63f92a963c3ef4b422f89772a0a64a36dcf')
 RUNTIME_IMAGE = os.environ.get('AENV_TEST_RUNTIME_IMAGE', 'ubuntu:24.04')
 
 CONFIG_TEMPLATE = '''home_path = {home}

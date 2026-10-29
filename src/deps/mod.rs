@@ -1371,6 +1371,21 @@ mod tests {
         assert!(file_exists_nonempty(&file));
     }
 
+    #[test]
+    fn executable_pin_rejects_replaced_bytes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let binary = temp.path().join("firecracker");
+        std::fs::write(&binary, b"original build").expect("write binary");
+
+        let pinned = crate::digest::sha256_hex(b"original build");
+        verify_file_sha256(&binary, Some(&pinned), "Firecracker executable")
+            .expect("matching executable");
+        std::fs::write(&binary, b"different build").expect("replace binary");
+        let error = verify_file_sha256(&binary, Some(&pinned), "Firecracker executable")
+            .expect_err("replaced executable must be refused");
+        assert!(error.to_string().contains("checksum mismatch"));
+    }
+
     fn read_global_config_value(path: &std::path::Path) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(path).expect("read generated global config"))
             .expect("parse generated global config")

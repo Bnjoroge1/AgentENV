@@ -8,6 +8,7 @@ executable_sha256 = { x86_64 = "7273833e90ff5a0fead7ad5d6f27d63f92a963c3ef4b422f
 version = "v1.17.0-next.1"
 url = "https://github.com/kvcache-ai/firecracker-next/releases/download/{version}/firecracker-next-{version}-{arch}.tgz"
 sha256 = { x86_64 = "20428821e71280f1f0473a3831b5d460ad371d55df1cc472471e27137c25d657" }
+executable_sha256 = { x86_64 = "d131032525de9409c8e5d52ac526e968fd91fe88ead039ef2049174acdce0b58" }
 
 [kernel.kvm]
 version = "vmlinux-6.1.175"
