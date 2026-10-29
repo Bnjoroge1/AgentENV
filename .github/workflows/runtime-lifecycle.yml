@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           python3 scripts/release/provision-lifecycle.py \
             --repository "$TARGET_REPOSITORY" --sha "$TARGET_SHA" \
-            --output "$RUNNER_TEMP/runtime-artifacts"
+            --output "${{ runner.temp }}/runtime-artifacts"
 
       - name: Check out candidate (pull requests only; no credentials kept)
         if: github.event_name == 'pull_request'
@@ -88,8 +88,8 @@ jobs:
           AENV_DEPS_PATH: ${{ runner.temp }}/runtime-lifecycle/deps
         run: |
           set -euo pipefail
-          mkdir -p "$AENV_HOME_PATH" "$AENV_RUNTIME_PATH" "$AENV_DEPS_PATH" "$RUNNER_TEMP/runtime-lifecycle/state"
-          "$RUNNER_TEMP/under-test-target/debug/server" --setup-only
+          mkdir -p "$AENV_HOME_PATH" "$AENV_RUNTIME_PATH" "$AENV_DEPS_PATH" "${{ runner.temp }}/runtime-lifecycle/state"
+          "${{ runner.temp }}/under-test-target/debug/server" --setup-only
 
       - name: Host setup for the under-test server (root; ephemeral hosted runner, no secrets in scope)
         working-directory: ${{ github.event_name == 'pull_request' && 'candidate' || '.' }}
@@ -99,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo --preserve-env=AENV_DEPS_PATH,AENV_HOME_PATH \
-            "$RUNNER_TEMP/under-test-target/debug/server" \
+            "${{ runner.temp }}/under-test-target/debug/server" \
             --setup-host --runtime-user "$USER" --runtime-group "$(id -gn)"
 
       - name: Run trusted coexistence harness against under-test artifacts
