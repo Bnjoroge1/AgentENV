@@ -1,4 +1,4 @@
-use crate::client::sandboxes::{SandboxAttachedDrive, SandboxAttachedDriveSource};
+use crate::client::sandboxes::{AttachedDrive, AttachedDriveSource};
 use crate::client::{volumes::validate_volume_reference, Client};
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
@@ -15,10 +15,13 @@ const ENVD_READY_PROBE_INTERVAL: Duration = Duration::from_millis(100);
   aenv start --cold docker.io/library/ubuntu:24.04
   aenv start --cold docker.io/library/ubuntu:24.04 --cpu 2 --mem 2048 --disk-size-mb 8192
   aenv start --cold -d docker.io/library/ubuntu:24.04
+  aenv start my-template --image-mount /workspace=aenv/repo:main
+  aenv start my-template --image-mount-ro /mnt/models=aenv/models:v1
 
 Resource overrides are only supported with --cold.")]
 pub struct Args {
     /// Template ID, snapshot alias, or external image reference when --cold is set
+    #[arg(add = crate::commands::completion::add_start_target_candidates())]
     target: String,
     /// Start directly from an external OCI image instead of a template/snapshot
     #[arg(long)]
@@ -42,6 +45,12 @@ pub struct Args {
     /// drives with `aenv drive create`.
     #[arg(long = "drive-id", value_name = "DRIVE_ID[:ro|rw]", action = clap::ArgAction::Append)]
     drive_ids: Vec<String>,
+    /// Attach a writable drive from an image using MOUNT_PATH=IMAGE (repeatable)
+    #[arg(long = "image-mount", value_name = "MOUNT_PATH=IMAGE", action = clap::ArgAction::Append)]
+    image_mounts: Vec<String>,
+    /// Attach a read-only drive from an image using MOUNT_PATH=IMAGE (repeatable)
+    #[arg(long = "image-mount-ro", value_name = "MOUNT_PATH=IMAGE", action = clap::ArgAction::Append)]
+    read_only_image_mounts: Vec<String>,
 }
 
 fn parse_disk_size_mb(value: &str) -> std::result::Result<u32, String> {
@@ -57,7 +66,14 @@ fn parse_disk_size_mb(value: &str) -> std::result::Result<u32, String> {
 pub fn run(args: Args) -> Result<()> {
     let client = Client::from_env()?;
     let volume_mounts = parse_volume_mounts(&args.volumes)?;
-    let attached_drives = parse_drive_ids(&args.drive_ids)?;
+    let mut attached_drives = parse_image_mounts(
+        &args.image_mounts,
+        &args.read_only_image_mounts,
+        volume_mounts.as_ref(),
+    )?;
+    if let Some(managed) = parse_drive_ids(&args.drive_ids)? {
+        attached_drives.get_or_insert_with(Vec::new).extend(managed);
+    }
     let sandbox = if args.cold {
         client.create_cold_sandbox(
             &args.target,
@@ -123,6 +139,72 @@ fn parse_volume_mounts(values: &[String]) -> Result<Option<HashMap<String, Strin
     Ok(Some(mounts))
 }
 
+/// Builds attached drives from writable and read-only MOUNT_PATH=IMAGE values.
+/// Their paths must not overlap each other or a volume mount.
+fn parse_image_mounts(
+    writable: &[String],
+    read_only: &[String],
+    volume_mounts: Option<&HashMap<String, String>>,
+) -> Result<Option<Vec<AttachedDrive>>> {
+    if writable.is_empty() && read_only.is_empty() {
+        return Ok(None);
+    }
+    let mut paths: Vec<String> = volume_mounts
+        .map(|mounts| mounts.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut drive_ids = HashSet::new();
+    let mut drives = Vec::with_capacity(writable.len() + read_only.len());
+    let values = writable
+        .iter()
+        .map(|value| (value, false))
+        .chain(read_only.iter().map(|value| (value, true)));
+    for (value, read_only) in values {
+        let Some((mount_path, image)) = value
+            .split_once('=')
+            .filter(|(_, image)| !image.trim().is_empty())
+        else {
+            anyhow::bail!("image mount must use MOUNT_PATH=IMAGE syntax: {value}");
+        };
+        let mount_path = normalize_mount_path(mount_path)
+            .with_context(|| format!("invalid image mount: {value}"))?;
+        if paths
+            .iter()
+            .any(|existing| mount_paths_overlap(existing, &mount_path))
+        {
+            anyhow::bail!("image mount path overlaps another mount: {mount_path}");
+        }
+        paths.push(mount_path.clone());
+        drives.push(AttachedDrive {
+            drive_id: image_drive_id(&mount_path, &mut drive_ids),
+            read_only: Some(read_only),
+            mount_path: Some(mount_path),
+            sub_path: None,
+            disk_size_mb: None,
+            source: AttachedDriveSource {
+                image: Some(image.trim().to_owned()),
+                drive_id: None,
+            },
+        });
+    }
+    Ok(Some(drives))
+}
+
+/// Derives a unique drive ID such as `image_mnt_models` from a normalized
+/// mount path. The prefix keeps it clear of reserved drive IDs.
+fn image_drive_id(mount_path: &str, used: &mut HashSet<String>) -> String {
+    let base: String = format!("image{mount_path}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let mut drive_id = base.clone();
+    let mut suffix = 2;
+    while !used.insert(drive_id.clone()) {
+        drive_id = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    drive_id
+}
+
 fn normalize_mount_path(value: &str) -> Result<String> {
     if !value.starts_with('/') || value == "/" {
         anyhow::bail!("volume mount path must be an absolute guest path other than /: {value}");
@@ -177,7 +259,7 @@ fn mount_paths_overlap(left: &str, right: &str) -> bool {
 /// The drive ID is both the attachment identifier and the managed resource
 /// reference. The guest mount path defaults to `/mnt/{DRIVE_ID}` and the
 /// attachment is read-only unless `:rw` is given, matching the API default.
-fn parse_drive_ids(values: &[String]) -> Result<Option<Vec<SandboxAttachedDrive>>> {
+fn parse_drive_ids(values: &[String]) -> Result<Option<Vec<AttachedDrive>>> {
     if values.is_empty() {
         return Ok(None);
     }
@@ -198,13 +280,13 @@ fn parse_drive_ids(values: &[String]) -> Result<Option<Vec<SandboxAttachedDrive>
         if !seen.insert(drive_id.to_string()) {
             anyhow::bail!("drive ID is specified more than once: {drive_id}");
         }
-        drives.push(SandboxAttachedDrive {
+        drives.push(AttachedDrive {
             drive_id: drive_id.to_string(),
             read_only: Some(read_only),
             mount_path: Some(format!("/mnt/{drive_id}")),
             sub_path: None,
             disk_size_mb: None,
-            source: SandboxAttachedDriveSource {
+            source: AttachedDriveSource {
                 image: None,
                 drive_id: Some(drive_id.to_string()),
             },
@@ -238,7 +320,7 @@ async fn wait_for_envd(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_drive_ids, parse_volume_mounts, Args};
+    use super::{parse_drive_ids, parse_image_mounts, parse_volume_mounts, Args};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -313,5 +395,87 @@ mod tests {
         assert!(
             parse_drive_ids(&["00000000-0000-0000-0000-000000000001:write".to_owned()]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_image_mounts_as_attached_drives() {
+        assert!(parse_image_mounts(&[], &[], None).unwrap().is_none());
+        let drives = parse_image_mounts(
+            &[
+                "/workspace=registry.example.com:5000/repo:main".to_owned(),
+                "/mnt/a-b=aenv/a".to_owned(),
+            ],
+            &[
+                "/mnt/models/=aenv/models:v1".to_owned(),
+                "/mnt/a.b=aenv/b".to_owned(),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let summary: Vec<_> = drives
+            .iter()
+            .map(|drive| {
+                (
+                    drive.drive_id.as_str(),
+                    drive.mount_path.as_deref().unwrap(),
+                    drive.source.image.as_deref().unwrap(),
+                    drive.read_only.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "image_workspace",
+                    "/workspace",
+                    "registry.example.com:5000/repo:main",
+                    false
+                ),
+                ("image_mnt_a_b", "/mnt/a-b", "aenv/a", false),
+                ("image_mnt_models", "/mnt/models", "aenv/models:v1", true),
+                ("image_mnt_a_b_2", "/mnt/a.b", "aenv/b", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn image_mount_flags_parse_for_warm_and_cold_starts() {
+        for cold in [false, true] {
+            let mut values = vec!["test", "my-template"];
+            if cold {
+                values.push("--cold");
+            }
+            values.extend([
+                "--image-mount",
+                "/workspace=aenv/repo:main",
+                "--image-mount-ro",
+                "/mnt/models=aenv/models:v1",
+            ]);
+            let args = TestCli::try_parse_from(values).unwrap().args;
+            let drives = parse_image_mounts(&args.image_mounts, &args.read_only_image_mounts, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(drives.len(), 2);
+            assert_eq!(drives[0].read_only, Some(false));
+            assert_eq!(drives[1].read_only, Some(true));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_overlapping_image_mounts() {
+        assert!(parse_image_mounts(&["/mnt/models".to_owned()], &[], None).is_err());
+        assert!(parse_image_mounts(&["/mnt/models=".to_owned()], &[], None).is_err());
+        assert!(parse_image_mounts(&["models=aenv/models".to_owned()], &[], None).is_err());
+        assert!(parse_image_mounts(
+            &["/mnt/models=aenv/a".to_owned()],
+            &["/mnt/models/sub=aenv/b".to_owned()],
+            None,
+        )
+        .is_err());
+        let volumes = parse_volume_mounts(&["/mnt/data=cache".to_owned()]).unwrap();
+        let overlapping = ["/mnt/data=aenv/models".to_owned()];
+        assert!(parse_image_mounts(&overlapping, &[], volumes.as_ref()).is_err());
     }
 }

@@ -22,6 +22,8 @@ CLI obtains and manages the access token automatically.
 | `--disk-size-mb <MiB>` | Root filesystem size; only valid with `--cold`. Defaults to the source image's virtual size; an explicit value must be at least 1024 and divisible by 1024 MiB. Alias: `--disk-mb`. |
 | `--volume <MOUNT_PATH=VOLUME>` | Mount a persistent volume by ID or name. Available for warm and cold starts; repeatable. |
 | `--drive-id <DRIVE_ID[:ro\|rw]>` | Attach a managed drive by UUID. Mounts read-only at `/mnt/{DRIVE_ID}`; `:rw` opts into writes. Available for warm and cold starts; repeatable. |
+| `--image-mount <MOUNT_PATH=IMAGE>` | Attach a writable drive from an image. Available for warm and cold starts; repeatable. See [Attach image drives](../../concepts/sandboxes/starting.md#attach-image-drives). |
+| `--image-mount-ro <MOUNT_PATH=IMAGE>` | Attach a read-only drive from an image. Available for warm and cold starts; repeatable. |
 | `-d, --detach` | Print the sandbox ID and exit without attaching a shell |
 
 CPU, memory, and disk overrides are supported only for cold starts.

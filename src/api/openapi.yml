@@ -291,12 +291,11 @@ components:
         - source
       description: >
         Block drive to attach when starting a sandbox. Attached drives are
-        sandbox launch inputs; if the sandbox is later snapshotted, the current
-        drive state is captured into the resulting snapshot. Managed drives
-        (`source.driveID`) are host devices owned by AgentENV: they are never
-        captured into or inherited by a snapshot, and their guest state is
-        preserved only while the drive record remains attached to a paused or
-        running sandbox.
+        sandbox launch inputs. Image-drive state is captured when a sandbox is
+        snapshotted. Managed drives (`source.driveID`) are host devices owned by
+        AgentENV and are never inherited by a snapshot or fork. Snapshot and fork
+        of a sandbox with a managed attachment are refused; pause and resume keep
+        the attachment and its reservation.
       properties:
         driveID:
           type: string
@@ -434,6 +433,89 @@ components:
           description: Whether the sandbox can auto-resume.
         onTimeout:
           $ref: "#/components/schemas/SandboxOnTimeout"
+
+    SandboxLogEntry:
+      required:
+        - timestamp
+        - level
+        - message
+        - fields
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: Timestamp of the log entry
+        message:
+          type: string
+          description: Log message content
+        level:
+          $ref: "#/components/schemas/LogLevel"
+        fields:
+          type: object
+          additionalProperties:
+            type: string
+
+    SandboxLogsV2Response:
+      required:
+        - logs
+      properties:
+        logs:
+          default: []
+          description: Sandbox logs structured
+          type: array
+          items:
+            $ref: "#/components/schemas/SandboxLogEntry"
+
+    SandboxMetric:
+      description: Metric entry with timestamp and line
+      required:
+        - timestamp
+        - timestampUnix
+        - cpuCount
+        - cpuUsedPct
+        - memUsed
+        - memTotal
+        - memCache
+        - diskUsed
+        - diskTotal
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          deprecated: true
+          description: Timestamp of the metric entry
+        timestampUnix:
+          type: integer
+          format: int64
+          description: Timestamp of the metric entry in Unix time (seconds since epoch)
+        cpuCount:
+          type: integer
+          format: int32
+          description: Number of CPU cores
+        cpuUsedPct:
+          type: number
+          format: float
+          description: CPU usage percentage
+        memUsed:
+          type: integer
+          format: int64
+          description: Memory used in bytes
+        memTotal:
+          type: integer
+          format: int64
+          description: Total memory in bytes
+        memCache:
+          type: integer
+          format: int64
+          description: Cached memory (page cache) in bytes
+        diskUsed:
+          type: integer
+          format: int64
+          description: Disk used in bytes
+        diskTotal:
+          type: integer
+          format: int64
+          description: Total disk space in bytes
 
     SandboxVolumeMount:
       type: object
@@ -599,6 +681,14 @@ components:
           items:
             $ref: "#/components/schemas/SandboxVolumeMount"
 
+    SandboxesWithMetrics:
+      required:
+        - sandboxes
+      properties:
+        sandboxes:
+          additionalProperties:
+            $ref: "#/components/schemas/SandboxMetric"
+
     NewSandbox:
       required:
         - templateID
@@ -641,6 +731,10 @@ components:
           $ref: "#/components/schemas/Mcp"
         volumeMounts:
           type: array
+          description: >
+            Volumes to mount. If the snapshot already has volume mounts,
+            providing this field, including an empty array, returns HTTP 400.
+            Omit this field to restore the snapshot's volumes.
           items:
             $ref: "#/components/schemas/SandboxVolumeMount"
         attachedDrives:
@@ -687,8 +781,23 @@ components:
           $ref: "#/components/schemas/Mcp"
         volumeMounts:
           type: array
+          description: >
+            Volumes to mount. If the snapshot already has volume mounts,
+            providing this field, including an empty array, returns HTTP 400.
+            Omit this field to restore the snapshot's volumes.
           items:
             $ref: "#/components/schemas/SandboxVolumeMount"
+        attachedDrives:
+          allOf:
+            - $ref: "#/components/schemas/AttachedDrives"
+          description: >
+            Image drives can only be added to snapshots without captured volumes
+            or attached drives; otherwise providing this field, including an empty
+            array, returns HTTP 400. Omit the field to restore captured drives.
+            Managed-only attachments (`source.driveID`) may be added alongside
+            captured drives and volumes in free reserved slots and are never
+            inherited from the snapshot. A sandbox with managed attachments cannot
+            be snapshotted or forked.
 
     ResumedSandbox:
       properties:
@@ -706,7 +815,10 @@ components:
         image:
           type: string
           description: >
-            Explicit external OCI image reference to use as the sandbox rootfs.
+            External OCI image reference, published OverlayBD description
+            digest (sha256:...), or image tag (aenv/name[:tag]) to use as the
+            sandbox rootfs. Published images and tags are resolved from the
+            configured shared repository.
             Cold starts may pull and convert OCI layers on a cache miss and can
             take tens of seconds.
         timeout:
@@ -1086,6 +1198,16 @@ components:
           $ref: "#/components/schemas/CPUCount"
         memoryMB:
           $ref: "#/components/schemas/MemoryMB"
+        imageOnly:
+          type: boolean
+          default: false
+          description: >
+            AgentENV extension. Build a reusable image instead of a template.
+            The required name and the tags name the image, referenced as
+            aenv/name:tag; an omitted tag means latest. cpuCount and memoryMB
+            do not apply. Start the build with the Dockerfile builder;
+            completion publishes the image and points its tags at it, and no
+            template is created.
 
     TemplateBuilderRequest:
       type: object
@@ -1111,6 +1233,72 @@ components:
           type: string
           description: Required BuildKit image exporter name for this build. The server observes its successful completion and automatically imports and publishes the template.
 
+    FromImageRegistry:
+      oneOf:
+        - $ref: "#/components/schemas/AwsRegistry"
+        - $ref: "#/components/schemas/GcpRegistry"
+        - $ref: "#/components/schemas/GeneralRegistry"
+      discriminator:
+        propertyName: type
+        mapping:
+          aws: "#/components/schemas/AwsRegistry"
+          gcp: "#/components/schemas/GcpRegistry"
+          registry: "#/components/schemas/GeneralRegistry"
+
+    AwsRegistry:
+      type: object
+      required:
+        - type
+        - awsAccessKeyId
+        - awsSecretAccessKey
+        - awsRegion
+      properties:
+        type:
+          type: string
+          enum: [aws]
+          description: Type of registry authentication
+        awsAccessKeyId:
+          type: string
+          description: AWS Access Key ID for ECR authentication
+        awsSecretAccessKey:
+          type: string
+          description: AWS Secret Access Key for ECR authentication
+        awsRegion:
+          type: string
+          description: AWS Region where the ECR registry is located
+
+    GcpRegistry:
+      type: object
+      required:
+        - type
+        - serviceAccountJson
+      properties:
+        type:
+          type: string
+          enum: [gcp]
+          description: Type of registry authentication
+        serviceAccountJson:
+          type: string
+          description: Service Account JSON for GCP authentication
+
+    GeneralRegistry:
+      type: object
+      required:
+        - type
+        - username
+        - password
+      properties:
+        type:
+          type: string
+          enum: [registry]
+          description: Type of registry authentication
+        username:
+          type: string
+          description: Username to use for the registry
+        password:
+          type: string
+          description: Password to use for the registry
+
     TemplateBuildStartV2:
       type: object
       properties:
@@ -1120,6 +1308,9 @@ components:
         fromTemplate:
           type: string
           description: Template to use as a base for the template build
+        fromImageRegistry:
+          $ref: "#/components/schemas/FromImageRegistry"
+          description: Temporary credentials for standard OCI base images.
         force:
           default: false
           type: boolean
@@ -1201,7 +1392,8 @@ components:
       properties:
         logs:
           default: []
-          description: Build logs
+          deprecated: true
+          description: Deprecated; always empty, use logEntries
           type: array
           items:
             type: string
@@ -1221,6 +1413,41 @@ components:
           $ref: "#/components/schemas/TemplateBuildStatus"
         reason:
           $ref: "#/components/schemas/BuildStatusReason"
+        imageDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: AgentENV extension. Published image of a ready imageOnly build, usable as a sandbox image reference.
+
+    TemplateBuildLogsResponse:
+      required:
+        - logs
+      properties:
+        logs:
+          default: []
+          description: Build logs structured
+          type: array
+          items:
+            $ref: "#/components/schemas/BuildLogEntry"
+
+    LogsDirection:
+      type: string
+      description: Direction of the logs that should be returned
+      enum:
+        - forward
+        - backward
+      x-enum-varnames:
+        - LogsDirectionForward
+        - LogsDirectionBackward
+
+    LogsSource:
+      type: string
+      description: Source of the logs that should be returned
+      enum:
+        - temporary
+        - persistent
+      x-enum-varnames:
+        - LogsSourceTemporary
+        - LogsSourcePersistent
 
     NodeStatus:
       type: string
@@ -1738,7 +1965,7 @@ paths:
           $ref: "#/components/responses/500"
 
   /templates/{templateID}/builds/{buildID}/builder:
-    description: BuildKit worker for an existing template build. Create the template with POST /v3/templates first. GET opens an authenticated binary WebSocket carrying native BuildKit traffic; at most 8 tunnels per build are allowed, with excess connections rejected with HTTP 429.
+    description: Build a template from a Dockerfile
     parameters:
       - name: templateID
         in: path
@@ -1752,13 +1979,7 @@ paths:
           type: string
     put:
       summary: Prepare the BuildKit worker for a template build
-      description: >
-        Claims a waiting build and prepares its worker. Poll the existing status
-        endpoint until building before connecting. Export one OCI image using
-        the returned imageName. Successful completion automatically starts image
-        import and template publication. A build that has already started returns 409.
-        Returns 429 when the node's configured concurrent build limit is reached;
-        the build remains waiting and the request can be retried.
+      description: Start a BuildKit worker for the template build. For an imageOnly build, completion publishes the image and points its tags at it instead of publishing a template, and startCmd and readyCmd are rejected.
       tags: [templates]
       security:
         - ApiKeyAuth: []
@@ -1798,7 +2019,7 @@ paths:
           $ref: "#/components/responses/500"
     delete:
       summary: Cancel a template build and release its worker
-      description: Cancellation before successful image completion stops the build. Once publication starts, the server finishes it and releases the worker independently of the client.
+      description: Cancel the build and release its BuildKit worker
       tags: [templates]
       security:
         - ApiKeyAuth: []
@@ -1847,8 +2068,12 @@ paths:
           $ref: "#/components/responses/401"
         "400":
           $ref: "#/components/responses/400"
+        "404":
+          $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "503":
+          $ref: "#/components/responses/503"
         "500":
           $ref: "#/components/responses/500"
     get:
@@ -1921,6 +2146,99 @@ paths:
         "500":
           $ref: "#/components/responses/500"
 
+  /sandboxes/metrics:
+    get:
+      summary: List sandbox metrics
+      x-api-group: list
+      description: Latest fresh samples for requested running sandboxes. Missing, paused, or unavailable sandboxes are omitted.
+      tags: [sandboxes]
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: sandbox_ids
+          in: query
+          required: true
+          description: Comma-separated sandbox IDs.
+          explode: false
+          schema:
+            type: array
+            maxItems: 100
+            uniqueItems: true
+            items:
+              type: string
+      responses:
+        '200':
+          description: Successfully returned all running sandboxes with metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxesWithMetrics'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '500':
+          $ref: '#/components/responses/500'
+
+  /v2/sandboxes/{sandboxID}/logs:
+    get:
+      summary: Sandbox logs (v2)
+      description: Get sandbox logs
+      tags: [sandboxes]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/sandboxID"
+        - in: query
+          name: cursor
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          description: Starting timestamp of the logs that should be returned in milliseconds
+        - in: query
+          name: limit
+          schema:
+            default: 1000
+            type: integer
+            format: int32
+            minimum: 0
+            maximum: 1000
+          description: Maximum number of logs that should be returned
+        - in: query
+          name: direction
+          schema:
+            $ref: "#/components/schemas/LogsDirection"
+          description: Direction of the logs that should be returned
+        - in: query
+          name: level
+          schema:
+            $ref: "#/components/schemas/LogLevel"
+          description: Minimum log level to return. Logs below this level are excluded
+        - in: query
+          name: search
+          schema:
+            type: string
+            maxLength: 256
+          description: Case-sensitive substring match on log message content
+      responses:
+        "200":
+          description: Successfully returned the sandbox logs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxLogsV2Response"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
   /sandboxes/{sandboxID}:
     get:
       summary: Sandbox
@@ -1969,6 +2287,47 @@ paths:
           $ref: "#/components/responses/401"
         "500":
           $ref: "#/components/responses/500"
+
+  /sandboxes/{sandboxID}/metrics:
+    get:
+      summary: Sandbox metrics
+      description: Samples in the inclusive start/end interval, in ascending time order. Defaults to all retained samples. History is node-local, bounded, and lost on restart.
+      tags: [sandboxes]
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/sandboxID'
+        - name: start
+          in: query
+          description: Unix timestamp in seconds, inclusive.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: end
+          in: query
+          description: Unix timestamp in seconds, inclusive.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      responses:
+        '200':
+          description: Successfully returned the sandbox metrics
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SandboxMetric'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '404':
+          $ref: '#/components/responses/404'
+        '500':
+          $ref: '#/components/responses/500'
 
   # TODO: Pause and resume might be exposed as POST /sandboxes/{sandboxID}/snapshot and then POST /sandboxes with specified snapshotting setup
   /sandboxes/{sandboxID}/pause:
@@ -2444,11 +2803,31 @@ paths:
           $ref: "#/components/responses/404"
         "500":
           $ref: "#/components/responses/500"
+    delete:
+      description: Delete a single snapshot by its ID or alias. Only sandbox-sourced snapshots can be deleted through this endpoint; template builds must be deleted through the template APIs.
+      tags: [snapshots]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/snapshotID"
+      responses:
+        "204":
+          description: The snapshot was deleted successfully
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
 
   /v3/templates:
     post:
       summary: Create template (v3)
-      description: Create a new template
+      description: Create a new template, or with imageOnly, a build that publishes a reusable image
       tags: [templates]
       security:
         - ApiKeyAuth: []
@@ -2587,7 +2966,7 @@ paths:
           $ref: "#/components/responses/500"
     delete:
       summary: Delete template
-      description: Delete a template
+      description: Delete a template. For an imageOnly build, delete its build record and logs; the published image and its tags are kept.
       tags: [templates]
       security:
         - ApiKeyAuth: []
@@ -2653,6 +3032,27 @@ paths:
       parameters:
         - $ref: "#/components/parameters/templateID"
         - $ref: "#/components/parameters/buildID"
+        - in: query
+          name: logsOffset
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            maximum: 2147483647
+            default: 0
+          description: Index of the starting log after level filtering
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            maximum: 100
+            default: 100
+        - in: query
+          name: level
+          schema:
+            $ref: "#/components/schemas/LogLevel"
       responses:
         "200":
           description: Successfully returned the template
@@ -2660,6 +3060,65 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TemplateBuildInfo"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /templates/{templateID}/builds/{buildID}/logs:
+    get:
+      summary: Template build logs
+      description: Get template build logs
+      tags: [templates]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/templateID"
+        - $ref: "#/components/parameters/buildID"
+        - in: query
+          name: cursor
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            maximum: 9223372036854775807
+          description: Inclusive starting timestamp in milliseconds
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            maximum: 100
+            default: 100
+        - in: query
+          name: level
+          schema:
+            $ref: "#/components/schemas/LogLevel"
+        - in: query
+          name: direction
+          schema:
+            $ref: "#/components/schemas/LogsDirection"
+        - in: query
+          name: source
+          description: Source of the logs that should be returned from
+          schema:
+            $ref: "#/components/schemas/LogsSource"
+      responses:
+        "200":
+          description: Successfully returned the template build logs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateBuildLogsResponse"
         "400":
           $ref: "#/components/responses/400"
         "401":

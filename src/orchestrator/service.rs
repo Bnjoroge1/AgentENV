@@ -15,10 +15,11 @@ use crate::image::cache::{
     local_image_services_from_global_config, RuntimeImageOwner, RuntimeImageRefs,
 };
 use crate::sandbox::{
-    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, FirecrackerSandboxFactory,
-    FreshSandboxBuildSpec, PausedSandboxState, RuntimeArtifactSet, SandboxAccessTokenGenerator,
-    SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxForkSpec,
-    SandboxLaunchConfig, SandboxNetworkPolicy, SandboxRuntimeInfo,
+    CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
+    FirecrackerSandboxFactory, FreshSandboxBuildSpec, PausedSandboxState, RuntimeArtifactSet,
+    SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
+    SandboxForkSpec, SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy,
+    SandboxRuntimeInfo,
 };
 use crate::snapshot::SnapshotRuntimeVersions;
 use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
@@ -37,8 +38,13 @@ use super::types::{
 };
 use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
 
-type SandboxHandle = Arc<Mutex<Box<dyn SandboxBackend>>>;
+#[path = "sandbox_metrics.rs"]
+mod sandbox_metrics;
+use crate::logging::LogLevel;
+use crate::sandbox::logs::log_query_window;
+use sandbox_metrics::SandboxMetrics;
 
+type SandboxHandle = Arc<Mutex<Box<dyn SandboxBackend>>>;
 #[derive(Default)]
 enum DeleteProgress {
     #[default]
@@ -60,6 +66,8 @@ const SANDBOX_EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// How often orphaned managed-drive owners are reconciled against positive
 /// orchestrator liveness knowledge. The first tick runs immediately.
 const MANAGED_DRIVE_OWNER_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_SANDBOX_LOG_LIMIT: usize = 1000;
+const SANDBOX_LOG_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 enum ShutdownOutcome {
@@ -129,6 +137,7 @@ pub struct Orchestrator<
     proxy_routes: RwLock<ProxyRouteTable>,
     next_proxy_route_version: AtomicU64,
     counters: OrchestratorCounters,
+    sandbox_metrics: Mutex<SandboxMetrics>,
     sandbox_event_tx: broadcast::Sender<SandboxLifecycleEvent>,
     default_sandbox_timeout: Duration,
     is_shutting_down: std::sync::atomic::AtomicBool,
@@ -248,6 +257,7 @@ where
             proxy_routes: RwLock::new(ProxyRouteTable::default()),
             next_proxy_route_version: AtomicU64::new(1),
             counters: OrchestratorCounters::default(),
+            sandbox_metrics: Mutex::new(SandboxMetrics::default()),
             sandbox_event_tx,
             default_sandbox_timeout: Duration::from_secs(config.default_sandbox_timeout_secs),
             is_shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -257,6 +267,8 @@ where
             access_tokens,
             volume_manager,
         });
+
+        Self::start_metrics_task(&orchestrator);
 
         // Start the auto-evict task.
         let evict_interval = Duration::from_millis(config.auto_evict_interval_ms);
@@ -730,9 +742,10 @@ where
                 if !launch_image_configs.is_empty() {
                     extra_mmds.insert("imageConfigs".to_string(), launch_image_configs.to_value());
                 };
+                // Keep the source image reference out of guest-visible MMDS metadata.
                 let launch_config = SandboxLaunchConfig {
                     sandbox_id,
-                    snapshot_id: image_ref.clone(),
+                    snapshot_id: "unknown".to_owned(),
                     env_vars,
                     network: network_policy.runtime_policy(),
                     extra_mmds,
@@ -3096,6 +3109,79 @@ where
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sandbox_logs(
+        &self,
+        id: SandboxId,
+        cursor: Option<i64>,
+        limit: usize,
+        backward: bool,
+        level: Option<LogLevel>,
+        search: Option<String>,
+    ) -> Result<Vec<SandboxLogEntry>> {
+        let operation = async {
+            let metadata = self
+                .store
+                .get(&id)
+                .await?
+                .ok_or(OrchestratorError::SandboxNotFound(id))?;
+            if metadata.state != SandboxState::Running {
+                return Err(OrchestratorError::InvalidSandboxState {
+                    sandbox_id: id,
+                    state: metadata.state,
+                });
+            }
+            if limit > MAX_SANDBOX_LOG_LIMIT {
+                return Err(OrchestratorError::InternalError(format!(
+                    "sandbox log limit cannot exceed {MAX_SANDBOX_LOG_LIMIT}"
+                )));
+            }
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let (start, end) = log_query_window(cursor, backward);
+            let start = start.max(metadata.created_at.into());
+            let envd = self.running_envd(id).await?;
+            envd.logs(start, end, limit, backward, level, search)
+                .await
+                .map_err(Into::into)
+        };
+
+        tokio::time::timeout(SANDBOX_LOG_QUERY_TIMEOUT, operation)
+            .await
+            .map_err(|_| OrchestratorError::InternalError("sandbox log query timed out".into()))?
+    }
+
+    /// Returns the envd API of a running sandbox for a request-time guest
+    /// call. The runtime lock is held only while the API is taken, and the
+    /// sandbox is confirmed to still be running under that lock.
+    async fn running_envd(&self, id: SandboxId) -> Result<Arc<dyn EnvdApi>> {
+        let handle = self
+            .sandboxes
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| {
+                OrchestratorError::InternalError("sandbox runtime is transitioning; retry".into())
+            })?;
+        let sandbox = handle.lock().await;
+        let current = self
+            .store
+            .get(&id)
+            .await?
+            .ok_or(OrchestratorError::SandboxNotFound(id))?;
+        if current.state != SandboxState::Running {
+            return Err(OrchestratorError::InvalidSandboxState {
+                sandbox_id: id,
+                state: current.state,
+            });
+        }
+        sandbox.envd().ok_or_else(|| {
+            OrchestratorError::InternalError("sandbox guest agent is not connected".into())
+        })
     }
 }
 

@@ -30,7 +30,9 @@ Warm-start options:
 |---|---|---|
 | `<template-or-snapshot>` | Required | Template or snapshot ID or alias. |
 | `--timeout <seconds>` | `300` | Set the sandbox TTL. The sandbox auto-pauses when it reaches the TTL; see [Auto-Eviction](./auto-eviction.md). |
-| `--volume <mount-path>=<volume>` | None | Mount a persistent volume by ID or name. Repeat the option to mount multiple volumes. |
+| `--volume <mount-path>=<volume>` | None | Mount a persistent volume by ID or name. Repeat the option to mount multiple volumes. Not allowed when the snapshot already has volume mounts. |
+| `--image-mount <mount-path>=<image>` | None | Attach a writable drive from an image; see [Attach image drives](#attach-image-drives). Repeatable. Not allowed when the snapshot already has volume mounts or attached drives. |
+| `--image-mount-ro <mount-path>=<image>` | None | Attach a read-only drive from an image. Repeatable. Not allowed when the snapshot already has volume mounts or attached drives. |
 | `-d`, `--detach` | Off | Print the sandbox ID and exit instead of attaching an interactive shell. |
 
 Without `--detach`, `aenv start` waits for the sandbox to become ready and then
@@ -68,7 +70,7 @@ Cold-start options:
 
 | Argument or option | Default | Description |
 |---|---|---|
-| `<image>` | Required | External OCI image reference. |
+| `<image>` | Required | External OCI image reference, published image digest (`sha256:...`), or image tag (`aenv/name:tag`). |
 | `--cold` | Required for an OCI image | Cold start directly from `<image>`. |
 | `--timeout <seconds>` | `300` | Set the sandbox TTL. The sandbox auto-pauses when it reaches the TTL; see [Auto-Eviction](./auto-eviction.md). |
 | `--cpu <count>` | `[machine].vcpu_count` from your AgentENV config file | Set the sandbox's vCPU count. Alias: `--cpu-count`. |
@@ -76,6 +78,8 @@ Cold-start options:
 | `--disk-size-mb <MiB>` | Source image virtual size | Set root filesystem size. The value must be greater than zero and divisible by 1024 MiB. Alias: `--disk-mb`. |
 | `--volume <mount-path>=<volume>` | None | Mount a persistent volume by ID or name. Repeat the option to mount multiple volumes. |
 | `--drive-id <drive-id[:ro\|rw]>` | None | Attach a managed drive by UUID, read-only unless `:rw` is given. Repeatable. |
+| `--image-mount <mount-path>=<image>` | None | Attach a writable drive from an image; see [Attach image drives](#attach-image-drives). Repeatable. |
+| `--image-mount-ro <mount-path>=<image>` | None | Attach a read-only drive from an image. Repeatable. |
 | `-d`, `--detach` | Off | Print the sandbox ID and exit instead of attaching an interactive shell. |
 
 `--cpu`, `--memory`, and `--disk-size-mb` are cold-start-only. A template or
@@ -98,3 +102,112 @@ default. Shrinking below the source image size requires
 applies only when creating a fresh writable root filesystem, not to read-only
 images, images with an existing upper layer, or snapshot resume. Sandbox
 responses report the effective size as `diskSizeMB`.
+
+## Attach image drives
+
+Warm and cold starts can attach image filesystems as drives at guest paths:
+
+```bash
+aenv start my-template \
+  --image-mount /workspace=aenv/repo:main \
+  --image-mount-ro /mnt/models=aenv/models:v1
+```
+
+The CLI sends these as `attachedDrives` entries, on `POST /v2/sandboxes` for
+warm starts and on `POST /sandboxes-cold` for cold starts. Each entry has a
+`driveID`, a `source.image`, and optional `mountPath`, `subPath`, `readOnly`,
+and `diskSizeMB`. The API defaults `readOnly` to `true`; the CLI sets it to
+`false` for `--image-mount` and derives `driveID` from the mount path, such as
+`image_mnt_models` for `/mnt/models`. The image accepts the same references as
+a cold-start `<image>`.
+
+An attached drive belongs to its sandbox and is removed with it. Writes are not
+kept elsewhere; use a [volume](../volumes/index.md) for data that must outlive
+the sandbox.
+
+| Operation | Attached drives |
+|---|---|
+| Snapshot | Captures each drive's current state into the snapshot. |
+| Launch from a snapshot | Restores the captured drives. On v2, providing image `attachedDrives`, including an empty array, is rejected when the snapshot has volume mounts or attached drives. Managed-only additions use free slots without replacing captured drives. |
+| Fork | Gives each child its own copy of the drive state. |
+| Pause and resume | Keeps the drives and their writes. |
+
+On a warm start, attached drives and new volumes share the snapshot's reserved
+drive slots, so their combined count cannot exceed the slots it has free.
+Snapshots captured before reserved slots existed have none.
+
+## Attach managed drives
+
+Create a managed drive with `aenv drive create`, then attach its UUID:
+
+```bash
+aenv start my-template --drive-id <drive-uuid>
+aenv start --cold ubuntu:24.04 --drive-id <drive-uuid>:rw
+```
+
+These flags may be combined with image mounts and volumes. Managed attachments
+default to read-only at `/mnt/{drive-uuid}`; read-only requires an encrypted
+drive. Unencrypted raw drives must use `:rw`. The API uses matching top-level
+`driveID` and `source.driveID` values and never accepts a host backing path.
+
+A managed drive is exclusively reserved until sandbox deletion or failed
+startup. Pause and resume retain that reservation. Snapshot and fork are
+refused while a managed drive is attached, so its data cannot be inherited
+implicitly by another sandbox. Deleting a sandbox releases, but does not
+delete, the drive. See [Managed drives](../../getting-started/aenv-cli/drives.md).
+
+
+## Build reusable images
+
+To build a standalone image, run `aenv build --image --name my-app ./app`. The
+command prints the published `sha256:...` reference on stdout; build progress
+goes to stderr. Use that reference, or a tag such as `aenv/my-app:latest`, in a
+sandbox `image` field, or cold start it with `aenv start --cold sha256:...`.
+Dockerfile, build arguments, secrets, cache, progress, and timeout flags work as
+for template builds. Startup overrides and sandbox resource flags do not apply
+to image builds; worker resources come from the server configuration.
+
+Images are referenced by the SHA256 of its canonical OverlayBD
+image description (`sha256:...`), rather than its original OCI manifest digest.
+The description binds the ordered layer digests, platform, and OCI runtime
+configuration, including entrypoint, command, environment, and healthcheck.
+Descriptions live at `images/descriptions/{digest}.json`; layer data uses the
+same content-addressed managed-layer storage as snapshots. Node-local paths are
+materialized on resolution and are not part of the image identity.
+
+Builders and runtime nodes must use the same repository. Every compatible node
+with repository access can resolve an image independently of the build node's
+cache. Local cache eviction does not remove published images. With a POSIX
+backend, cross-node use requires a shared filesystem. Publication completes
+before status becomes `ready`; failed publication does not expose a usable build
+result. Uploaded immutable objects may remain for reuse after a failed build.
+
+Image builds use the template build API. `POST /v3/templates` with
+`"imageOnly": true` creates the build; `name` (optionally `name:tag`) and `tags`
+name the image, and no template is created. The builder, status, and logs
+endpoints under `/templates/{templateID}/builds/{buildID}` then work as for a
+Dockerfile template build, and a ready status reports `imageDigest`. The build
+record lives at `images/builds/{buildID}.json`, so any node reports the
+status after the worker exits. `DELETE /templates/{templateID}` removes the
+build record and logs and keeps the published image and its tags. Upgrade the
+server, gateway, and CLI together to use image builds.
+
+### Tag images
+
+An image tag is a mutable `name:tag` pointer to one image built under that
+name. Reference it as `aenv/name:tag` wherever a `sha256:...` image reference
+is accepted, for example `aenv start --cold aenv/my-app:v1`. Omitting `:tag`
+means `latest`. The name uses lowercase letters and digits joined by single
+`.`, `_`, or `-`; the tag uses letters, digits, `.`, `_`, and `-` and does not
+start with `.` or `-`. Each is at most 128 characters. Short names under
+`aenv/` always refer to tags; reference an OCI image in a registry's `aenv`
+namespace by its full name, such as `docker.io/aenv/app:v1`.
+
+Tags belong to their image name, like template tags. A build points the tag in
+`--name NAME:TAG` and every `--tag TAG` at its image, or `latest` if neither is
+given. Tags live at `images/tags/{name}/{tag}.json` in the shared repository.
+
+A tag resolves to its digest when a sandbox, volume, or template build uses it.
+Sandboxes, snapshots, and node caches record only the digest, so moving a tag
+later does not change existing workloads. Each tag resolution reads one more
+repository object than a digest reference.

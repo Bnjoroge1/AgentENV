@@ -27,10 +27,30 @@ virtualization_mode = "kvm"
 # Use an existing Firecracker executable instead of downloading one. It must
 # be a readable, non-empty, executable regular file.
 # binary_path = "/opt/agentenv/bin/firecracker"
+# Custom executables require a unique immutable build key (not just --version), and a
+# [firecracker.runtimes.<key>] entry naming the same path with the executable's sha256.
+# runtime_id = "v1.17.0-preloop.1"
+#
+# Keep older executable artifacts installed side by side during upgrade/rollback.
+# Published captures and paused states record build key + executable SHA-256.
+# Register every nondefault build needed by retained snapshots:
+# [firecracker.runtimes."v1.17.0-preloop.1"]
+# binary_path = "$AENV_HOME/deps/firecracker/v1.17.0-preloop.1/firecracker"
+# sha256 = "<verified lowercase SHA-256 of the executable, not the archive>"
+#
+# Keep the previous build registered while old captures or paused sandboxes exist:
+# [firecracker.runtimes."1.15.1-patch-v1"]
+# binary_path = "$AENV_HOME/deps/firecracker/1.15.1-patch-v1/firecracker"
+# sha256 = "<verified lowercase SHA-256 of the executable, not the archive>"
+#
+# Pre-identity captures require explicit operator provenance, never semver guessing.
+# Set this key in [firecracker], with the corresponding verified runtimes entry:
+# legacy_runtime_id = "1.15.1-patch-v1"
+# Missing/mismatched runtimes fail before VM load; state is never converted.
 
 # Complete kernel command line passed to guest VMs. Editing it replaces the
 # shipped boot and DAMON reclaim settings; it does not append to them.
-boot_args = "console=ttyS0 reboot=k panic=1 pci=off mitigations=off init=/init damon_reclaim.enabled=Y damon_reclaim.min_age=60000000 damon_reclaim.quota_ms=100 damon_reclaim.quota_sz=1073741824 damon_reclaim.quota_reset_interval_ms=1000 damon_reclaim.wmarks_high=900 damon_reclaim.wmarks_mid=700 damon_reclaim.wmarks_low=200 damon_reclaim.skip_anon=Y damon_reclaim.wmarks_interval=5000000"
+boot_args = "console=ttyS0 reboot=k panic=1 pci=off mitigations=off init=/init page_reporting.page_reporting_order=6 damon_reclaim.enabled=Y damon_reclaim.min_age=100000 damon_reclaim.quota_ms=20 damon_reclaim.quota_sz=1073741824 damon_reclaim.quota_reset_interval_ms=500 damon_reclaim.wmarks_high=990 damon_reclaim.wmarks_mid=990 damon_reclaim.wmarks_low=200 damon_reclaim.skip_anon=Y damon_reclaim.wmarks_interval=1000000"
 
 # Prefix allowlist for cold-start request extraBootArgs. Empty means none.
 # allowed_extra_boot_args_prefixes = ["aenv-custom."]
@@ -229,6 +249,10 @@ minimum_free_bytes = 10737418240
 # state_dir = "$AENV_HOME/drives"
 
 [orchestrator]
+# Guest metrics collection interval in seconds. Set to 0 to disable collection.
+metrics_interval_secs = 15
+# Guest metrics in-memory retention period in seconds.
+metrics_retention_secs = 3600
 # Expired-sandbox eviction interval in milliseconds (1000 = 1 second).
 auto_evict_interval_ms = 1000
 # Default sandbox lifetime in seconds when a request omits it.
@@ -272,6 +296,23 @@ algorithm = "lz4"
 # Workers compressing 4 KiB blocks. One is sequential; higher values run in
 # parallel without changing the output layout.
 workers = 1
+
+# Optional for OSS and POSIX backends: record the guest's startup memory pages once per snapshot
+# at publish time (a short local re-resume on the capture node, ~10s budget),
+# store a tiny v4 page manifest, and prefetch the listed positions
+# concurrently on cold resume. Pages not yet prefetched fall back to the
+# normal on-demand path immediately. `consume_enabled` only gates resume-side
+# consumption so A/B runs can compare the same snapshot with/without it;
+# `consume_timeout_secs` bounds a manifest's queueing plus local or remote reads.
+# [snapshot.memory_startup_pack]
+# enabled = false
+# record_min_window_ms = 200
+# record_quiet_ms = 300
+# record_max_window_ms = 2000
+# record_budget_secs = 10
+# max_pack_bytes = 1073741824
+# consume_enabled = false
+# consume_timeout_secs = 30
 
 # POSIX storage defaults under AENV_HOME. Set this for a shared or independent
 # snapshot filesystem.
@@ -318,6 +359,7 @@ runtime_upper_mode = "hybridLogStructured"
 allow_shrink = false
 # Cold-start resize timeout in seconds; must be positive (120 = 2 minutes).
 resize_timeout_secs = 120
+remote_io_workers = 4
 # Enable layer-level background download for remote rootfs layers.
 download_enable = false
 # P2P descriptor lookup timeout in milliseconds; timeout is a cacheable miss.

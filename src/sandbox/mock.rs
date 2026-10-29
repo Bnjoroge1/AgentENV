@@ -17,13 +17,13 @@ use async_trait::async_trait;
 use tokio::time::sleep;
 
 use super::backend::{
-    CapturedSandboxSnapshot, PausedSandboxState, RuntimeArtifactSet, SandboxBackend,
-    SandboxBackendFactory, SandboxCaptureResult, SandboxForkResult, SandboxForkSpec,
-    SandboxRuntimeInfo,
+    CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend, SandboxBackendFactory,
+    SandboxCaptureResult, SandboxForkResult, SandboxForkSpec, SandboxRuntimeInfo,
 };
 use super::{FreshSandboxBuildSpec, SandboxCaptureError, SandboxLaunchConfig};
 use crate::sandbox::CustomExtensionParams;
 use crate::snapshot::RunnableSnapshot;
+use crate::types::RuntimeArtifactSet;
 
 #[derive(Debug)]
 pub struct MockSnapshot;
@@ -44,13 +44,7 @@ impl PausedSandboxState for MockSnapshot {
 /// exercises the real repository rather than failing on a type mismatch.
 #[derive(Debug)]
 pub struct MockCapturedSnapshot {
-    inner: crate::sandbox::firecracker::FirecrackerCapturedSnapshot,
-}
-
-impl MockCapturedSnapshot {
-    pub fn manifest(&self) -> &crate::sandbox::firecracker::FirecrackerSnapshotManifest {
-        self.inner.manifest()
-    }
+    _root: Arc<crate::sandbox::firecracker::config::PersistentSnapshotRootGuard>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -66,6 +60,7 @@ pub enum MockOperation {
     Pause,
     Resume,
     Snapshot,
+    CaptureToDir,
     SnapshotVolumes,
     ThawVolumes,
     Fork,
@@ -82,12 +77,12 @@ pub enum MockOperation {
 /// process-lifetime, so the guard is kept alive here instead of dropping with
 /// the first capture.
 fn mock_snapshot_artifacts() -> Result<(
-    crate::sandbox::firecracker::FirecrackerSnapshotManifest,
+    crate::snapshot::SandboxSnapshotManifest,
     Arc<crate::sandbox::firecracker::config::PersistentSnapshotRootGuard>,
 )> {
     static ARTIFACTS: std::sync::OnceLock<
         Option<(
-            crate::sandbox::firecracker::FirecrackerSnapshotManifest,
+            crate::snapshot::SandboxSnapshotManifest,
             Arc<crate::sandbox::firecracker::config::PersistentSnapshotRootGuard>,
         )>,
     > = std::sync::OnceLock::new();
@@ -303,6 +298,7 @@ pub struct MockBehavior {
     actions: Mutex<HashMap<MockOperation, VecDeque<MockAction>>>,
     on_operation: Mutex<HashMap<MockOperation, Arc<dyn Fn() + Send + Sync>>>,
     runtime_info: Mutex<SandboxRuntimeInfo>,
+    envd: Mutex<Option<Arc<dyn super::EnvdApi>>>,
     source_config_paths: Mutex<Vec<std::path::PathBuf>>,
     stop_calls: AtomicUsize,
     update_network_calls: AtomicUsize,
@@ -311,6 +307,10 @@ pub struct MockBehavior {
 }
 
 impl MockBehavior {
+    pub fn set_envd(&self, envd: Arc<dyn super::EnvdApi>) {
+        *self.envd.lock().unwrap() = Some(envd);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -510,6 +510,10 @@ impl MockSandboxBackend {
 
 #[async_trait]
 impl SandboxBackend for MockSandboxBackend {
+    fn envd(&self) -> Option<Arc<dyn super::EnvdApi>> {
+        self.behavior.envd.lock().unwrap().clone()
+    }
+
     async fn start(&mut self) -> Result<()> {
         self.behavior.apply_async(MockOperation::Start).await
     }
@@ -552,17 +556,27 @@ impl SandboxBackend for MockSandboxBackend {
         self.behavior
             .apply_capture_result(MockOperation::Snapshot)
             .await?;
-        // Publish a real Firecracker-shaped captured snapshot so the
-        // orchestrator's `publish_captured` exercises the durable repository
-        // instead of bailing on a backend-typed downcast.
         let (manifest, guard) =
             mock_snapshot_artifacts().map_err(SandboxCaptureError::recoverable)?;
-        Ok(CapturedSandboxSnapshot::new(MockCapturedSnapshot {
-            inner: crate::sandbox::firecracker::FirecrackerCapturedSnapshot::new(
-                manifest.clone(),
-                Arc::clone(&guard),
-            ),
-        }))
+        Ok(CapturedSandboxSnapshot::new(
+            manifest,
+            MockCapturedSnapshot { _root: guard },
+        ))
+    }
+
+    async fn capture_to_dir(
+        &mut self,
+        at: &std::path::Path,
+    ) -> SandboxCaptureResult<(
+        crate::sandbox::SandboxSnapshotManifest,
+        Option<Box<dyn std::any::Any + Send>>,
+    )> {
+        self.behavior
+            .apply_capture_result(MockOperation::CaptureToDir)
+            .await?;
+        let (_, _, manifest) = crate::snapshot::mock::write_mock_built_artifacts(at)
+            .map_err(SandboxCaptureError::recoverable)?;
+        Ok((manifest, None))
     }
 
     async fn snapshot_volumes(&mut self) -> SandboxCaptureResult<()> {

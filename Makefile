@@ -1,6 +1,11 @@
 SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DELETE_ON_ERROR:
+# Keep command-line overrides such as PROFILE=debug out of the MAKEFLAGS that
+# recipes inherit. Build scripts like tikv-jemalloc-sys append cargo's
+# jobserver flags after them, and GNU Make 4.4 then treats `-j` as a target.
+# Overrides still reach recipes through the environment.
+MAKEOVERRIDES :=
 
 # Tools
 CARGO ?= cargo
@@ -177,6 +182,14 @@ test-ublk:
 test-drive-e2e:
 	$(if $(DRIVE_E2E_BUILD_DIR),,$(MAKE) build-server build-aenv build-ublk PROFILE=debug)
 	bash $(TEST_SCRIPTS_DIR)/managed-drive-e2e/scripts/ci-run.sh
+
+.PHONY: test-runtime-coexistence
+test-runtime-coexistence:
+	$(if $(AENV_TEST_BUILD_DIR),,$(CARGO) build $(CARGO_PROFILE_FLAG) -p agentenv -p aenv -p uvm-ublk -p uvm-ublk-daemon --bins)
+	AENV_TEST_BUILD_DIR="$(if $(AENV_TEST_BUILD_DIR),$(AENV_TEST_BUILD_DIR),$(TARGET_PROFILE_DIR))" \
+	AENV_TEST_DEPS_PATH="$(AENV_TEST_DEPS_PATH)" AENV_TEST_STATE_DIR="$(AENV_TEST_STATE_DIR)" \
+	$(CAPABILITY_TEST_ENV) bash scripts/run-with-capabilities.sh \
+		bash $(TEST_SCRIPTS_DIR)/firecracker-runtime-coexistence.sh
 
 bench:
 	$(MAKE) install-ublk PROFILE=release

@@ -183,7 +183,7 @@ async fn main() -> anyhow::Result<()> {
     let template_builder = Arc::new(TemplateBuilder::with_cpu_config(Arc::clone(
         &cluster_cpu_arc,
     )));
-    let image_resolver = Arc::new(ImageResolver::new(config));
+    let image_resolver = ImageResolver::new(config).with_repository(snapshot_manager.repository());
     let volume_manager = Arc::new(
         VolumeManager::open_with_repository_and_limits(
             config.home_path.join("volumes/catalog"),
@@ -265,7 +265,7 @@ async fn main() -> anyhow::Result<()> {
                 custom_extension_params: None,
             };
             snapshot_manager
-                .publish(metadata, manifest)
+                .publish(metadata, manifest, None)
                 .await
                 .context("publish mock template snapshot")?;
             info!(target: "agentenv", alias = "bench-mock", "mock template seeded");
@@ -304,7 +304,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&orchestrator),
         snapshot_manager,
         template_builder,
-        image_resolver,
+        Arc::new(image_resolver),
         volume_manager,
         observability,
         config.sandbox_proxy.domains.clone(),
@@ -345,6 +345,12 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_cleanup = tokio::spawn(async move {
         if let Ok(()) = shutdown_rx.await {
+            // Stop new startup-manifest continuations, then drain the
+            // in-flight ones (bounded): their manifests still land instead
+            // of being canceled, while this shutdown cannot hang on
+            // dying-daemon RPC timeouts.
+            agentenv::snapshot::drain_startup_manifest_tasks(std::time::Duration::from_secs(15))
+                .await;
             build_cleanup.abort();
             let _ = build_cleanup.await;
             if let Some(mut handle) = reporter.take() {

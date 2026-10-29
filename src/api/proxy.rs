@@ -37,11 +37,11 @@ use tracing::{debug, info, trace, warn};
 use crate::{
     api::{impls::auth::TRAFFIC_ACCESS_TOKEN_HEADER, ApiImpl},
     cfg::ConfigManager,
-    observability::prometheus::HttpRouteSource,
     orchestrator::{
         NewTimeout, OrchestratorError, ProxyLookupResult, ProxyTarget, SandboxMetadata,
         SandboxState,
     },
+    prometheus::HttpRouteSource,
     types::SandboxId,
 };
 
@@ -96,9 +96,14 @@ const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
-const PROXY_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_millis(100);
+const PROXY_HTTP_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_millis(100);
 #[cfg(not(test))]
-const PROXY_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const PROXY_HTTP_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[cfg(test)]
+const PROXY_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+const PROXY_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 const PROXY_REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -476,7 +481,7 @@ async fn proxy_http_request(
                 method = %upstream_method,
                 upstream = %upstream_uri_for_log,
                 request_body_idle_timeout_ms = PROXY_REQUEST_BODY_IDLE_TIMEOUT.as_millis(),
-                response_header_timeout_ms = PROXY_RESPONSE_HEADER_TIMEOUT.as_millis(),
+                response_header_timeout_ms = PROXY_HTTP_RESPONSE_HEADER_TIMEOUT.as_millis(),
                 "timed out waiting for upstream response headers or request body progress"
             );
             return StatusCode::GATEWAY_TIMEOUT.into_response();
@@ -552,7 +557,7 @@ where
                     timer.as_mut().reset(tokio::time::Instant::now() + PROXY_REQUEST_BODY_IDLE_TIMEOUT);
                 } else {
                     activity_open = false;
-                    timer.as_mut().reset(tokio::time::Instant::now() + PROXY_RESPONSE_HEADER_TIMEOUT);
+                    timer.as_mut().reset(tokio::time::Instant::now() + PROXY_HTTP_RESPONSE_HEADER_TIMEOUT);
                 }
             }
         }
@@ -631,7 +636,7 @@ async fn proxy_websocket_request(
     );
 
     let (upstream_websocket, upstream_response) = match timeout(
-        PROXY_RESPONSE_HEADER_TIMEOUT,
+        PROXY_WEBSOCKET_HANDSHAKE_TIMEOUT,
         connect_async(upstream_request),
     )
     .await
@@ -650,7 +655,7 @@ async fn proxy_websocket_request(
         Err(_) => {
             warn!(
                 sandbox_id = %sandbox_id,
-                timeout_ms = PROXY_RESPONSE_HEADER_TIMEOUT.as_millis(),
+                timeout_ms = PROXY_WEBSOCKET_HANDSHAKE_TIMEOUT.as_millis(),
                 "timed out waiting for upstream websocket handshake"
             );
             return StatusCode::GATEWAY_TIMEOUT.into_response();
@@ -1726,7 +1731,8 @@ mod tests {
         .unwrap();
         let snapshot_manager = Arc::new(mock_snapshot_manager());
         let template_builder = Arc::new(TemplateBuilder::new());
-        let image_resolver = Arc::new(ImageResolver::new(&AppConfig::default()));
+        let image_resolver = ImageResolver::new(&AppConfig::default())
+            .with_repository(snapshot_manager.repository());
         let volume_manager = Arc::new(
             crate::volume::VolumeManager::open_with_repository(
                 root.path().join("volumes/catalog.json"),
@@ -1739,7 +1745,7 @@ mod tests {
             orchestrator,
             snapshot_manager,
             template_builder,
-            image_resolver,
+            Arc::new(image_resolver),
             volume_manager,
             None,
             domains,
@@ -1991,6 +1997,130 @@ mod tests {
 
         assert!(is_send_request_failure_text(&SendRequestError));
         assert!(!is_send_request_failure_text(&"client error (Connect)"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_logs_http_contract_validates_auth_and_query() {
+        let api = build_api().await;
+        let app = server::new(api.clone());
+        let id = SandboxId::new();
+        let path = format!("/v2/sandboxes/{id}/logs");
+        let auth = [(API_KEY_HEADER, TEST_API_KEY)];
+        assert_eq!(get_status(&app, &path, &[]).await, StatusCode::UNAUTHORIZED);
+        for suffix in [
+            "?limit=-1",
+            "?limit=1001",
+            "?cursor=-1",
+            "?cursor=9223372036854775808",
+            "?direction=sideways",
+            "?level=fatal",
+            &format!("?search={}", "x".repeat(257)),
+        ] {
+            assert_eq!(
+                get_status(&app, &format!("{path}{suffix}"), &auth).await,
+                StatusCode::BAD_REQUEST,
+                "{suffix}"
+            );
+        }
+        for suffix in [
+            "",
+            "?limit=0",
+            "?limit=1000",
+            "?cursor=9223372036854775807",
+            "?direction=forward&level=warn&search=Hello",
+        ] {
+            assert_eq!(
+                get_status(&app, &format!("{path}{suffix}"), &auth).await,
+                StatusCode::NOT_FOUND,
+                "{suffix}"
+            );
+        }
+        api.orchestrator()
+            .set_proxy_target_for_test(
+                id,
+                ProxyTarget::new(Ipv4Addr::LOCALHOST),
+                crate::orchestrator::SandboxState::Paused,
+            )
+            .await;
+        for suffix in ["", "?limit=0"] {
+            assert_eq!(
+                get_status(&app, &format!("{path}{suffix}"), &auth).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "paused sandboxes cannot serve guest logs"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_metrics_http_contract_auth_csv_and_time_validation() {
+        let app = server::new(build_api().await);
+        let a = SandboxId::new();
+        let b = SandboxId::new();
+        let auth = [(API_KEY_HEADER, TEST_API_KEY)];
+        for (uri, expected) in [
+            (
+                format!("/sandboxes/metrics?sandbox_ids={a},{b}"),
+                StatusCode::OK,
+            ),
+            ("/sandboxes/metrics".into(), StatusCode::BAD_REQUEST),
+            (
+                "/sandboxes/metrics?sandbox_ids=".into(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/sandboxes/metrics?sandbox_ids=not-a-uuid".into(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("/sandboxes/metrics?sandbox_ids={a},not-a-uuid"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("/sandboxes/metrics?sandbox_ids={a},{a}"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("/sandboxes/metrics?sandbox_ids={a}&sandbox_ids={b}"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (format!("/sandboxes/{a}/metrics"), StatusCode::NOT_FOUND),
+            (
+                format!("/sandboxes/{a}/metrics?start=-1"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("/sandboxes/{a}/metrics?start=2&end=1"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("/sandboxes/{a}/metrics?end=18446744073709551615"),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            assert_eq!(get_status(&app, &uri, &auth).await, expected, "{uri}");
+        }
+        assert_eq!(
+            get_status(&app, &format!("/sandboxes/{a}/metrics"), &[]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get_status(&app, &format!("/sandboxes/metrics?sandbox_ids={a}"), &[]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let response = control_plane_request(
+            &app,
+            Method::GET,
+            format!("/sandboxes/metrics?sandbox_ids={a},{b}"),
+            Body::empty(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"sandboxes": {}})
+        );
     }
 
     #[tokio::test]

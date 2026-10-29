@@ -22,10 +22,12 @@
 - [Kubernetes (Multi-Node)](./deployment/kubernetes.md)
 - [Manual Compile (Single Node)](./deployment/manual-compile.md)
 - [PVM Deployment (When KVM Is Unavailable)](./deployment/pvm.md)
+- [Upgrading Firecracker Runtimes](./deployment/firecracker-upgrades.md)
 
 # Use Cases
 
 - [Run Python Code](./use-cases/python.md)
+- [Run Codex in AgentENV](./use-cases/codex.md)
 - [Train Terminal-Bench-2 with Miles](./use-cases/miles.md)
 
 # Core Concepts
@@ -73,7 +75,8 @@
 
 # Configuration
 
-- [Configuration Reference](./configuration/reference.md)
+- [Gateway and Scheduler Configuration](./configuration/control-plane-config.md)
+- [Runtime Node Configuration](./configuration/reference.md)
 - [Environment Variables](./configuration/env-vars.md)
 
 ---

@@ -33,6 +33,22 @@ struct SetupDependencyManifest {
 #[derive(Debug, Deserialize)]
 struct ManifestDownload {
     version: String,
+    /// SHA-256 of the executable installed from this release, per architecture.
+    #[serde(default)]
+    executable_sha256: std::collections::HashMap<String, String>,
+}
+
+impl ManifestDownload {
+    fn executable_sha256_for(&self, arch: &str) -> Result<String> {
+        let pinned = self.executable_sha256.get(arch).with_context(|| {
+            format!(
+                "bundled dependency '{}' has no executable_sha256 for architecture {arch}",
+                self.version
+            )
+        })?;
+        normalize_firecracker_sha256(pinned)
+            .with_context(|| format!("bundled executable_sha256 for '{}' on {arch}", self.version))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +80,117 @@ impl SetupDependencyManifest {
                 .expect("bundled setup dependency manifest is valid")
         });
         &MANIFEST
+    }
+}
+
+/// Build keys name immutable runtimes and become path components, so they are
+/// restricted to ASCII letters, digits, `.`, `_`, and `-`.
+pub(crate) fn validate_firecracker_build_id(build_id: &str) -> Result<()> {
+    let safe = !build_id.is_empty()
+        && build_id.len() <= 128
+        && build_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        && build_id != "."
+        && build_id != "..";
+    if !safe {
+        bail!(
+            "invalid Firecracker build key '{build_id}': use 1-128 ASCII letters, digits, '.', '_', or '-', and not '.' or '..'"
+        );
+    }
+    Ok(())
+}
+
+/// Digests are SHA-256 hex of the executable bytes. Surrounding space and case
+/// are normalized; anything else is rejected.
+pub(crate) fn normalize_firecracker_sha256(value: &str) -> Result<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid Firecracker executable SHA-256: expected 64 hexadecimal digits");
+    }
+    Ok(normalized)
+}
+
+/// A registry entry for the default build must name the same executable.
+fn ensure_same_executable(build_id: &str, registered: &Path, default: &Path) -> Result<()> {
+    if registered.components().eq(default.components()) {
+        return Ok(());
+    }
+    bail!(
+        "firecracker.runtimes.{build_id}.binary_path {} conflicts with the default executable {}; the registry entry for the default build must name the same file",
+        registered.display(),
+        default.display()
+    );
+}
+
+impl AppConfig {
+    /// The bundled Firecracker release for this node's virtualization mode.
+    pub(crate) fn bundled_firecracker_version(&self) -> &str {
+        &self.manifest_firecracker().version
+    }
+
+    /// The bundled release's executable digest for this architecture.
+    pub(crate) fn bundled_firecracker_executable_sha256(&self) -> Result<String> {
+        self.manifest_firecracker()
+            .executable_sha256_for(std::env::consts::ARCH)
+    }
+
+    /// Canonical build keys and registry digests, so later comparisons are exact.
+    fn normalize_firecracker_runtimes(&mut self) -> Result<()> {
+        if let Some(build_id) = self.firecracker.runtime_id.as_deref() {
+            validate_firecracker_build_id(build_id).context("firecracker.runtime_id")?;
+        }
+        if let Some(build_id) = self.firecracker.legacy_runtime_id.as_deref() {
+            validate_firecracker_build_id(build_id).context("firecracker.legacy_runtime_id")?;
+        }
+        if let Some(runtimes) = self.firecracker.runtimes.as_mut() {
+            for (build_id, runtime) in runtimes.iter_mut() {
+                validate_firecracker_build_id(build_id)
+                    .with_context(|| format!("firecracker.runtimes key '{build_id}'"))?;
+                runtime.sha256 = normalize_firecracker_sha256(&runtime.sha256)
+                    .with_context(|| format!("firecracker.runtimes.{build_id}.sha256"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Startup checks for the Firecracker build settings. A custom executable
+    /// needs a registry entry for its build key, and so does a managed default
+    /// that is not the bundled release. Either entry must name the same file.
+    fn validate_firecracker_runtimes(&self) -> Result<()> {
+        let firecracker = &self.firecracker;
+        let default_path = self.resolved_firecracker_binary_path();
+        let entries = firecracker.runtimes.as_ref();
+        if firecracker.binary_path.is_some() {
+            let build_id = firecracker
+                .runtime_id
+                .as_deref()
+                .context("firecracker.binary_path requires firecracker.runtime_id")?;
+            let entry = entries
+                .and_then(|entries| entries.get(build_id))
+                .with_context(|| {
+                    format!(
+                        "firecracker.binary_path requires firecracker.runtimes.{build_id} with the executable's sha256"
+                    )
+                })?;
+            return ensure_same_executable(build_id, &entry.binary_path, &default_path);
+        }
+        let bundled = self.bundled_firecracker_version();
+        let install = firecracker.version.as_deref().unwrap_or(bundled);
+        if let Some(build_id) = firecracker.runtime_id.as_deref() {
+            if build_id != install {
+                bail!(
+                    "firecracker.runtime_id '{build_id}' must match the managed install version '{install}' unless firecracker.binary_path is set"
+                );
+            }
+        }
+        match entries.and_then(|entries| entries.get(install)) {
+            Some(entry) => ensure_same_executable(install, &entry.binary_path, &default_path),
+            None if install == bundled => Ok(()),
+            None => bail!(
+                "managed Firecracker {install} needs firecracker.runtimes.{install} with binary_path and sha256"
+            ),
+        }
     }
 }
 
@@ -164,6 +291,12 @@ pub struct PosixFsBackendConfig {
 #[derive(Debug, Clone, Config)]
 pub struct FirecrackerConfig {
     pub binary_path: Option<PathBuf>,
+    /// Immutable build key; required for a custom binary_path.
+    pub runtime_id: Option<String>,
+    /// Administrator-trusted, side-by-side runtimes indexed by immutable build key.
+    pub runtimes: Option<std::collections::HashMap<String, FirecrackerRuntimeConfig>>,
+    /// Explicit provenance for snapshots created before runtime identity was recorded.
+    pub legacy_runtime_id: Option<String>,
     pub boot_args: Option<String>,
     pub allowed_extra_boot_args_prefixes: Option<Vec<String>>,
     #[config(default = 3u64)]
@@ -185,6 +318,12 @@ pub struct FirecrackerConfig {
     /// When set (non-empty), enables stdout/stderr capture and Firecracker logging
     /// to `firecracker.log` in the same directory. Unset/empty disables all three.
     pub log_level: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FirecrackerRuntimeConfig {
+    pub binary_path: PathBuf,
+    pub sha256: String,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -295,6 +434,9 @@ impl std::fmt::Debug for SandboxConfig {
             .finish()
     }
 }
+
+/// Firecracker exposes /dev/vdc through /dev/vdz for extra drives.
+pub const MAX_VOLUME_MOUNTS: usize = 24;
 
 #[derive(Debug, Config, Clone)]
 pub struct VolumeConfig {
@@ -425,6 +567,8 @@ pub struct SnapshotConfig {
     pub image_publish: SnapshotImagePublishConfig,
     #[config(nested)]
     pub publish_compression: SnapshotPublishCompressionConfig,
+    #[config(nested)]
+    pub memory_startup_pack: SnapshotStartupPackConfig,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -460,6 +604,44 @@ pub struct SnapshotPublishCompressionConfig {
 pub enum OssAddressingStyle {
     Path,
     Virtual,
+}
+
+/// Publish-time startup memory manifest (OSS backend only). Records the
+/// pages touched during a short local re-resume at capture, uploads a tiny
+/// v3 page manifest in first-touch order, and prefetches the listed
+/// positions concurrently on cold resume. Pages not yet prefetched fall back
+/// to the normal OverlayBD demand path immediately.
+#[derive(Debug, Config, Clone)]
+pub struct SnapshotStartupPackConfig {
+    #[config(default = false)]
+    pub enabled: bool,
+    /// Minimum observation window after the recording device's first read.
+    #[config(default = 200u64)]
+    pub record_min_window_ms: u64,
+    /// Stop recording when no new page AND no in-flight read persists for
+    /// this long (in-flight reads never count as quiet).
+    #[config(default = 300u64)]
+    pub record_quiet_ms: u64,
+    /// Hard cap of the recording window.
+    #[config(default = 2000u64)]
+    pub record_max_window_ms: u64,
+    /// Best-effort budget for prepare + record + package; aborts the pack
+    /// (not the publish) when exceeded. Cleanup is NOT bounded by this.
+    #[config(default = 10u64)]
+    pub record_budget_secs: u64,
+    /// Per-pack page-data cap (hard truncation in the pack writer).
+    #[config(default = 1073741824u64)]
+    pub max_pack_bytes: u64,
+    /// Consume startup manifests at resume time (A/B switch, independent of
+    /// recording): register the manifest's layers with the shared layer cache
+    /// and prefetch their listed blocks. Legacy v1/v2 records and missing
+    /// descriptors always fall back to plain on-demand resume.
+    #[config(default = false)]
+    pub consume_enabled: bool,
+    /// Hard bound on a manifest's queueing plus download time; an overdue
+    /// manifest fails and resume proceeds on-demand.
+    #[config(default = 30u64)]
+    pub consume_timeout_secs: u64,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -527,6 +709,11 @@ pub struct UblkOverlaybdTomlConfig {
     /// Timeout for the OverlayBD resize tool. Default: `120`.
     #[config(default = 120u64)]
     pub resize_timeout_secs: u64,
+    /// Worker threads of the overlaybd runtime's dedicated remote-I/O
+    /// runtime (OSS/registry downloads); written as `remoteIoWorkers` into
+    /// generated overlaybd global configs. Default: `4`.
+    #[config(default = 4u64)]
+    pub remote_io_workers: u64,
     /// Enable overlaybd layer-level background download. Default: `false`.
     #[config(default = false)]
     pub download_enable: bool,
@@ -658,6 +845,11 @@ pub struct NodeIdentityConfig {
 
 #[derive(Debug, Config, Clone)]
 pub struct OrchestratorConfig {
+    #[config(default = 15u64)]
+    pub metrics_interval_secs: u64,
+    #[config(default = 3600u64)]
+    pub metrics_retention_secs: u64,
+
     #[config(default = 1000u64)]
     pub auto_evict_interval_ms: u64,
     #[config(default = 15u64)]
@@ -688,12 +880,19 @@ pub struct CustomExtensionConfig {
     pub timeout_ms: u64,
 }
 
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum P2pTransportKind {
+    Disabled,
+    Iroh,
+}
+
 #[derive(Debug, Config, Clone)]
 pub struct P2pConfig {
     #[config(default = false)]
     pub enabled: bool,
     #[config(default = "iroh")]
-    pub transport: crate::p2p::P2pTransportKind,
+    pub transport: P2pTransportKind,
     #[config(default = "$AENV_HOME/p2p/store")]
     pub store_dir: PathBuf,
     #[config(default = "0.0.0.0:0")]
@@ -779,6 +978,18 @@ impl AppConfig {
                 .join(version)
                 .join("firecracker")
         })
+    }
+
+    pub(crate) fn resolved_firecracker_runtime_id(&self) -> Result<&str> {
+        if self.firecracker.binary_path.is_some() && self.firecracker.runtime_id.is_none() {
+            bail!("firecracker.binary_path requires an immutable firecracker.runtime_id");
+        }
+        Ok(self.firecracker.runtime_id.as_deref().unwrap_or_else(|| {
+            self.firecracker
+                .version
+                .as_deref()
+                .unwrap_or(&self.manifest_firecracker().version)
+        }))
     }
 
     pub fn resolved_kernel_image_path(&self) -> PathBuf {
@@ -940,6 +1151,7 @@ impl AppConfig {
         self.deps_path = resolve_path(&self.home_path, config_dir, &self.deps_path);
 
         self.normalize_dependency_override_paths(config_dir);
+        self.normalize_firecracker_runtimes()?;
         resolve_optional_config_path_or(
             &mut self.firecracker.work_dir,
             &self.home_path,
@@ -1024,6 +1236,11 @@ impl AppConfig {
         if let Some(binary_path) = self.firecracker.binary_path.as_mut() {
             *binary_path = resolve_path(&home_path, config_dir, binary_path);
         }
+        if let Some(runtimes) = self.firecracker.runtimes.as_mut() {
+            for runtime in runtimes.values_mut() {
+                runtime.binary_path = resolve_path(&home_path, config_dir, &runtime.binary_path);
+            }
+        }
 
         if let Some(image_path) = self.kernel.image_path.as_mut() {
             *image_path = resolve_path(&home_path, config_dir, image_path);
@@ -1036,12 +1253,16 @@ impl AppConfig {
 
     fn validate(&self) -> Result<()> {
         self.validate_pool_config()?;
+        self.validate_firecracker_runtimes()?;
         self.image.cache.gc.validate()?;
         NetworkConfig::validate(&self.network)?;
         if self.ublk.overlaybd.resize_timeout_secs == 0 {
             bail!("invalid ublk.overlaybd config: resize_timeout_secs must be > 0");
         }
         self.validate_memory_snapshot_options()?;
+        if self.ublk.overlaybd.remote_io_workers == 0 {
+            bail!("invalid ublk.overlaybd config: remote_io_workers must be > 0");
+        }
         self.validate_memory_snapshot_background_download()?;
         self.validate_overlaybd_global_config_paths()?;
         self.validate_disk_rate_limit()?;
@@ -1130,12 +1351,10 @@ impl AppConfig {
                 u64::MAX / (1024 * 1024)
             );
         }
-        if self.volume.max_volume_count == 0
-            || self.volume.max_volume_count > crate::volume::MAX_VOLUME_MOUNTS
-        {
+        if self.volume.max_volume_count == 0 || self.volume.max_volume_count > MAX_VOLUME_MOUNTS {
             bail!(
                 "volume.max_volume_count must be between 1 and {}",
-                crate::volume::MAX_VOLUME_MOUNTS
+                MAX_VOLUME_MOUNTS
             );
         }
         Ok(())
@@ -1542,6 +1761,7 @@ impl SandboxProxyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use tempfile::tempdir;
 
     #[test]
@@ -1549,6 +1769,135 @@ mod tests {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
         ConfigManager::new_from_path(&workspace.join("config/default.toml"))?;
         Ok(())
+    }
+
+    /// Dotted paths of every leaf key in the configuration schema.
+    fn config_keys(meta: &confique::meta::Meta, prefix: &str, keys: &mut BTreeSet<String>) {
+        for field in meta.fields {
+            let path = if prefix.is_empty() {
+                field.name.to_string()
+            } else {
+                format!("{prefix}.{}", field.name)
+            };
+            match field.kind {
+                confique::meta::FieldKind::Leaf { .. } => {
+                    keys.insert(path);
+                }
+                confique::meta::FieldKind::Nested { meta } => config_keys(meta, &path, keys),
+            }
+        }
+    }
+
+    /// Keys in the reference's tables. A `` ## `[section]` `` heading sets the
+    /// table prefix, `## Global Settings` selects top-level keys, and any
+    /// other `##` heading ends the current section. A row may name a
+    /// subsection in its first column, as in `` | `[pool.block]` | `enabled` | ``.
+    fn documented_config_keys(reference: &str) -> BTreeSet<String> {
+        // Documents config/deps_manifest.toml, not the runtime configuration.
+        const OTHER_FILE_SECTIONS: &[&str] = &["protoc"];
+
+        let mut keys = BTreeSet::new();
+        let mut section = None;
+        for line in reference.lines() {
+            if let Some(heading) = line.strip_prefix("## ") {
+                section = match heading {
+                    "Global Settings" => Some(String::new()),
+                    _ => heading
+                        .strip_prefix("`[")
+                        .and_then(|rest| rest.strip_suffix("]`"))
+                        .filter(|name| !OTHER_FILE_SECTIONS.contains(name))
+                        .map(|name| format!("{name}.")),
+                };
+                continue;
+            }
+            let (Some(section), Some(row)) = (&section, line.strip_prefix("| `")) else {
+                continue;
+            };
+            let Some((first, rest)) = row.split_once("` |") else {
+                continue;
+            };
+            let key = match first.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                Some(subsection) => match rest.trim_start().strip_prefix('`') {
+                    Some(rest) => match rest.split_once('`') {
+                        Some((key, _)) => format!("{subsection}.{key}"),
+                        None => continue,
+                    },
+                    None => continue,
+                },
+                None => format!("{section}{first}"),
+            };
+            keys.insert(key);
+        }
+        keys
+    }
+
+    #[test]
+    fn configuration_reference_documents_every_key() {
+        let mut keys = BTreeSet::new();
+        config_keys(&AppConfig::META, "", &mut keys);
+        let documented =
+            documented_config_keys(include_str!("../docs/src/configuration/reference.md"));
+
+        // A leaf such as `backend.oss` deserializes a whole table that the
+        // schema cannot list, so its documented subkeys stand for it.
+        let within_leaf = |key: &String| {
+            keys.iter()
+                .any(|leaf| key.starts_with(leaf) && key[leaf.len()..].starts_with('.'))
+        };
+        let undocumented: Vec<_> = keys
+            .iter()
+            .filter(|key| {
+                !documented.contains(*key)
+                    && !documented.iter().any(|doc| {
+                        doc.starts_with(key.as_str()) && doc[key.len()..].starts_with('.')
+                    })
+            })
+            .collect();
+        let unknown: Vec<_> = documented
+            .iter()
+            .filter(|key| !keys.contains(*key) && !within_leaf(key))
+            .collect();
+        assert!(
+            undocumented.is_empty() && unknown.is_empty(),
+            "docs/src/configuration/reference.md is out of date\n\
+             missing keys: {undocumented:?}\n\
+             keys not in src/cfg.rs: {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn bundled_default_config_sets_only_known_keys() {
+        fn walk(
+            table: &toml::Table,
+            prefix: &str,
+            keys: &BTreeSet<String>,
+            unknown: &mut Vec<String>,
+        ) {
+            for (name, value) in table {
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                if keys.contains(&path) {
+                    continue;
+                }
+                match value {
+                    toml::Value::Table(table) => walk(table, &path, keys, unknown),
+                    _ => unknown.push(path),
+                }
+            }
+        }
+
+        let mut keys = BTreeSet::new();
+        config_keys(&AppConfig::META, "", &mut keys);
+        let bundled: toml::Table = toml::from_str(include_str!("../config/default.toml")).unwrap();
+        let mut unknown = Vec::new();
+        walk(&bundled, "", &keys, &mut unknown);
+        assert!(
+            unknown.is_empty(),
+            "config/default.toml sets keys that src/cfg.rs does not read: {unknown:?}"
+        );
     }
 
     #[test]
@@ -1798,7 +2147,7 @@ mod tests {
         assert!(error.to_string().contains("volume.max_size_mb"));
 
         let mut config = AppConfig::default();
-        config.volume.max_volume_count = crate::volume::MAX_VOLUME_MOUNTS + 1;
+        config.volume.max_volume_count = MAX_VOLUME_MOUNTS + 1;
         let error = config.validate().unwrap_err();
         assert!(error.to_string().contains("volume.max_volume_count"));
     }
