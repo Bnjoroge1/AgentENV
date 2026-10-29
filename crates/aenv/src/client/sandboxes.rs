@@ -22,16 +22,16 @@ fn volume_mounts_request(
     })
 }
 
-#[derive(Debug, Serialize)]
-pub struct SandboxAttachedDriveSource {
+#[derive(Debug, PartialEq, Serialize)]
+pub struct AttachedDriveSource {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "driveID")]
     pub drive_id: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct SandboxAttachedDrive {
+#[derive(Debug, PartialEq, Serialize)]
+pub struct AttachedDrive {
     #[serde(rename = "driveID")]
     pub drive_id: String,
     #[serde(skip_serializing_if = "Option::is_none", rename = "readOnly")]
@@ -42,19 +42,19 @@ pub struct SandboxAttachedDrive {
     pub sub_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "diskSizeMB")]
     pub disk_size_mb: Option<u32>,
-    pub source: SandboxAttachedDriveSource,
+    pub source: AttachedDriveSource,
 }
+
 #[derive(Debug, Serialize)]
-pub struct NewSandbox<'a> {
+pub struct NewSandboxV2<'a> {
     #[serde(rename = "templateID")]
     pub template_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
-    pub secure: bool,
     #[serde(skip_serializing_if = "Option::is_none", rename = "volumeMounts")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "attachedDrives")]
-    pub attached_drives: Option<Vec<SandboxAttachedDrive>>,
+    pub attached_drives: Option<Vec<AttachedDrive>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,7 +72,7 @@ pub struct NewColdSandbox<'a> {
     #[serde(skip_serializing_if = "Option::is_none", rename = "volumeMounts")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "attachedDrives")]
-    pub attached_drives: Option<Vec<SandboxAttachedDrive>>,
+    pub attached_drives: Option<Vec<AttachedDrive>>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +81,8 @@ pub struct Sandbox {
     pub sandbox_id: String,
     #[serde(default, rename = "envdAccessToken")]
     pub envd_access_token: Option<String>,
+    #[serde(default, rename = "trafficAccessToken")]
+    pub traffic_access_token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,16 +126,15 @@ impl Client {
         template_id: &str,
         timeout: Option<u32>,
         volume_mounts: Option<HashMap<String, String>>,
-        attached_drives: Option<Vec<SandboxAttachedDrive>>,
+        attached_drives: Option<Vec<AttachedDrive>>,
     ) -> Result<Sandbox> {
-        let body = NewSandbox {
+        let body = NewSandboxV2 {
             template_id,
             timeout,
-            secure: true,
             volume_mounts: volume_mounts_request(volume_mounts),
             attached_drives,
         };
-        let resp = handle_status(self.post("/sandboxes").send_json(&body))?;
+        let resp = handle_status(self.post("/v2/sandboxes").send_json(&body))?;
         let sandbox: Sandbox = resp.into_json()?;
         Ok(sandbox)
     }
@@ -147,7 +148,7 @@ impl Client {
         memory_mb: Option<u32>,
         disk_size_mb: Option<u32>,
         volume_mounts: Option<HashMap<String, String>>,
-        attached_drives: Option<Vec<SandboxAttachedDrive>>,
+        attached_drives: Option<Vec<AttachedDrive>>,
     ) -> Result<Sandbox> {
         let body = NewColdSandbox {
             image,
@@ -231,17 +232,13 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        NewColdSandbox, NewSandbox, RefreshSandbox, SandboxAttachedDrive,
-        SandboxAttachedDriveSource,
-    };
+    use super::{AttachedDrive, AttachedDriveSource, NewColdSandbox, NewSandboxV2, RefreshSandbox};
 
     #[test]
     fn new_sandbox_serializes_template_start() {
-        let body = NewSandbox {
+        let body = NewSandboxV2 {
             template_id: "base-template",
             timeout: Some(300),
-            secure: true,
             volume_mounts: None,
             attached_drives: None,
         };
@@ -249,9 +246,37 @@ mod tests {
         let value = serde_json::to_value(body).unwrap();
         assert_eq!(value["templateID"], "base-template");
         assert_eq!(value["timeout"], 300);
-        assert_eq!(value["secure"], true);
+        assert!(value.get("secure").is_none());
         assert!(value.get("cpuCount").is_none());
         assert!(value.get("memoryMB").is_none());
+        assert!(value.get("attachedDrives").is_none());
+    }
+
+    #[test]
+    fn new_sandbox_serializes_attached_drives() {
+        let body = NewSandboxV2 {
+            template_id: "base-template",
+            timeout: None,
+            volume_mounts: None,
+            attached_drives: Some(vec![AttachedDrive {
+                drive_id: "image_mnt_models".to_owned(),
+                read_only: Some(false),
+                mount_path: Some("/mnt/models".to_owned()),
+                sub_path: None,
+                disk_size_mb: None,
+                source: AttachedDriveSource {
+                    image: Some("aenv/models:v1".to_owned()),
+                    drive_id: None,
+                },
+            }]),
+        };
+
+        let value = serde_json::to_value(body).unwrap();
+        let drive = &value["attachedDrives"][0];
+        assert_eq!(drive["driveID"], "image_mnt_models");
+        assert_eq!(drive["readOnly"], false);
+        assert_eq!(drive["mountPath"], "/mnt/models");
+        assert_eq!(drive["source"]["image"], "aenv/models:v1");
     }
 
     #[test]
@@ -279,13 +304,13 @@ mod tests {
 
     #[test]
     fn managed_attachment_serializes_drive_id_source() {
-        let drive = SandboxAttachedDrive {
+        let drive = AttachedDrive {
             drive_id: "6f1c2f9e-6d7a-4c8d-9f4a-1b2c3d4e5f60".to_owned(),
             read_only: Some(true),
             mount_path: Some("/mnt/data".to_owned()),
             sub_path: Some("job".to_owned()),
             disk_size_mb: None,
-            source: SandboxAttachedDriveSource {
+            source: AttachedDriveSource {
                 image: None,
                 drive_id: Some("6f1c2f9e-6d7a-4c8d-9f4a-1b2c3d4e5f60".to_owned()),
             },
@@ -300,6 +325,48 @@ mod tests {
         assert!(value.get("hostPath").is_none());
         assert!(value.get("cacheType").is_none());
         assert!(value.get("diskSizeMB").is_none());
+    }
+
+    #[test]
+    fn new_sandbox_serializes_mixed_drive_sources() {
+        let body = NewSandboxV2 {
+            template_id: "base-template",
+            timeout: None,
+            volume_mounts: None,
+            attached_drives: Some(vec![
+                AttachedDrive {
+                    drive_id: "image_workspace".into(),
+                    read_only: Some(false),
+                    mount_path: Some("/workspace".into()),
+                    sub_path: None,
+                    disk_size_mb: None,
+                    source: AttachedDriveSource {
+                        image: Some("aenv/repo:main".into()),
+                        drive_id: None,
+                    },
+                },
+                AttachedDrive {
+                    drive_id: "00000000-0000-4000-8000-000000000001".into(),
+                    read_only: Some(false),
+                    mount_path: None,
+                    sub_path: None,
+                    disk_size_mb: None,
+                    source: AttachedDriveSource {
+                        image: None,
+                        drive_id: Some("00000000-0000-4000-8000-000000000001".into()),
+                    },
+                },
+            ]),
+        };
+        let value = serde_json::to_value(body).unwrap();
+        assert_eq!(
+            value["attachedDrives"][0]["source"]["image"],
+            "aenv/repo:main"
+        );
+        assert_eq!(
+            value["attachedDrives"][1]["source"]["driveID"],
+            "00000000-0000-4000-8000-000000000001"
+        );
     }
 
     #[test]

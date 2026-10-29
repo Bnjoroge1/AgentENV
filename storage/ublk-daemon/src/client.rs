@@ -9,7 +9,8 @@ use tokio::time::{Duration, Instant};
 use warm_pool::PoolConfig;
 
 use crate::protocol::{
-    recv_message, send_message, AccessMode, DaemonRequest, DaemonResponse, RestackSnapshotStats,
+    recv_message, send_message, AccessMode, DaemonRequest, DaemonResponse, PackRecordingState,
+    RestackSnapshotStats,
 };
 use overlaybd::config::UpperMode;
 
@@ -390,6 +391,99 @@ impl UblkDaemonClient {
         }
     }
 
+    /// Arm a startup-pack first-touch recorder on `dev_id`. When the
+    /// recording window ends the daemon packages the recorded pages into
+    /// `output` and reports the result through [`Self::pack_recording_status`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_pack_recording(
+        &self,
+        dev_id: u32,
+        output: &Path,
+        max_pages: u32,
+        min_window_ms: u64,
+        quiet_ms: u64,
+        max_window_ms: u64,
+    ) -> Result<()> {
+        let request = DaemonRequest::StartPackRecording {
+            dev_id,
+            output: output.to_path_buf(),
+            max_pages,
+            min_window_ms,
+            quiet_ms,
+            max_window_ms,
+        };
+        match self.call(request, DEFAULT_TIMEOUT).await? {
+            DaemonResponse::Ok => Ok(()),
+            DaemonResponse::InvalidRequest { message } => {
+                bail!("daemon: start pack recording rejected: {message}")
+            }
+            DaemonResponse::Error { message } => {
+                bail!("daemon: start pack recording failed: {message}")
+            }
+            other => bail!("daemon: unexpected response for start pack recording: {other:?}"),
+        }
+    }
+
+    /// Poll the state of the pack recording running on `dev_id`.
+    pub async fn pack_recording_status(&self, dev_id: u32) -> Result<PackRecordingState> {
+        let request = DaemonRequest::PackRecordingStatus { dev_id };
+        match self.call(request, DEFAULT_TIMEOUT).await? {
+            DaemonResponse::PackRecording { state } => Ok(state),
+            DaemonResponse::InvalidRequest { message } => {
+                bail!("daemon: pack recording status rejected: {message}")
+            }
+            DaemonResponse::Error { message } => {
+                bail!("daemon: pack recording status failed: {message}")
+            }
+            other => bail!("daemon: unexpected response for pack recording status: {other:?}"),
+        }
+    }
+
+    /// Abort the pack recording on `dev_id` (idempotent): detach the
+    /// recorder, stop the window task, and remove any partial pack output.
+    pub async fn abort_pack_recording(&self, dev_id: u32) -> Result<()> {
+        let request = DaemonRequest::AbortPackRecording { dev_id };
+        match self.call(request, DEFAULT_TIMEOUT).await? {
+            DaemonResponse::Ok => Ok(()),
+            DaemonResponse::Error { message } => {
+                bail!("daemon: abort pack recording failed: {message}")
+            }
+            other => bail!("daemon: unexpected response for abort pack recording: {other:?}"),
+        }
+    }
+
+    /// Best-effort: register a startup pack prefetch for the memory image at
+    /// `image_config`. The daemon deduplicates by pack identity and always
+    /// answers `Ok`; failures are logged daemon-side only.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prefetch_startup_pack(
+        &self,
+        image_config: &Path,
+        global_config: &Path,
+        url: &str,
+        pack_size: u64,
+        index_sha256: &str,
+        mem_virtual_size: u64,
+        timeout_secs: u64,
+    ) -> Result<()> {
+        let request = DaemonRequest::PrefetchStartupPack {
+            image_config: image_config.to_path_buf(),
+            global_config: global_config.to_path_buf(),
+            url: url.to_string(),
+            pack_size,
+            index_sha256: index_sha256.to_string(),
+            mem_virtual_size,
+            timeout_secs,
+        };
+        match self.call(request, DEFAULT_TIMEOUT).await? {
+            DaemonResponse::Ok => Ok(()),
+            DaemonResponse::Error { message } => {
+                bail!("daemon: prefetch startup pack failed: {message}")
+            }
+            other => bail!("daemon: unexpected response for prefetch startup pack: {other:?}"),
+        }
+    }
+
     /// Create an OverlayBD runtime config and acquire a ublk device for it.
     ///
     /// This is the sandbox rootfs/extra-drive path. The daemon owns runtime
@@ -536,7 +630,7 @@ impl UblkDaemonClient {
         &self,
         image_config: &Path,
         global_config: &Path,
-        virtual_size: u64,
+        virtual_size: Option<u64>,
         access_mode: AccessMode,
     ) -> Result<(u32, PathBuf)> {
         let request = DaemonRequest::AcquireOverlaybd {

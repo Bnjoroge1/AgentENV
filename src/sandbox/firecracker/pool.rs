@@ -51,6 +51,7 @@ pub(crate) struct WarmFirecracker {
 pub struct FirecrackerPool {
     pool: WarmPool<WarmFirecracker>,
     binary: PathBuf,
+    identity: super::runtime::FirecrackerRuntimeIdentity,
     socket_timeout: Duration,
     socket_poll_interval: Duration,
     fill_concurrency: usize,
@@ -98,7 +99,7 @@ impl FirecrackerPool {
             .build()
             .context("firecracker pool: create runtime")?;
 
-        let binary = cfg.resolved_firecracker_binary_path();
+        let (binary, identity) = super::runtime::resolve(cfg, None, false)?;
 
         let rc = register_process_exit_hook(firecracker_pool_exit_hook);
         if rc != 0 {
@@ -108,10 +109,15 @@ impl FirecrackerPool {
             );
         }
 
-        Ok(Some(Self::new(binary, pool_config, runtime)))
+        Ok(Some(Self::new(binary, identity, pool_config, runtime)))
     }
 
-    fn new(binary: PathBuf, pool_config: ResolvedFirecrackerPoolConfig, runtime: Runtime) -> Self {
+    fn new(
+        binary: PathBuf,
+        identity: super::runtime::FirecrackerRuntimeIdentity,
+        pool_config: ResolvedFirecrackerPoolConfig,
+        runtime: Runtime,
+    ) -> Self {
         let app_config = ConfigManager::global_config();
         let socket_timeout = Duration::from_secs(app_config.firecracker.socket_timeout_secs);
         let socket_poll_interval = Duration::from_millis(app_config.firecracker.socket_poll_ms);
@@ -120,6 +126,7 @@ impl FirecrackerPool {
         Self {
             pool: WarmPool::new(pool_config.pool),
             binary,
+            identity,
             socket_timeout,
             socket_poll_interval,
             fill_concurrency: pool_config.fill_concurrency,
@@ -137,9 +144,21 @@ impl FirecrackerPool {
         });
     }
 
-    pub(crate) fn try_acquire(&self, capture_output: bool) -> Option<WarmFirecracker> {
+    fn accepts(
+        &self,
+        capture_output: bool,
+        identity: Option<&super::runtime::FirecrackerRuntimeIdentity>,
+    ) -> bool {
+        capture_output == self.capture_output && identity == Some(&self.identity)
+    }
+
+    pub(crate) fn try_acquire(
+        &self,
+        capture_output: bool,
+        identity: Option<&super::runtime::FirecrackerRuntimeIdentity>,
+    ) -> Option<WarmFirecracker> {
         // Stdio destinations are fixed when the warm process is spawned.
-        if capture_output != self.capture_output {
+        if !self.accepts(capture_output, identity) {
             return None;
         }
         let warm = self.pool.try_acquire()?;
@@ -321,6 +340,7 @@ impl FirecrackerPool {
                 )
                 .await
                 .context("spawn warm firecracker process")?;
+            self.identity.verify_process(fc_instance.pid()?)?;
             fc_instance
                 .wait_for_ready(self.socket_timeout, self.socket_poll_interval)
                 .await
@@ -426,4 +446,45 @@ pub(crate) fn warm_stdio_paths(
         capture_output.then(|| work_dir.join("firecracker-stdout.log")),
         capture_output.then(|| work_dir.join("firecracker-stderr.log")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::runtime::FirecrackerRuntimeIdentity;
+    use super::*;
+
+    #[test]
+    fn pool_rejects_different_build_digest_and_unknown_legacy_identity() {
+        let identity = FirecrackerRuntimeIdentity {
+            build_id: "old-patched".into(),
+            sha256: "1".repeat(64),
+        };
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let pool = FirecrackerPool {
+            pool: WarmPool::new(warm_pool::PoolConfig {
+                low_watermark: 0,
+                high_watermark: 0,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            }),
+            binary: "/unused".into(),
+            identity: identity.clone(),
+            socket_timeout: Duration::from_secs(1),
+            socket_poll_interval: Duration::from_millis(1),
+            fill_concurrency: 1,
+            firecracker_work_base_dir: None,
+            capture_output: false,
+            runtime,
+        };
+        assert!(pool.accepts(false, Some(&identity)));
+        assert!(!pool.accepts(true, Some(&identity)));
+        assert!(!pool.accepts(false, None));
+        let mut different = identity.clone();
+        different.build_id = "new-patched".into();
+        assert!(!pool.accepts(false, Some(&different)));
+        different = identity;
+        different.sha256 = "2".repeat(64);
+        assert!(!pool.accepts(false, Some(&different)));
+        assert!(pool.try_acquire(false, Some(&different)).is_none());
+    }
 }

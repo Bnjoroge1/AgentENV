@@ -16,6 +16,7 @@ use crate::sandbox::SandboxNetworkPolicy;
 use crate::sandbox::UblkBackend;
 use crate::sandbox::{
     validate_drive_id, EnvdAccessToken, ExtraDrive, OverlaybdConfig, SandboxLaunchConfig,
+    FIRECRACKER_BACKEND,
 };
 use crate::snapshot::RunnableSnapshot;
 use anyhow::{bail, Context, Result};
@@ -29,28 +30,28 @@ use tokio::time::Duration;
 /// Fallback boot arguments when `config.firecracker.boot_args` is not set.
 /// Keep DAMON parameters in sync with `config/default.toml`.
 ///
-/// DAMON reclaim parameters (conservative initial values — TODO: tune per workload):
-///   min_age        = 60 000 000 ns (60 s) — page must be cold for 60 s before reclaim
-///   quota_ms       = 100           — spend at most 100 ms per quota interval reclaiming
+/// DAMON reclaim parameters:
+///   min_age        = 100 000 us (100 ms) — page must be cold for 100 ms before reclaim
+///   quota_ms       = 20            — spend at most 20 ms per quota interval reclaiming
 ///   quota_sz       = 1 GiB         — reclaim at most 1 GiB per quota interval
-///   quota_reset_interval_ms = 1000 — reset quota counters every 1 s
-///   wmarks_high    = 900 (‰)      — stop reclaim when free pages > 90 %
-///   wmarks_mid     = 700 (‰)      — start reclaim when free pages < 70 %
-///   wmarks_low     = 200 (‰)      — aggressive reclaim below 20 %
-///   wmarks_interval= 5 000 000 us  — check watermarks every 5 s
+///   quota_reset_interval_ms = 500  — reset quota counters every 500 ms
+///   wmarks_high    = 990 (‰)       — stop reclaim when free pages > 99 %
+///   wmarks_mid     = 990 (‰)       — start reclaim when free pages < 99 %
+///   wmarks_low     = 200 (‰)       — stop DAMON below 20 % and fall back to LRU reclaim
+///   wmarks_interval= 1 000 000 us  — check watermarks every 1 s
 ///   skip_anon      = Y             — only reclaim file-backed (pagecache) pages
 const DEFAULT_BOOT_ARGS: &str = "\
     console=ttyS0 reboot=k panic=1 pci=off \
     damon_reclaim.enabled=Y \
-    damon_reclaim.min_age=60000000 \
-    damon_reclaim.quota_ms=100 \
+    damon_reclaim.min_age=100000 \
+    damon_reclaim.quota_ms=20 \
     damon_reclaim.quota_sz=1073741824 \
-    damon_reclaim.quota_reset_interval_ms=1000 \
-    damon_reclaim.wmarks_high=900 \
-    damon_reclaim.wmarks_mid=700 \
+    damon_reclaim.quota_reset_interval_ms=500 \
+    damon_reclaim.wmarks_high=990 \
+    damon_reclaim.wmarks_mid=990 \
     damon_reclaim.wmarks_low=200 \
     damon_reclaim.skip_anon=Y \
-    damon_reclaim.wmarks_interval=5000000";
+    damon_reclaim.wmarks_interval=1000000";
 pub(super) const MAX_EXTRA_DRIVES: usize = (b'z' - b'c' + 1) as usize;
 
 #[derive(Debug)]
@@ -110,6 +111,8 @@ impl FirecrackerRuntimePolicy {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FirecrackerCommonConfig {
     pub firecracker_binary: PathBuf,
+    #[serde(default)]
+    pub firecracker_runtime: Option<super::runtime::FirecrackerRuntimeIdentity>,
     /// Immutable release version of the complete tools drive.
     #[serde(default)]
     pub tools_drive_version: String,
@@ -186,6 +189,7 @@ impl FirecrackerCommonConfig {
     ) -> Self {
         Self {
             firecracker_binary,
+            firecracker_runtime: None,
             tools_drive_version,
             firecracker_work_base_dir: None,
             serial_output_base_dir: None,
@@ -245,7 +249,7 @@ impl FirecrackerCommonConfig {
 
     pub fn validate(&self) -> Result<()> {
         let config = ConfigManager::global_config();
-        let tools_drive_path = self.resolved_tools_drive_path(config)?;
+        self.resolved_tools_drive_path(config)?;
         if !cfg!(target_os = "linux") {
             anyhow::bail!("Firecracker requires a Linux host");
         }
@@ -253,21 +257,6 @@ impl FirecrackerCommonConfig {
             anyhow::bail!(
                 "firecracker binary not found at {}",
                 self.firecracker_binary.display()
-            );
-        }
-        if !tools_drive_path.exists() {
-            anyhow::bail!(
-                "tools drive version '{}' is not installed on this node; resolved path: {}; dependency root: {}; install this immutable release before launching the sandbox",
-                self.tools_drive_version,
-                tools_drive_path.display(),
-                config.deps_path.display()
-            );
-        }
-        if !tools_drive_path.is_file() {
-            anyhow::bail!(
-                "tools drive version '{}' resolved to a non-file path: {}",
-                self.tools_drive_version,
-                tools_drive_path.display()
             );
         }
         self.validate_persisted_artifacts()
@@ -480,6 +469,17 @@ pub struct FirecrackerSnapshotConfig {
     /// `Some` is used for keeping the snapshot directory alive across multiple pause/resume cycles.
     #[serde(skip)]
     pub(super) managed_snapshot_root: Option<Arc<PersistentSnapshotRootGuard>>,
+    /// Marks a throwaway VM booted only to record the startup memory pack at
+    /// publish time: the memory device becomes dedicated (never shared or
+    /// pooled), the pack recorder is armed before the snapshot loads, and
+    /// custom-extension hooks are suppressed. Runtime-only, never persisted.
+    #[serde(skip)]
+    pub pack_recording: bool,
+    /// Startup manifest to prefetch for this resume (resolved by the OSS
+    /// resolver when consumption is enabled and the committed record carries
+    /// a manifest). Runtime-only, never persisted.
+    #[serde(skip)]
+    pub memory_startup_pack: Option<crate::snapshot::ResolvedStartupPack>,
 }
 
 impl FirecrackerSnapshotConfig {
@@ -487,6 +487,15 @@ impl FirecrackerSnapshotConfig {
         let mut base_common =
             FirecrackerCommonConfig::from_global_config().context("load sandbox common config")?;
         let manifest = snapshot.manifest();
+        base_common.firecracker_runtime = manifest.firecracker_runtime.clone();
+        if manifest.backend != FIRECRACKER_BACKEND {
+            bail!(
+                "snapshot '{}' was captured by the {} backend, and a capture is restored by \
+                 the VMM which took it",
+                snapshot.record().id,
+                manifest.backend
+            );
+        }
 
         let app_config = ConfigManager::global_config();
         let snapshot_mode = snapshot.committed().virtualization_mode;
@@ -524,13 +533,7 @@ impl FirecrackerSnapshotConfig {
         // is already serialised inside vm_state.bin, so re-applying a template would
         // be incorrect and is rejected by Firecracker anyway.
         let extra_drives = manifest.extra_drives();
-        let physical_extra_drive_count = if manifest.volume_drive_slots == 0 {
-            // Snapshots created before reserved volume slots existed contain
-            // only physical attached drives.
-            extra_drives.len()
-        } else {
-            manifest.physical_extra_drive_count
-        };
+        let physical_extra_drive_count = manifest.effective_physical_extra_drive_count();
         let snapshot_common = FirecrackerCommonConfig {
             ublk_config: Some(overlaybd_ublk_config),
             envd_version: snapshot.committed().runtime_versions.envd_version.clone(),
@@ -557,6 +560,8 @@ impl FirecrackerSnapshotConfig {
             mem_overlaybd_config,
             mem_virtual_size: manifest.memory.virtual_size,
             managed_snapshot_root: None,
+            pack_recording: false,
+            memory_startup_pack: manifest.memory_startup_pack.clone(),
         })
     }
 
@@ -688,6 +693,7 @@ mod tests {
     use super::*;
     use crate::cfg::{UblkOverlaybdTomlConfig, UblkTomlConfig};
     use crate::snapshot::{CommittedSnapshot, ResolvedAttachedDrive, SnapshotRecord};
+    use crate::types::ExtraDriveKind;
     use std::fs;
     use std::sync::{Mutex, OnceLock};
     use tempfile::tempdir;
@@ -822,7 +828,7 @@ mod tests {
                 virtual_size: None,
                 sub_path: None,
                 snapshot_output_dir: None,
-                volume: false,
+                kind: ExtraDriveKind::Physical,
             },
             ExtraDrive::Overlaybd {
                 drive_id: "data".to_string(),
@@ -832,7 +838,7 @@ mod tests {
                 virtual_size: None,
                 sub_path: None,
                 snapshot_output_dir: None,
-                volume: false,
+                kind: ExtraDriveKind::Physical,
             },
         ];
 
@@ -866,7 +872,7 @@ mod tests {
                     virtual_size: None,
                     sub_path: None,
                     snapshot_output_dir: None,
-                    volume: false,
+                    kind: ExtraDriveKind::Physical,
                 }
             })
             .collect();
@@ -892,6 +898,7 @@ mod tests {
         .common;
         common.rootfs_virtual_size = Some(0);
         let mut snapshot = FirecrackerSnapshotConfig {
+            memory_startup_pack: None,
             common,
             vm_state_path: vm_state_path.clone(),
             mem_overlaybd_config: OverlaybdConfig {
@@ -901,6 +908,7 @@ mod tests {
             },
             mem_virtual_size: 4096,
             managed_snapshot_root: None,
+            pack_recording: false,
         };
 
         let err = snapshot
@@ -966,6 +974,39 @@ mod tests {
 
         assert_eq!(config.common.physical_extra_drive_count, 1);
         assert_eq!(config.common.volume_drive_slots, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn runnable_snapshot_keeps_committed_slot_drives_in_slots() -> Result<()> {
+        let drive = ResolvedAttachedDrive::Overlaybd {
+            drive_id: "data".to_owned(),
+            image_config_path: "/tmp/data.json".into(),
+            read_only: false,
+            virtual_size: 4096,
+            mount_path: ExtraDrive::default_mount_path("data"),
+            sub_path: None,
+        };
+        let snapshot = RunnableSnapshot::from_test_slot_drive_manifest(
+            SnapshotRecord::mock_ready(CommittedSnapshot::mock()),
+            vec![drive],
+        );
+
+        let config = FirecrackerSnapshotConfig::from_runnable_snapshot(&snapshot)?;
+
+        assert_eq!(config.common.physical_extra_drive_count, 0);
+        assert_eq!(
+            config.common.volume_drive_slots,
+            snapshot.manifest().volume_drive_slots
+        );
+        assert_eq!(
+            config.common.extra_drives[0].kind(),
+            ExtraDriveKind::LaunchSlot
+        );
+        assert_eq!(
+            snapshot.manifest().free_drive_slots(),
+            snapshot.manifest().volume_drive_slots - 1
+        );
         Ok(())
     }
 

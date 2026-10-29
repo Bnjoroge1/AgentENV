@@ -8,13 +8,15 @@ pub(crate) mod config;
 mod connector;
 mod factory;
 mod instance;
-mod manifest;
 mod mmds;
 mod overlaybd_snapshot;
 mod pool;
 mod process_vm_reader;
+mod resources;
+mod runtime;
 mod sandbox;
 mod socket;
+mod startup_pack;
 
 pub use config::{
     FirecrackerCommonConfig, FirecrackerRuntimePolicy, FirecrackerSandboxConfig,
@@ -22,6 +24,7 @@ pub use config::{
 };
 pub use factory::FirecrackerSandboxFactory;
 pub(super) use instance::FirecrackerInstance;
-pub use manifest::FirecrackerSnapshotManifest;
 pub use pool::FirecrackerPool;
-pub use sandbox::{FirecrackerCapturedSnapshot, FirecrackerPausedState, FirecrackerSandbox};
+pub use runtime::FirecrackerRuntimeIdentity;
+pub use sandbox::{FirecrackerCaptureArtifacts, FirecrackerPausedState, FirecrackerSandbox};
+pub(crate) use startup_pack::record_startup_pack;

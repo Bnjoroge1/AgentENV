@@ -31,7 +31,7 @@ template name can be used anywhere a template ID is accepted.
 | `--cpu <count>` | `[machine].vcpu_count` from your config file | Set the template's vCPU count. Alias: `--cpu-count`. |
 | `--memory <MiB>` | `[machine].mem_size_mib` from your config file | Set the template's memory. Aliases: `--memory-mb`, `--mem`. |
 | `--start-cmd <cmd>` | None | Run a command before capturing the template snapshot. |
-| `--ready-cmd <cmd>` | `sleep 20` when `--start-cmd` is set; otherwise none | Poll a shell command every two seconds until it exits successfully. |
+| `--ready-cmd <cmd>` | `/agentenv/bin/busybox sleep 20` when `--start-cmd` is set; otherwise none | Poll a shell command every two seconds until it exits successfully. |
 | `--probe <port>` | None | Wait for TCP on `localhost:<port>`. Cannot be combined with `--ready-cmd`. |
 | `-d, --detach` | Off | Submit the build and return immediately instead of waiting. |
 | `--timeout <seconds>` | No timeout | Limit how long the CLI waits for the build. Cannot be combined with `--detach`. |
@@ -123,11 +123,10 @@ prevent the server from starting or serving other APIs. Builder CPU, memory,
 and cache capacity are independent of the CPU and memory assigned to the
 resulting template.
 
-### Monitor a Build
+## Monitor a Build
 
-`aenv build` remains connected, streams progress, and exits nonzero on failure.
-Once BuildKit succeeds, AgentENV continues importing and publishing the template
-even if the CLI is interrupted. Check its status by template name or ID:
+`aenv pull` waits for the template to become ready by default. If you submit it
+with `--detach`, monitor the build by template name or ID:
 
 ```bash
 aenv template watch my-template

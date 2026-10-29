@@ -172,6 +172,17 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         let paused_state = state
             .downcast_ref::<FirecrackerPausedState>()
             .context("The provided PausedSandboxState is not a Firecracker paused state")?;
+        // Fail before constructing a runtime handle: failed-launch stop cleanup
+        // must not release a paused sandbox's retained managed-drive leases.
+        super::runtime::resolve(
+            ConfigManager::global_config(),
+            paused_state
+                .snapshot_config()
+                .common
+                .firecracker_runtime
+                .as_ref(),
+            true,
+        )?;
         let sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
             paused_state.snapshot_config().clone(),
             sandbox_id,
