@@ -75,13 +75,13 @@ runs:
       run: |
         sudo chown root:kvm /dev/kvm || true
         sudo chmod 0660 /dev/kvm
-        sudo usermod -aG kvm "$USER"
+        sudo usermod -aG kvm "$(id -un)"
 
     - name: Enable /dev/kvm access (user-rw mode)
       if: ${{ inputs.kvm_mode == 'user-rw' }}
       shell: bash
       run: |
-        sudo chown "$USER" /dev/kvm || true
+        sudo chown "$(id -un)" /dev/kvm || true
         sudo chmod 0600 /dev/kvm
 
     - name: Login to GitHub Container Registry
@@ -136,7 +136,7 @@ runs:
         set -euo pipefail
         sudo --preserve-env=AENV_DEPS_PATH,AENV_HOME_PATH \
           "${CARGO_TARGET_DIR:-${GITHUB_WORKSPACE}/target}/debug/server" \
-          --setup-host --runtime-user "$USER" --runtime-group "$(id -gn)"
+          --setup-host --runtime-user "$(id -un)" --runtime-group "$(id -gn)"
 
     - name: Verify sandbox host prerequisites
       shell: bash
