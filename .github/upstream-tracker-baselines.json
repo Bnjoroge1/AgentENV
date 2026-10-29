@@ -1,0 +1,44 @@
+{
+  "firecracker-fork": {
+    "repository": "kvcache-ai/firecracker",
+    "release_id": 362193077,
+    "tag": "aenv-deps",
+    "published_at": "2026-07-30T04:41:43Z",
+    "url": "https://github.com/kvcache-ai/firecracker/releases/tag/aenv-deps",
+    "sha": "90288c397d6d3fa576f9d367d997bdeebf835f10",
+    "assets": [
+      {
+        "id": 494925873,
+        "name": "vmlinux-6.1.175-x86_64",
+        "size": 44480952,
+        "digest": "sha256:cd7c5a06a2026a2d8a0cddf60b41a5d76a6ac025e54439eb3ee5c9e57a60c67b",
+        "updated_at": "2026-07-30T04:41:42Z",
+        "browser_download_url": "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/vmlinux-6.1.175-x86_64"
+      },
+      {
+        "id": 494925875,
+        "name": "vmlinux-6.1.175-aarch64",
+        "size": 17123840,
+        "digest": "sha256:04b12a7409b60c63bc807148826969d30ecb4d93a88ffc7690c22bcc06676752",
+        "updated_at": "2026-07-30T04:41:41Z",
+        "browser_download_url": "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/vmlinux-6.1.175-aarch64"
+      },
+      {
+        "id": 508256143,
+        "name": "firecracker-1.15.1-patch-v1-aarch64.tgz",
+        "size": 3324550,
+        "digest": "sha256:ecbe1e25c460d73136116b3c0bc827c03c1a2ceb28d3722f669786eb0a2c17b1",
+        "updated_at": "2026-08-10T03:54:35Z",
+        "browser_download_url": "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/firecracker-1.15.1-patch-v1-aarch64.tgz"
+      },
+      {
+        "id": 508256146,
+        "name": "firecracker-1.15.1-patch-v1-x86_64.tgz",
+        "size": 2584371,
+        "digest": "sha256:ac69af73ba5300332a9914397c8e81bdc6764711b5c190e6b8d748578bbae96b",
+        "updated_at": "2026-08-10T03:54:33Z",
+        "browser_download_url": "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/firecracker-1.15.1-patch-v1-x86_64.tgz"
+      }
+    ]
+  }
+}

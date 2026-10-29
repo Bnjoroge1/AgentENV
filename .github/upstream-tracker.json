@@ -1,0 +1,31 @@
+{
+  "repository": "preloopdev/AgentENV-private",
+  "base": "main",
+  "sources": {
+    "agentenv": {
+      "repository": "kvcache-ai/AgentENV",
+      "published_since": "2026-10-23T00:00:00Z",
+      "integrate": true
+    },
+    "firecracker-fork": {
+      "repository": "kvcache-ai/firecracker",
+      "published_since": "2026-07-30T00:00:00Z",
+      "integrate": false,
+      "excluded_tags": {
+        "v1.15.1-patch-v2": "Nested-KVM line (95c9c965). Not the patch line; the patch line is pinned by commit in identity_pins."
+      },
+      "identity_pins": {
+        "patch-v2": {
+          "commit": "9fbc98e4dc05d03e1f00902ba4bb796395465099",
+          "reason": "Patch line the candidate v1.17.0-preloop.1 was ported from. No kvcache release targets this commit."
+        }
+      }
+    },
+    "firecracker-official": {
+      "repository": "firecracker-microvm/firecracker",
+      "published_since": "2026-09-10T00:00:00Z",
+      "integrate": false
+    }
+  },
+  "lifecycle_workflow": "runtime-lifecycle.yml"
+}
