@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="430" viewBox="0 0 900 430" role="img" aria-labelledby="title desc">
+<title id="title">Host reference fio raw: rand-4k qd1 p99 completion latency (µs)</title>
+<desc id="desc">Host reference (no VM); median across ok replicates; whiskers min–max; run drive-20261027</desc>
+<g font-family="sans-serif" font-size="13" fill="#222222">
+<text x="24" y="30" text-anchor="start" font-size="14" font-weight="bold" fill="#222222">Host reference fio raw: rand-4k qd1 p99 completion latency (µs)</text>
+<text x="24" y="50" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Host reference (no VM); median across ok replicates; whiskers min–max; run drive-20261027</text>
+<rect x="24" y="64" width="12" height="12" fill="#0e7490"/>
+<text x="42" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">host-thin</text>
+<rect x="117" y="64" width="12" height="12" fill="#a21caf"/>
+<text x="135" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">host-crypt</text>
+<rect x="217" y="64" width="12" height="12" fill="#1f5fa8"/>
+<text x="235" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">managed</text>
+<rect x="296" y="64" width="12" height="12" fill="#c4521b"/>
+<text x="314" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">overlaybd</text>
+<line x1="92" y1="346" x2="864" y2="346" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="350" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">0</text>
+<line x1="92" y1="262.67" x2="864" y2="262.67" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="266.67" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">200,000</text>
+<line x1="92" y1="179.33" x2="864" y2="179.33" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="183.33" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">400,000</text>
+<line x1="92" y1="96" x2="864" y2="96" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="100" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">600,000</text>
+<line x1="92" y1="96" x2="92" y2="346" stroke="#888888" stroke-width="1"/>
+<line x1="92" y1="346" x2="864" y2="346" stroke="#888888" stroke-width="1"/>
+<text x="285" y="370" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">rand-read-4k-qd1 read</text>
+<rect x="168" y="346" width="54" height="0" fill="#0e7490"/>
+<line x1="195" y1="346" x2="195" y2="345.99" stroke="#333333" stroke-width="1.25"/>
+<line x1="189" y1="346" x2="201" y2="346" stroke="#333333" stroke-width="1.25"/>
+<line x1="189" y1="345.99" x2="201" y2="345.99" stroke="#333333" stroke-width="1.25"/>
+<text x="195" y="340" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">9.65</text>
+<rect x="228" y="345.99" width="54" height="0.01" fill="#a21caf"/>
+<line x1="255" y1="346" x2="255" y2="126.67" stroke="#333333" stroke-width="1.25"/>
+<line x1="249" y1="346" x2="261" y2="346" stroke="#333333" stroke-width="1.25"/>
+<line x1="249" y1="126.67" x2="261" y2="126.67" stroke="#333333" stroke-width="1.25"/>
+<text x="255" y="339.99" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">16</text>
+<rect x="288" y="345.94" width="54" height="0.06" fill="#1f5fa8"/>
+<line x1="315" y1="345.97" x2="315" y2="345.92" stroke="#333333" stroke-width="1.25"/>
+<line x1="309" y1="345.97" x2="321" y2="345.97" stroke="#333333" stroke-width="1.25"/>
+<line x1="309" y1="345.92" x2="321" y2="345.92" stroke="#333333" stroke-width="1.25"/>
+<text x="315" y="339.94" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">146</text>
+<rect x="348" y="345.98" width="54" height="0.02" fill="#c4521b"/>
+<line x1="375" y1="345.99" x2="375" y2="345.67" stroke="#333333" stroke-width="1.25"/>
+<line x1="369" y1="345.99" x2="381" y2="345.99" stroke="#333333" stroke-width="1.25"/>
+<line x1="369" y1="345.67" x2="381" y2="345.67" stroke="#333333" stroke-width="1.25"/>
+<text x="375" y="339.98" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">43.8</text>
+<text x="671" y="370" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">rand-write-4k-qd1 write</text>
+<rect x="554" y="344.76" width="54" height="1.24" fill="#0e7490"/>
+<line x1="581" y1="344.78" x2="581" y2="344.74" stroke="#333333" stroke-width="1.25"/>
+<line x1="575" y1="344.78" x2="587" y2="344.78" stroke="#333333" stroke-width="1.25"/>
+<line x1="575" y1="344.74" x2="587" y2="344.74" stroke="#333333" stroke-width="1.25"/>
+<text x="581" y="338.76" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">2,980</text>
+<rect x="614" y="344.78" width="54" height="1.22" fill="#a21caf"/>
+<line x1="641" y1="345.16" x2="641" y2="344.75" stroke="#333333" stroke-width="1.25"/>
+<line x1="635" y1="345.16" x2="647" y2="345.16" stroke="#333333" stroke-width="1.25"/>
+<line x1="635" y1="344.75" x2="647" y2="344.75" stroke="#333333" stroke-width="1.25"/>
+<text x="641" y="338.78" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">2,920</text>
+<rect x="674" y="345.15" width="54" height="0.85" fill="#1f5fa8"/>
+<line x1="701" y1="345.89" x2="701" y2="345.11" stroke="#333333" stroke-width="1.25"/>
+<line x1="695" y1="345.89" x2="707" y2="345.89" stroke="#333333" stroke-width="1.25"/>
+<line x1="695" y1="345.11" x2="707" y2="345.11" stroke="#333333" stroke-width="1.25"/>
+<text x="701" y="339.15" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">2,050</text>
+<rect x="734" y="341.03" width="54" height="4.97" fill="#c4521b"/>
+<line x1="761" y1="345.91" x2="761" y2="339.64" stroke="#333333" stroke-width="1.25"/>
+<line x1="755" y1="345.91" x2="767" y2="345.91" stroke="#333333" stroke-width="1.25"/>
+<line x1="755" y1="339.64" x2="767" y2="339.64" stroke="#333333" stroke-width="1.25"/>
+<text x="761" y="335.03" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">11,900</text>
+<text x="28" y="221" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222" transform="rotate(-90 28 221)">µs</text>
+<text x="24" y="396" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Bars: median across replicates; whiskers: min-max. Per-arm n and CV are in summary.json.</text>
+<text x="24" y="414" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Group labels name the workload; arm colours are fixed across all figures.</text>
+</g>
+</svg>

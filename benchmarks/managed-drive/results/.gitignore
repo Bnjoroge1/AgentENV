@@ -1,0 +1,7 @@
+# Published runs commit run.json, the generated summary and the figures; the raw
+# JSONL samples, the per-job fio JSON, the log tails and the warmup cells stay
+# on the benchmark host.
+*/raw/
+*/logs/
+*/warmup/
+*/fio/

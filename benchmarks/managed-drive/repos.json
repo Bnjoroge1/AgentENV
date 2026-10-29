@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "comment": "Pinned inputs for the managed-drive benchmark. `commit` is the peeled commit the tag points at; staging fails if a fetched ref does not resolve to it.",
+  "repos": [
+    {
+      "name": "linux",
+      "url": "https://github.com/torvalds/linux.git",
+      "new": { "tag": "v7.3", "commit": "c03c1a14507dfaf8b856c2608f9ac216021fc222" },
+      "old": { "tag": "v6.18", "commit": "7d0a66e4bb9081d75c82ec4957c50034cb0ea449" }
+    },
+    {
+      "name": "kubernetes",
+      "url": "https://github.com/kubernetes/kubernetes.git",
+      "new": { "tag": "v1.37.1", "commit": "f78e722310e50bcaca9276be22276d9e91d91308" },
+      "old": { "tag": "v1.34.12", "commit": "26c89157669bdc7e3657302bc1abde758507095b" }
+    },
+    {
+      "name": "rust",
+      "url": "https://github.com/rust-lang/rust.git",
+      "new": { "tag": "1.99.1", "commit": "58cf8f9c35b355199727627d07ae34a4e2846d67" },
+      "old": { "tag": "1.91.1", "commit": "ed61e7d7e242494fb7057f2657300d9e77bb4fcb" }
+    },
+    {
+      "name": "node",
+      "url": "https://github.com/nodejs/node.git",
+      "new": { "tag": "v26.12.1", "commit": "bc2e01dcf6acd5cf7d169b5f26cf89abaaeb41f1" },
+      "old": { "tag": "v24.22.1", "commit": "ce7aaf1cee78b8cf0ce17364260535c418d3ed26" }
+    }
+  ]
+}

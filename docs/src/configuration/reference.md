@@ -290,6 +290,7 @@ host prerequisites.
 | `data_usage_limit_percent` | integer | `90` | Refuse new drives when thin-pool data usage reaches this percentage. |
 | `metadata_usage_limit_percent` | integer | `80` | Refuse new drives when thin-pool metadata usage reaches this percentage. |
 | `metadata_reserve_blocks` | integer | `16` | Free dm-thin metadata blocks kept in reserve. |
+| `luks_iter_time_ms` | integer | unset | `cryptsetup --iter-time` for the LUKS2 header of each new drive, in milliseconds. Unset keeps cryptsetup's calibrated default (about two seconds of CPU per drive creation). Only the key-derivation cost changes: the header is still LUKS2 with AES-XTS, and I/O speed after the drive is open is unaffected. Lowering it trades brute-force resistance of a stolen wrapped key for faster drive creation; the integration tests set it to 50. Must be greater than 0 when set. |
 | `minimum_free_bytes` | integer | `10737418240` | Refuse new drives below this much free space on the `state_dir` filesystem (10 GiB). |
 | `state_dir` | string | `"$AENV_HOME/drives"` | Durable drive catalog (`catalog.db`, RocksDB), pool-identity binding (`pool-id`), and `secrets/master.key`. Back up this directory together with the thin pool, which contains the `aenv-drive-ledger` device; never delete that ledger while drives exist. Stop the engine before copying `catalog.db`. Losing the master key makes every encrypted drive unrecoverable. |
 

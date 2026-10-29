@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "run_id": "drive-20261027",
+  "started_at": "2026-10-27T04:44:01Z",
+  "finished_at": "2026-10-27T10:43:15Z",
+  "exit_code": 0,
+  "host": {
+    "name": "cpane",
+    "kernel": "7.0.0-38-generic",
+    "cpu_model": "Intel(R) Core(TM) i9-14900HX",
+    "cpus": 32,
+    "mem_kb": 32056676,
+    "governor": "performance",
+    "governor_original": "powersave"
+  },
+  "software": {
+    "benchmark_commit": "unknown",
+    "server": "",
+    "firecracker": "1.15.1-patch-v1",
+    "guest_kernel": "vmlinux-6.1.175",
+    "deps": "node-deps"
+  },
+  "arms": [
+    "managed",
+    "overlaybd",
+    "rootfs",
+    "tmpfs"
+  ],
+  "cells": [
+    "fio",
+    "kubernetes",
+    "node",
+    "rust",
+    "linux"
+  ],
+  "reps": 3,
+  "rep_start": 2,
+  "reps_total": 4,
+  "config": {
+    "vcpus": 4,
+    "mem_mb": 8192,
+    "disk_mb": 65536,
+    "fio_size": "8G",
+    "fio_runtime_s": 20,
+    "fio_ramp_s": 3,
+    "meta_files": 50000,
+    "overlaybd_upper_mode": "hybridLogStructured (server default)",
+    "luks_iter_time_ms": 2000,
+    "host_cache_drop": true,
+    "vcpu_pinning": "none",
+    "idle_cpu_busy_pct_at_start": 26.92,
+    "pool": {
+      "data_mb": 122880,
+      "meta_mb": 512,
+      "chunk_sectors": 128,
+      "backing": "loop files (buffered) on the host filesystem"
+    },
+    "mkfs": "mkfs.ext4 -F -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0,nodiscard",
+    "mount": "noatime,nodiratime"
+  },
+  "guest": {
+    "command": "info",
+    "status": "ok",
+    "kernel": "6.1.175",
+    "cpu_model": "Intel(R) Xeon(R) Processor",
+    "vcpus": 4,
+    "mem_kb": 8156364,
+    "versions": {
+      "fio": "fio-3.36",
+      "git": "git version 2.43.0",
+      "python": "Python 3.12.3",
+      "e2fsprogs": "mke2fs 1.47.0 (5-Feb-2023)",
+      "jq": "jq-1.7",
+      "tar": "tar (GNU tar) 1.35",
+      "zstd": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***",
+      "util_linux": "lsblk from util-linux 2.39.3",
+      "bash": "5.2.21(1)-release"
+    },
+    "root": "/bench",
+    "ram": "/mnt/ram",
+    "mirrors_dir": "/mnt/mirrors",
+    "dev": null,
+    "dev_name": null,
+    "task": "info",
+    "run_id": "drive-20261027",
+    "arm": "managed",
+    "rep": 1,
+    "cell": "fio",
+    "order": 1,
+    "suite": "setup",
+    "ts_start": 1793069878.301619148,
+    "ts_end": 1793069878.874688023,
+    "host": {
+      "wall_s": 0.593,
+      "cpu_busy_s": 7.25,
+      "cpu_iowait_s": 0.83,
+      "fc_vcpu_s": 0.28,
+      "fc_other_s": 0.02,
+      "ublk_s": 0.07,
+      "nvme_read_bytes": 51093504,
+      "nvme_write_bytes": 0,
+      "nvme_ios": 613,
+      "cpu_mhz": 2061
+    }
+  },
+  "inputs": {
+    "schema": 1,
+    "staged_at": "2026-10-26T23:17:10Z",
+    "host": "cpane",
+    "images": {
+      "base": {
+        "ref": "bench/base:1",
+        "image_id": "sha256:a98c2bb5ae4012d67213ee3fb3d27af4e79c6052074440d3f98a202db9ac308e",
+        "tar": "/home/bnjoroge/bench/data/oci/base.tar",
+        "tar_bytes": 97392128,
+        "save_method": "plain",
+        "tool_versions": {
+          "fio": "fio-3.36",
+          "git": "git version 2.43.0",
+          "python3": "Python 3.12.3",
+          "jq": "jq-1.7",
+          "mke2fs": "mke2fs 1.47.0 (5-Feb-2023)"
+        }
+      },
+      "mirrors": {
+        "ref": "bench/mirrors:1",
+        "image_id": "sha256:17683ebb8fcf7e4b36a9778022e65a1055495747a78d074d2bcf45e68893a483",
+        "tar": "/home/bnjoroge/bench/data/oci/mirrors.tar",
+        "tar_bytes": 849710080,
+        "save_method": "plain"
+      },
+      "scratch": {
+        "ref": "bench/scratch:1",
+        "image_id": "sha256:98a7e42b26937cadd837a53860aefab1793628f9de09632feffc5ae688077623",
+        "tar": "/home/bnjoroge/bench/data/oci/scratch.tar",
+        "tar_bytes": 8704,
+        "save_method": "plain"
+      }
+    },
+    "repos": [
+      {
+        "name": "linux",
+        "mirror_bytes": 524471924,
+        "new": {
+          "tag": "v7.3",
+          "commit": "c03c1a14507dfaf8b856c2608f9ac216021fc222",
+          "files": 96080,
+          "tree_bytes": 1641375757
+        },
+        "old": {
+          "tag": "v6.18",
+          "commit": "7d0a66e4bb9081d75c82ec4957c50034cb0ea449",
+          "files": 91166,
+          "tree_bytes": 1535307032
+        }
+      },
+      {
+        "name": "kubernetes",
+        "mirror_bytes": 72143094,
+        "new": {
+          "tag": "v1.37.1",
+          "commit": "f78e722310e50bcaca9276be22276d9e91d91308",
+          "files": 31265,
+          "tree_bytes": 265388230
+        },
+        "old": {
+          "tag": "v1.34.12",
+          "commit": "26c89157669bdc7e3657302bc1abde758507095b",
+          "files": 27614,
+          "tree_bytes": 231577905
+        }
+      },
+      {
+        "name": "rust",
+        "mirror_bytes": 90296225,
+        "new": {
+          "tag": "1.99.1",
+          "commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+          "files": 62023,
+          "tree_bytes": 223999215
+        },
+        "old": {
+          "tag": "1.91.1",
+          "commit": "ed61e7d7e242494fb7057f2657300d9e77bb4fcb",
+          "files": 55632,
+          "tree_bytes": 193544227
+        }
+      },
+      {
+        "name": "node",
+        "mirror_bytes": 169834073,
+        "new": {
+          "tag": "v26.12.1",
+          "commit": "bc2e01dcf6acd5cf7d169b5f26cf89abaaeb41f1",
+          "files": 52287,
+          "tree_bytes": 707616721
+        },
+        "old": {
+          "tag": "v24.22.1",
+          "commit": "ce7aaf1cee78b8cf0ce17364260535c418d3ed26",
+          "files": 46482,
+          "tree_bytes": 640308425
+        }
+      }
+    ]
+  },
+  "skipped": [],
+  "server_config_toml": "home_path = \"/e2e-state/drive-20261027-main/home\"\nruntime_path = \"/e2e-state/drive-20261027-main/run\"\ndeps_path = \"/node-deps\"\nvirtualization_mode = \"kvm\"\n\n[firecracker]\n\ncpu_affinity = \"0-7\"\nlog_level = \"Info\"\n\n\n\n[drive]\nenabled = true\nthin_pool = \"aenv-e2e-drive20261027main\"\nmax_size_mb = 65536\nmax_total_size_mb = 262144\nmax_drives = 8\nmax_drives_per_sandbox = 4\ndata_usage_limit_percent = 95\nmetadata_usage_limit_percent = 80\nmetadata_reserve_blocks = 16\nluks_iter_time_ms = 2000\nminimum_free_bytes = 1073741824\nstate_dir = \"/e2e-state/drive-20261027-main/home/drives\"\n\n[orchestrator]\ndefault_sandbox_timeout_secs = 600\nauto_evict_interval_ms = 1000\n\n[snapshot]\np2p_enabled = false\n\n[observability]\nenabled = false\n\n[sandbox_proxy]\ndomains = []\n\n[pool]\nlow_watermark = 0\nhigh_watermark = 0\n\n[pool.network]\nmaintenance_enabled = false\n\n[pool.block]\nenabled = false\nstartup_prewarm = false\n\n[pool.firecracker]\nenabled = false\nstartup_prewarm = false\n\n[ublk]\ndaemon_binary_path = \"/build/uvm-ublk-daemon\"\ndaemon_metrics_listen_addr = \"\""
+}

@@ -53,6 +53,7 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_DRIVE_DATA_USAGE_LIMIT_PERCENT` | `90` | Thin-pool data usage limit for new drives. |
 | `AENV_DRIVE_METADATA_USAGE_LIMIT_PERCENT` | `80` | Thin-pool metadata usage limit for new drives. |
 | `AENV_DRIVE_METADATA_RESERVE_BLOCKS` | `16` | Reserved free dm-thin metadata blocks. |
+| `AENV_DRIVE_LUKS_ITER_TIME_MS` | unset | `cryptsetup --iter-time` (milliseconds) for new drives' LUKS2 headers. Unset uses cryptsetup's calibrated default (about two seconds). |
 | `AENV_DRIVE_MINIMUM_FREE_BYTES` | `10737418240` | Minimum free bytes on the `AENV_DRIVE_STATE_DIR` filesystem required for a new drive. |
 
 Losing `$AENV_HOME/drives/secrets/master.key` makes every encrypted managed

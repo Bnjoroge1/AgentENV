@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="430" viewBox="0 0 900 430" role="img" aria-labelledby="title desc">
+<title id="title">Host reference fio raw: seq-write-1m-qd16 write (MiB/s)</title>
+<desc id="desc">Host reference (no VM); median across ok replicates; whiskers min–max; run drive-20261027</desc>
+<g font-family="sans-serif" font-size="13" fill="#222222">
+<text x="24" y="30" text-anchor="start" font-size="14" font-weight="bold" fill="#222222">Host reference fio raw: seq-write-1m-qd16 write (MiB/s)</text>
+<text x="24" y="50" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Host reference (no VM); median across ok replicates; whiskers min–max; run drive-20261027</text>
+<rect x="24" y="64" width="12" height="12" fill="#0e7490"/>
+<text x="42" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">host-thin</text>
+<rect x="117" y="64" width="12" height="12" fill="#a21caf"/>
+<text x="135" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">host-crypt</text>
+<rect x="217" y="64" width="12" height="12" fill="#1f5fa8"/>
+<text x="235" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">managed</text>
+<rect x="296" y="64" width="12" height="12" fill="#c4521b"/>
+<text x="314" y="75" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">overlaybd</text>
+<line x1="92" y1="346" x2="864" y2="346" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="350" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">0</text>
+<line x1="92" y1="283.5" x2="864" y2="283.5" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="287.5" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">200</text>
+<line x1="92" y1="221" x2="864" y2="221" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="225" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">400</text>
+<line x1="92" y1="158.5" x2="864" y2="158.5" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="162.5" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">600</text>
+<line x1="92" y1="96" x2="864" y2="96" stroke="#e2e2e2" stroke-width="1"/>
+<text x="82" y="100" text-anchor="end" font-size="12" font-weight="normal" fill="#222222">800</text>
+<line x1="92" y1="96" x2="92" y2="346" stroke="#888888" stroke-width="1"/>
+<line x1="92" y1="346" x2="864" y2="346" stroke="#888888" stroke-width="1"/>
+<text x="478" y="370" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">seq-write-1m-qd16 write</text>
+<rect x="361" y="336.35" width="54" height="9.65" fill="#0e7490"/>
+<line x1="388" y1="338.59" x2="388" y2="316.01" stroke="#333333" stroke-width="1.25"/>
+<line x1="382" y1="338.59" x2="394" y2="338.59" stroke="#333333" stroke-width="1.25"/>
+<line x1="382" y1="316.01" x2="394" y2="316.01" stroke="#333333" stroke-width="1.25"/>
+<text x="388" y="330.35" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">30.9</text>
+<rect x="421" y="330.95" width="54" height="15.05" fill="#a21caf"/>
+<line x1="448" y1="334.48" x2="448" y2="139.22" stroke="#333333" stroke-width="1.25"/>
+<line x1="442" y1="334.48" x2="454" y2="334.48" stroke="#333333" stroke-width="1.25"/>
+<line x1="442" y1="139.22" x2="454" y2="139.22" stroke="#333333" stroke-width="1.25"/>
+<text x="448" y="324.95" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">48.2</text>
+<rect x="481" y="324.48" width="54" height="21.52" fill="#1f5fa8"/>
+<line x1="508" y1="339.7" x2="508" y2="304.47" stroke="#333333" stroke-width="1.25"/>
+<line x1="502" y1="339.7" x2="514" y2="339.7" stroke="#333333" stroke-width="1.25"/>
+<line x1="502" y1="304.47" x2="514" y2="304.47" stroke="#333333" stroke-width="1.25"/>
+<text x="508" y="318.48" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">68.9</text>
+<rect x="541" y="331.81" width="54" height="14.19" fill="#c4521b"/>
+<line x1="568" y1="340.89" x2="568" y2="307.61" stroke="#333333" stroke-width="1.25"/>
+<line x1="562" y1="340.89" x2="574" y2="340.89" stroke="#333333" stroke-width="1.25"/>
+<line x1="562" y1="307.61" x2="574" y2="307.61" stroke="#333333" stroke-width="1.25"/>
+<text x="568" y="325.81" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">45.4</text>
+<text x="28" y="221" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222" transform="rotate(-90 28 221)">MiB/s</text>
+<text x="24" y="396" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Bars: median across replicates; whiskers: min-max. Per-arm n and CV are in summary.json.</text>
+<text x="24" y="414" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Group labels name the workload; arm colours are fixed across all figures.</text>
+</g>
+</svg>

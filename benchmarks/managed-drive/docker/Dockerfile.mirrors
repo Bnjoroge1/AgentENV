@@ -1,0 +1,18 @@
+# Data-only image: /mirrors/<name>.git holds the depth-1 packs from repos.json.
+# The fetch stage is discarded so the final image is nothing but the mirrors.
+# Build context must have repos.json and fetch-mirrors.sh at its root; use
+# scripts/stage-inputs.sh --only mirrors, which assembles exactly that.
+FROM ubuntu:24.04 AS fetch
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git jq \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /ctx
+COPY repos.json fetch-mirrors.sh ./
+RUN bash /ctx/fetch-mirrors.sh --repos /ctx/repos.json --out /mirrors
+
+FROM scratch
+COPY --from=fetch /mirrors /mirrors

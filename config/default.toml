@@ -217,6 +217,9 @@ max_drives_per_sandbox = 8
 data_usage_limit_percent = 90
 metadata_usage_limit_percent = 80
 metadata_reserve_blocks = 16
+# `cryptsetup --iter-time` (milliseconds) for new LUKS2 headers. Unset keeps
+# cryptsetup's calibrated default (about two seconds per drive creation).
+# luks_iter_time_ms = 2000
 # Refuse new drives below this much free space on the state_dir filesystem
 # (10 GiB).
 minimum_free_bytes = 10737418240

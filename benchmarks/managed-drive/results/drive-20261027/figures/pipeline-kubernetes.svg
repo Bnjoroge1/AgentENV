@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="414" viewBox="0 0 900 414" role="img" aria-labelledby="title desc">
+<title id="title">kubernetes pipeline total (sum of per-task medians)</title>
+<desc id="desc">Stacked bars of pipeline task medians per arm.</desc>
+<g font-family="sans-serif" font-size="13" fill="#222222">
+<text x="24" y="30" text-anchor="start" font-size="14" font-weight="bold" fill="#222222">kubernetes pipeline total (sum of per-task medians)</text>
+<text x="24" y="50" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Bars: sum of per-task medians (s), complete arms only; run drive-20261027</text>
+<line x1="176" y1="56" x2="176" y2="282" stroke="#e2e2e2" stroke-width="1"/>
+<text x="176" y="302" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">0</text>
+<line x1="388.67" y1="56" x2="388.67" y2="282" stroke="#e2e2e2" stroke-width="1"/>
+<text x="388.67" y="302" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">10</text>
+<line x1="601.33" y1="56" x2="601.33" y2="282" stroke="#e2e2e2" stroke-width="1"/>
+<text x="601.33" y="302" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">20</text>
+<line x1="814" y1="56" x2="814" y2="282" stroke="#e2e2e2" stroke-width="1"/>
+<text x="814" y="302" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">30</text>
+<line x1="176" y1="282" x2="814" y2="282" stroke="#888888" stroke-width="1"/>
+<text x="495" y="324" text-anchor="middle" font-size="12" font-weight="normal" fill="#222222">sum of per-task medians (s)</text>
+<text x="164" y="90" text-anchor="end" font-size="13" font-weight="normal" fill="#222222">tmpfs</text>
+<rect x="176" y="64" width="76.93" height="44" fill="#6b4fa1" fill-opacity="1.00" stroke="#ffffff" stroke-width="1"/>
+<text x="214.47" y="90" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">1</text>
+<rect x="252.93" y="64" width="12.6" height="44" fill="#6b4fa1" fill-opacity="0.94" stroke="#ffffff" stroke-width="1"/>
+<rect x="265.54" y="64" width="1.83" height="44" fill="#6b4fa1" fill-opacity="0.88" stroke="#ffffff" stroke-width="1"/>
+<rect x="267.36" y="64" width="3.21" height="44" fill="#6b4fa1" fill-opacity="0.82" stroke="#ffffff" stroke-width="1"/>
+<rect x="270.58" y="64" width="15.2" height="44" fill="#6b4fa1" fill-opacity="0.76" stroke="#ffffff" stroke-width="1"/>
+<rect x="285.78" y="64" width="7.14" height="44" fill="#6b4fa1" fill-opacity="0.70" stroke="#ffffff" stroke-width="1"/>
+<rect x="292.92" y="64" width="2.05" height="44" fill="#6b4fa1" fill-opacity="0.64" stroke="#ffffff" stroke-width="1"/>
+<rect x="294.96" y="64" width="6.07" height="44" fill="#6b4fa1" fill-opacity="0.58" stroke="#ffffff" stroke-width="1"/>
+<text x="309.03" y="90" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">5.88 s</text>
+<text x="164" y="148" text-anchor="end" font-size="13" font-weight="normal" fill="#222222">rootfs</text>
+<rect x="176" y="122" width="110.13" height="44" fill="#2e7d4f" fill-opacity="1.00" stroke="#ffffff" stroke-width="1"/>
+<text x="231.07" y="148" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">1</text>
+<rect x="286.13" y="122" width="41.53" height="44" fill="#2e7d4f" fill-opacity="0.94" stroke="#ffffff" stroke-width="1"/>
+<text x="306.9" y="148" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">2</text>
+<rect x="327.66" y="122" width="2.66" height="44" fill="#2e7d4f" fill-opacity="0.88" stroke="#ffffff" stroke-width="1"/>
+<rect x="330.32" y="122" width="119.44" height="44" fill="#2e7d4f" fill-opacity="0.82" stroke="#ffffff" stroke-width="1"/>
+<text x="390.05" y="148" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">4</text>
+<rect x="449.77" y="122" width="27.35" height="44" fill="#2e7d4f" fill-opacity="0.76" stroke="#ffffff" stroke-width="1"/>
+<text x="463.44" y="148" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">5</text>
+<rect x="477.12" y="122" width="113.87" height="44" fill="#2e7d4f" fill-opacity="0.70" stroke="#ffffff" stroke-width="1"/>
+<text x="534.05" y="148" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">6</text>
+<rect x="590.99" y="122" width="4.47" height="44" fill="#2e7d4f" fill-opacity="0.64" stroke="#ffffff" stroke-width="1"/>
+<rect x="595.46" y="122" width="54.44" height="44" fill="#2e7d4f" fill-opacity="0.58" stroke="#ffffff" stroke-width="1"/>
+<text x="622.68" y="148" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">8</text>
+<text x="657.9" y="148" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">22.3 s</text>
+<text x="164" y="206" text-anchor="end" font-size="13" font-weight="normal" fill="#222222">overlaybd</text>
+<rect x="176" y="180" width="144.46" height="44" fill="#c4521b" fill-opacity="1.00" stroke="#ffffff" stroke-width="1"/>
+<text x="248.23" y="206" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">1</text>
+<rect x="320.46" y="180" width="20.61" height="44" fill="#c4521b" fill-opacity="0.94" stroke="#ffffff" stroke-width="1"/>
+<text x="330.76" y="206" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">2</text>
+<rect x="341.07" y="180" width="2.39" height="44" fill="#c4521b" fill-opacity="0.88" stroke="#ffffff" stroke-width="1"/>
+<rect x="343.46" y="180" width="122.84" height="44" fill="#c4521b" fill-opacity="0.82" stroke="#ffffff" stroke-width="1"/>
+<text x="404.87" y="206" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">4</text>
+<rect x="466.29" y="180" width="35.73" height="44" fill="#c4521b" fill-opacity="0.76" stroke="#ffffff" stroke-width="1"/>
+<text x="484.16" y="206" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">5</text>
+<rect x="502.03" y="180" width="147.92" height="44" fill="#c4521b" fill-opacity="0.70" stroke="#ffffff" stroke-width="1"/>
+<text x="575.98" y="206" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">6</text>
+<rect x="649.94" y="180" width="14.73" height="44" fill="#c4521b" fill-opacity="0.64" stroke="#ffffff" stroke-width="1"/>
+<rect x="664.68" y="180" width="22.5" height="44" fill="#c4521b" fill-opacity="0.58" stroke="#ffffff" stroke-width="1"/>
+<text x="675.92" y="206" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">8</text>
+<text x="695.17" y="206" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">24 s</text>
+<text x="164" y="264" text-anchor="end" font-size="13" font-weight="normal" fill="#222222">managed</text>
+<rect x="176" y="238" width="203.37" height="44" fill="#1f5fa8" fill-opacity="1.00" stroke="#ffffff" stroke-width="1"/>
+<text x="277.68" y="264" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">1</text>
+<rect x="379.37" y="238" width="28.85" height="44" fill="#1f5fa8" fill-opacity="0.94" stroke="#ffffff" stroke-width="1"/>
+<text x="393.8" y="264" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">2</text>
+<rect x="408.22" y="238" width="2.11" height="44" fill="#1f5fa8" fill-opacity="0.88" stroke="#ffffff" stroke-width="1"/>
+<rect x="410.33" y="238" width="125.99" height="44" fill="#1f5fa8" fill-opacity="0.82" stroke="#ffffff" stroke-width="1"/>
+<text x="473.33" y="264" text-anchor="middle" font-size="12" font-weight="normal" fill="#ffffff">4</text>
+<rect x="536.32" y="238" width="45.98" height="44" fill="#1f5fa8" fill-opacity="0.76" stroke="#ffffff" stroke-width="1"/>
+<text x="559.31" y="264" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">5</text>
+<rect x="582.3" y="238" width="135.37" height="44" fill="#1f5fa8" fill-opacity="0.70" stroke="#ffffff" stroke-width="1"/>
+<text x="649.99" y="264" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">6</text>
+<rect x="717.67" y="238" width="15.05" height="44" fill="#1f5fa8" fill-opacity="0.64" stroke="#ffffff" stroke-width="1"/>
+<rect x="732.72" y="238" width="20.75" height="44" fill="#1f5fa8" fill-opacity="0.58" stroke="#ffffff" stroke-width="1"/>
+<text x="743.09" y="264" text-anchor="middle" font-size="12" font-weight="normal" fill="#1a1a1a">8</text>
+<text x="761.47" y="264" text-anchor="start" font-size="12" font-weight="normal" fill="#222222">27.2 s</text>
+<text x="24" y="364" text-anchor="start" font-size="12" font-weight="normal" fill="#444444">Segments: 1 clone  2 status-cold  3 status-warm  4 grep-cold  5 checkout  6 tar-create  7 rm-tree  8 tar-extract</text>
+<text x="24" y="388" text-anchor="start" font-size="12" font-weight="normal" fill="#555555">Each bar is the sum of the per-task medians (s), not a wall-clock pipeline run.</text>
+</g>
+</svg>

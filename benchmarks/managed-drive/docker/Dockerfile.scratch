@@ -1,0 +1,4 @@
+# Lower layer for the writable OverlayBD extra drive: the contents are
+# irrelevant, the image only has to exist and stay a few KiB.
+FROM scratch
+COPY Dockerfile.scratch /Dockerfile.scratch

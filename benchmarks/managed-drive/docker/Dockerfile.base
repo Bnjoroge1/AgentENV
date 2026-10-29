@@ -1,0 +1,26 @@
+# Guest root filesystem for the managed-drive benchmark. AgentENV boots this as a
+# Firecracker rootfs and injects its own init/envd, so the image must behave like
+# a plain ubuntu:24.04 (no entrypoint or CMD games).
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      coreutils \
+      e2fsprogs \
+      findutils \
+      fio \
+      git \
+      grep \
+      jq \
+      procps \
+      python3 \
+      tar \
+      time \
+      util-linux \
+      zstd \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /opt/bench /bench
