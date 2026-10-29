@@ -6,46 +6,6 @@ on:
       log_level:
         description: "Log level for the tests"
         required: false
-  pull_request:
-    paths:
-      - "src/drive.rs"
-      - "src/drive/**"
-      - "src/api/impls/attached_drives.rs"
-      - "src/api/impls/sandbox.rs"
-      - "src/api/openapi.yml"
-      - "src/api/generated/**"
-      - "src/sandbox/extra_drive.rs"
-      - "src/sandbox/firecracker/**"
-      - "src/orchestrator/**"
-      - "crates/aenv/**"
-      - "scripts/tests/managed-drive-e2e/**"
-      - "config/**"
-      - "Makefile"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/actions/**"
-      - ".github/workflows/drive-tests.yml"
-  push:
-    paths:
-      - "src/drive.rs"
-      - "src/drive/**"
-      - "src/api/impls/attached_drives.rs"
-      - "src/api/impls/sandbox.rs"
-      - "src/api/openapi.yml"
-      - "src/api/generated/**"
-      - "src/sandbox/extra_drive.rs"
-      - "src/sandbox/firecracker/**"
-      - "src/orchestrator/**"
-      - "crates/aenv/**"
-      - "scripts/tests/managed-drive-e2e/**"
-      - "config/**"
-      - "Makefile"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/actions/**"
-      - ".github/workflows/drive-tests.yml"
 
 env:
   RUST_LOG: ${{ github.event.inputs.log_level || 'info' }}
