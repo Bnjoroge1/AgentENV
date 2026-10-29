@@ -1042,8 +1042,8 @@ mod tests {
     use super::{
         bundled_manifest, ensure_firecracker, ensure_kernel, ensure_legacy_tools_drive,
         ensure_tools, file_exists_nonempty, overlaybd_credential_fields,
-        overlaybd_runtime_oss_config, validate_explicit_file, version_output_mentions_exact_token,
-        write_generated_overlaybd_global_configs,
+        overlaybd_runtime_oss_config, validate_explicit_file, verify_file_sha256,
+        version_output_mentions_exact_token, write_generated_overlaybd_global_configs,
     };
     use overlaybd::config::{load_global_config, DownloadConfig};
 
