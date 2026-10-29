@@ -24,9 +24,6 @@ jobs:
         with:
           ci_deps_target: ci-deps
       - uses: ./.github/actions/sandbox-ci-setup
-        with:
-          ghcr_username: ${{ github.actor }}
-          ghcr_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Build managed-drive E2E binaries
         shell: bash
         run: |
