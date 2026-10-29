@@ -120,7 +120,9 @@ def marker(label):
 
 
 def ldb(*args):
-    completed = subprocess.run(['ldb', *args], capture_output=True, text=True, timeout=120)
+    completed = subprocess.run(
+        ['ldb', '--ignore_unknown_options', *args],
+        capture_output=True, text=True, timeout=120)
     require(completed.returncode == 0,
             f'ldb {args[1]} failed: {(completed.stderr or completed.stdout).strip()}')
     return completed.stdout
@@ -165,9 +167,15 @@ manifest_path = env_path('AENV_TEST_DEPS_MANIFEST').resolve(strict=True)
 arch = platform.machine()
 kvm_release = tomllib.loads(manifest_path.read_text())['firecracker']['kvm']
 BUNDLED_BUILD = kvm_release['version']
-BUNDLED_SHA256 = str(kvm_release.get('executable_sha256', {}).get(arch, '')).strip().lower()
+pins = kvm_release.get('executable_sha256', {})
+require(isinstance(pins, dict),
+        f'{manifest_path}: [firecracker.kvm].executable_sha256 must be a table keyed by architecture')
+BUNDLED_SHA256 = str(pins.get(arch, '')).strip().lower()
 require(BUNDLED_SHA256,
         f'{manifest_path} pins no executable_sha256 for {arch}; the managed default cannot run')
+if BUNDLED_BUILD == NEW_BUILD:
+    require(BUNDLED_SHA256 == NEW_SHA256,
+            f'the bundled {NEW_BUILD} pin {BUNDLED_SHA256} differs from NEW_SHA256 {NEW_SHA256}; change them together')
 managed_bin = deps / 'firecracker' / BUNDLED_BUILD / 'firecracker'
 require(managed_bin.is_file(),
         f'the managed install {managed_bin} is missing; --setup-only must install the bundled release')
@@ -560,7 +568,8 @@ class Node:
         """Remove only the optional runtime provenance from real records."""
         require(self.server is None,
                 'pre-identity metadata is edited only while the node is stopped')
-        manifest_path = repo / 'artifacts' / snapshot / 'firecracker-manifest.json'
+        manifest_path = (
+            repo / 'repository' / 'snapshots' / snapshot / 'firecracker-manifest.json')
         manifest = json.loads(manifest_path.read_text())
         identity = manifest.pop('firecrackerRuntime', None)
         require(identity == {'buildId': OLD_BUILD, 'sha256': OLD_SHA256},
@@ -627,13 +636,13 @@ def scenario(node):
     node.fork(launched_old, old_value, OLD_SHA256)
     node.delete(launched_old)
 
-    # A fresh default launch must adopt the matching warm process. New state is
-    # captured from it, forked, and resumed from its published snapshot.
+    # The warm pool serves snapshot resumes, not fresh boots. A cold launch must
+    # not consume a pooled process; its exact runtime is checked below.
     node.warm_pids(NEW_SHA256)
     before = node.adoptions()
     source_new = node.create_cold()
-    require(node.adopted_since(before) == 1,
-            'a fresh default launch did not adopt the matching warm process')
+    require(node.adopted_since(before) == 0,
+            'a fresh cold launch consumed a warm resume process')
     new_value = marker('new')
     node.write_markers(source_new, new_value)
     node.verify(source_new, new_value, NEW_SHA256)

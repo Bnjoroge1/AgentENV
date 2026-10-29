@@ -1,8 +1,8 @@
 [firecracker.kvm]
-version = "1.15.1-patch-v1"
-url = "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/firecracker-{version}-{arch}.tgz"
-sha256 = { x86_64 = "ac69af73ba5300332a9914397c8e81bdc6764711b5c190e6b8d748578bbae96b", aarch64 = "ecbe1e25c460d73136116b3c0bc827c03c1a2ceb28d3722f669786eb0a2c17b1" }
-executable_sha256 = { x86_64 = "280fda256adc3093d9e14d8291b77eb3b8bab33f734a7fb96f0ab048a8aa6f51" }
+version = "v1.17.0-preloop.1"
+url = "https://github.com/preloopdev/firecracker/releases/download/{version}/firecracker-{version}-{arch}.tgz"
+sha256 = { x86_64 = "0a6c9cfccfcfe313367b924337b394fb54f29e04a437903838e217de96846ce5", aarch64 = "5d6ddf44ee9ae6e88ef5626903d445fbe884ccfffd21459cac4b5b3a2fc5aaa7" }
+executable_sha256 = { x86_64 = "7273833e90ff5a0fead7ad5d6f27d63f92a963c3ef4b422f89772a0a64a36dcf", aarch64 = "4ec5040456dd6bee5943023cef8ba0178dc028dafa9b2cb80a14a9cca1d1becd" }
 
 [firecracker.pvm]
 version = "v1.17.0-next.1"

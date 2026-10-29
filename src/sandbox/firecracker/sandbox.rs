@@ -974,9 +974,15 @@ impl FirecrackerSandbox {
         snapshot_config: &FirecrackerSnapshotConfig,
         launch_config: &SandboxLaunchConfig,
     ) -> Vec<(usize, ExtraDrive)> {
+        let committed_slot_drives = snapshot_config
+            .common
+            .extra_drives
+            .len()
+            .saturating_sub(launch_config.extra_drives.len());
         let first_slot_index = snapshot_config
             .common
             .physical_extra_drive_count
+            .saturating_add(committed_slot_drives)
             .saturating_add(launch_config.captured_extra_drives);
         launch_config
             .extra_drives

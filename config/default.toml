@@ -34,6 +34,11 @@ virtualization_mode = "kvm"
 # Keep older executable artifacts installed side by side during upgrade/rollback.
 # Published captures and paused states record build key + executable SHA-256.
 # Register every nondefault build needed by retained snapshots:
+# [firecracker.runtimes."v1.17.0-preloop.1"]
+# binary_path = "$AENV_HOME/deps/firecracker/v1.17.0-preloop.1/firecracker"
+# sha256 = "<verified lowercase SHA-256 of the executable, not the archive>"
+#
+# Keep the previous build registered while old captures or paused sandboxes exist:
 # [firecracker.runtimes."1.15.1-patch-v1"]
 # binary_path = "$AENV_HOME/deps/firecracker/1.15.1-patch-v1/firecracker"
 # sha256 = "<verified lowercase SHA-256 of the executable, not the archive>"
