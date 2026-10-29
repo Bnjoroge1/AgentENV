@@ -122,13 +122,12 @@ jobs:
       # The `runner` context is not available to a job-level `env:`, so the
       # expression is repeated and `make test-unit` guards the three copies.
       - name: Prepare BuildKit test client
-        run: make build-aenv
-      - name: Install BuildKit test client
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          bash scripts/buildkit/install-buildctl.sh "$RUNNER_TEMP/buildkit"
-          test -x "$RUNNER_TEMP/buildkit/buildctl"
+          make build-aenv
+          bash scripts/buildkit/install-buildctl.sh "${{ runner.temp }}/buildkit"
+          test -x "${{ runner.temp }}/buildkit/buildctl"
       - name: Single-node E2E tests
         if: ${{ matrix.e2e_name == 'single-node' }}
         env:
