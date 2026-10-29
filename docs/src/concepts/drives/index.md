@@ -1,5 +1,9 @@
 # Managed Drives
 
+> **Experimental, frozen:** Use [volumes](../volumes/index.md) for sandbox
+> storage. Managed drives stay available but get no new features, and their
+> end-to-end tests only run on manual dispatch of the `Drive Tests` workflow.
+
 > **Operator feature:** Managed drives are disabled by default. They require a
 > pre-provisioned dm-thin pool and host privileges described in
 > [Host requirements](#host-requirements). AgentENV fails closed when the pool,
