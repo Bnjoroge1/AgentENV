@@ -24,6 +24,8 @@
 - [PVM Deployment (When KVM Is Unavailable)](./deployment/pvm.md)
 - [Upstream Releases and Runtime Upgrades](./deployment/upstream-upgrades.md)
 - [Upgrading Firecracker Runtimes](./deployment/firecracker-upgrades.md)
+- [Guest Kernel Upgrade](./deployment/guest-kernel-upgrade.md)
+- [Guest Kernel Parity Candidates](./deployment/guest-kernel-parity-candidates.md)
 
 # Use Cases
 
