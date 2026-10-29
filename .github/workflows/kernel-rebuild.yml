@@ -1,0 +1,186 @@
+name: Rebuild guest kernel and golden
+
+# A guest-kernel change or a host-kernel baseline bump must rebuild the kernel,
+# validate it against the pinned Firecracker runtime, and produce a new golden
+# snapshot. The bake host is the persistent AgentENV node with /dev/kvm, the
+# OSS/R2 repository config, and access to the AgentENV API.
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Kernel build version (defconfig name)"
+        required: false
+        default: "6.1.175"
+        type: string
+      preloop_ref:
+        description: "Pinned Preloop ref containing official-image.toml"
+        required: false
+        default: main
+        type: string
+      firecracker_binary:
+        description: "Pinned Firecracker binary on the bake host"
+        required: false
+        default: /var/lib/aenv/deps/firecracker/v1.17.0-preloop.1/firecracker
+        type: string
+      repository_config:
+        description: "AgentENV config selecting the OSS/R2 snapshot repository"
+        required: false
+        default: /var/lib/aenv/config/config.toml
+        type: string
+      regctl_binary:
+        description: "regctl binary used for rootfs provenance checks"
+        required: false
+        default: /var/lib/aenv/deps/regctl/regctl
+        type: string
+      candidate_alias:
+        description: "Optional candidate alias under the golden family"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "kernel/**"
+      - "config/deps_manifest.toml"
+      - "config/default.toml"
+      - ".github/kernel-baselines.json"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  rebuild:
+    name: Build, smoke, and bake
+    runs-on: [self-hosted, linux, x86_64, agentenv-bake]
+    timeout-minutes: 360
+    env:
+      AENV_URL: ${{ secrets.AGENTENV_URL }}
+      AENV_API_KEY: ${{ secrets.AGENTENV_API_KEY }}
+      KERNEL_VERSION: ${{ github.event.inputs.kernel_version || '' }}
+      PRELOOP_REF: ${{ github.event.inputs.preloop_ref || 'main' }}
+      FIRECRACKER_BINARY: ${{ github.event.inputs.firecracker_binary || '/var/lib/aenv/deps/firecracker/v1.17.0-preloop.1/firecracker' }}
+      REPOSITORY_CONFIG: ${{ github.event.inputs.repository_config || '/var/lib/aenv/config/config.toml' }}
+      REGCTL_BINARY: ${{ github.event.inputs.regctl_binary || '/var/lib/aenv/deps/regctl/regctl' }}
+      CANDIDATE_ALIAS: ${{ github.event.inputs.candidate_alias || '' }}
+      KERNEL_OUT: ${{ runner.temp }}/kernel-out
+      KVM_PROBE: ${{ runner.temp }}/nested-kvm-probe
+
+    steps:
+      - name: Check out AgentENV
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Preloop
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: preloopdev/preloop
+          ref: ${{ env.PRELOOP_REF }}
+          path: preloop-src
+          persist-credentials: false
+
+      - name: Verify host kernel baseline and build prerequisites
+        run: |
+          set -euo pipefail
+          test -r /dev/kvm
+          test -x "$FIRECRACKER_BINARY"
+          test -x "$REGCTL_BINARY"
+          test -r "$REPOSITORY_CONFIG"
+          test -n "${AENV_URL:-}"
+          test -n "${AENV_API_KEY:-}"
+          for tool in gcc make flex bison bc pahole curl xz busybox mkfs.minix mkfs.vfat mkfs.exfat mkfs.btrfs; do
+            command -v "$tool" >/dev/null || { echo "missing bake prerequisite: $tool" >&2; exit 1; }
+          done
+          python3 - <<'PY'
+          import json
+          import os
+          import platform
+          baseline = json.load(open(".github/kernel-baselines.json", encoding="utf-8"))
+          host = platform.release()
+          validated = baseline["host"]["validated"]
+          if host not in validated:
+              raise SystemExit(
+                  f"host kernel {host!r} is not in .github/kernel-baselines.json host.validated {validated}; "
+                  "add the validated kernel and rerun this workflow"
+              )
+          print(f"host kernel baseline matched: {host}")
+          PY
+
+      - name: Build guest kernel
+        run: |
+          set -euo pipefail
+          version="${KERNEL_VERSION:-$(python3 -c 'import json; print(json.load(open(".github/kernel-baselines.json"))["guest"]["build_version"])')}"
+          rm -rf "$KERNEL_OUT"
+          OUT="$KERNEL_OUT" kernel/build.sh "$version"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          baseline = json.load(open(".github/kernel-baselines.json", encoding="utf-8"))
+          expected = baseline["guest"].get("vmlinux_sha256")
+          enforce = baseline["guest"].get("enforce_vmlinux_sha256", False)
+          path = Path(os.environ["KERNEL_OUT"]) / "vmlinux.bin"
+          actual = hashlib.sha256(path.read_bytes()).hexdigest()
+          print(f"vmlinux.sha256 {actual}")
+          if enforce and actual != expected:
+              raise SystemExit(f"vmlinux.sha256 {actual} does not match pinned artifact {expected}")
+          PY
+
+      - name: Smoke-test guest kernel under pinned Firecracker
+        run: |
+          set -euo pipefail
+          test "$(basename "$FIRECRACKER_BINARY")" = firecracker
+          kernel/smoke-test.sh "$KERNEL_OUT/vmlinux.bin" "$FIRECRACKER_BINARY"
+
+      - name: Build AgentENV and Preloop CLIs
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p aenv
+          cargo build --release --locked --manifest-path preloop-src/Cargo.toml \
+            -p preloop-cli -p preloop-runner \
+            --target x86_64-unknown-linux-gnu
+
+      - name: Build nested KVM probe
+        run: |
+          set -euo pipefail
+          cc -O2 -static scripts/nested-kvm-probe.c -o "$KVM_PROBE" ||
+            cc -O2 scripts/nested-kvm-probe.c -o "$KVM_PROBE"
+          test -x "$KVM_PROBE"
+
+      - name: Bake and validate golden snapshot
+        run: |
+          set -euo pipefail
+          expected="$(python3 -c 'import json; print(json.load(open(".github/kernel-baselines.json"))["guest"]["expected_uname"])')"
+          args=(
+            --preloop "$GITHUB_WORKSPACE/preloop-src/target/x86_64-unknown-linux-gnu/release/preloop"
+            --aenv "$GITHUB_WORKSPACE/target/release/aenv"
+            --runner-bundle "$GITHUB_WORKSPACE/preloop-src/target/x86_64-unknown-linux-gnu/release"
+            --official-image-toml "$GITHUB_WORKSPACE/preloop-src/official-image.toml"
+            --kernel-image "$KERNEL_OUT/vmlinux.bin"
+            --expected-kernel "$expected"
+            --firecracker-binary "$FIRECRACKER_BINARY"
+            --repository-config "$REPOSITORY_CONFIG"
+            --regctl "$REGCTL_BINARY"
+            --kvm-probe "$KVM_PROBE"
+            --provenance-output "$RUNNER_TEMP/kernel-rebuild.provenance.json"
+          )
+          if [[ -n "${CANDIDATE_ALIAS:-}" ]]; then
+            args+=(--candidate-alias "$CANDIDATE_ALIAS")
+          fi
+          scripts/bake-github-x86-golden.sh "${args[@]}"
+
+      - name: Retain provenance and kernel artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kernel-rebuild-evidence
+          path: |
+            ${{ runner.temp }}/kernel-rebuild.provenance.json
+            ${{ runner.temp }}/kernel-out/vmlinux.bin
+            ${{ runner.temp }}/kernel-out/vmlinux.bin.sha256
+            ${{ runner.temp }}/kernel-out/modules.builtin
+            ${{ runner.temp }}/kernel-out/modules.builtin.modinfo
+          if-no-files-found: warn
+          retention-days: 90

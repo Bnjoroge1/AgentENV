@@ -281,6 +281,38 @@ preloop's AgentENV provider (`crates/preloop-vm/src/agentenv.rs` in `preloopdev/
 
 To pick up a new kernel, delete the golden's record in `agentenv-machines.json`, recreate the golden so that it cold-boots on the new kernel, and let the next fork snapshot it. This applies to preloop deployments only.
 
+## Automated rebuild
+
+`.github/kernel-baselines.json` is the separate pin for both kernel layers:
+
+- `guest.build_version` selects `kernel/configs/preloop-x86_64-<version>.defconfig`.
+- `guest.expected_uname` is the exact `uname -r` the baked guest must report.
+- `guest.vmlinux_sha256` is a reference hash; enforce it only for a published,
+  reproducible artifact.
+- `host.validated` lists the exact host `uname -r` values allowed on the bake host.
+
+`.github/workflows/kernel-rebuild.yml` runs when `kernel/**`,
+`config/deps_manifest.toml`, `config/default.toml`, or the baseline changes. It:
+
+1. Checks the bake host `uname -r` against `host.validated`.
+2. Builds the guest kernel from the selected defconfig.
+3. Runs `kernel/smoke-test.sh` under the pinned Firecracker binary.
+4. Builds the AgentENV/Preloop CLIs and the nested-KVM probe.
+5. Runs `scripts/bake-github-x86-golden.sh` to bake and validate a candidate
+   golden.
+
+A guest-kernel bump therefore rebuilds the kernel and golden in one run. A
+host-kernel bump is recorded by adding the new `uname -r` to `host.validated`;
+that change triggers the same rebuild. The workflow never switches the
+production pool or overwrites an alias; promotion remains a separate operator
+step.
+
+The workflow requires a self-hosted `agentenv-bake` x86_64 runner with
+`/dev/kvm`, the bake prerequisites, a readable OSS/R2 repository config, the
+pinned Firecracker/regctl binaries, and the `AGENTENV_URL`/`AGENTENV_API_KEY`
+secrets. A new kernel version also needs its `defconfig`, series fragment,
+patches, and baseline entry; otherwise the build fails before baking.
+
 ## Related pages
 
 - [Configuration Reference](../configuration/reference.md)
