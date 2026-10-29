@@ -1,0 +1,31 @@
+{
+  "guest": {
+    "build_version": "6.1.175",
+    "expected_uname": "6.1.175-preloop4",
+    "vmlinux_sha256": "76543595a2bb832ef04c1ff5be102c42f9db0f95bc17da623a5b7b5c5fc8b71f",
+    "firecracker_runtime": "v1.17.0-preloop.1",
+    "notes": "Built from kernel/build.sh; the source tree and defconfig are the authority. Update this hash and expected_uname together when the kernel changes.",
+    "enforce_vmlinux_sha256": false,
+    "vmlinux_sha256_note": "Reference hash from the validated cpane build; source builds may differ by compiler/path. Set enforce_vmlinux_sha256=true only for a published, reproducible artifact."
+  },
+  "host": {
+    "validated": [
+      "7.0.0-38-generic"
+    ],
+    "notes": "Exact uname -r values accepted on an AgentENV/Firecracker host. Changing this list or the host kernel triggers the kernel-rebuild workflow, which reruns the guest smoke test, lifecycle, and golden bake."
+  },
+  "rebuild": {
+    "paths": [
+      "kernel/**",
+      "config/deps_manifest.toml",
+      "config/default.toml",
+      ".github/kernel-baselines.json"
+    ],
+    "steps": [
+      "build guest kernel",
+      "smoke guest kernel under pinned Firecracker",
+      "verify host kernel baseline",
+      "bake and validate golden snapshot"
+    ]
+  }
+}
