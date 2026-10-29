@@ -1,0 +1,57 @@
+{
+  "base_sha": "07b12fe85a2c2d5801027212ef4399c2c2f2d7ee",
+  "conflicts": [],
+  "integration": "requires-fork-integration",
+  "schema": 1,
+  "source": {
+    "assets": [
+      {
+        "browser_download_url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz",
+        "digest": "sha256:06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558",
+        "id": 555159508,
+        "name": "firecracker-v1.17.0-x86_64.tgz",
+        "size": 7464385,
+        "updated_at": "2026-09-10T14:18:52Z"
+      },
+      {
+        "browser_download_url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz.sha256.txt",
+        "digest": "sha256:b89dea3edf551929f151b95d31168677ad2b8bb257d1d87a08470f7299749b7c",
+        "id": 555159549,
+        "name": "firecracker-v1.17.0-x86_64.tgz.sha256.txt",
+        "size": 97,
+        "updated_at": "2026-09-10T14:18:54Z"
+      },
+      {
+        "browser_download_url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-aarch64.tgz",
+        "digest": "sha256:e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256",
+        "id": 555159577,
+        "name": "firecracker-v1.17.0-aarch64.tgz",
+        "size": 7294031,
+        "updated_at": "2026-09-10T14:18:56Z"
+      },
+      {
+        "browser_download_url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-aarch64.tgz.sha256.txt",
+        "digest": "sha256:43cf50645fd37ca08e14223d6acd12e38f69ff000342d3fcab22fa51687b8f30",
+        "id": 555159622,
+        "name": "firecracker-v1.17.0-aarch64.tgz.sha256.txt",
+        "size": 98,
+        "updated_at": "2026-09-10T14:18:58Z"
+      },
+      {
+        "browser_download_url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/test_results.tar.gz",
+        "digest": "sha256:663f6f724bde96dbf0c443502df3736901049ef71205e8b012d1a6cf0d5cb1cb",
+        "id": 555159651,
+        "name": "test_results.tar.gz",
+        "size": 13204949,
+        "updated_at": "2026-09-10T14:19:00Z"
+      }
+    ],
+    "published_at": "2026-09-10T14:19:40Z",
+    "release_id": 386348788,
+    "repository": "firecracker-microvm/firecracker",
+    "sha": "95f868c8e345b1cc8faccd1a3c910b4989dc3f58",
+    "tag": "v1.17.0",
+    "url": "https://github.com/firecracker-microvm/firecracker/releases/tag/v1.17.0"
+  },
+  "source_key": "firecracker-official"
+}
