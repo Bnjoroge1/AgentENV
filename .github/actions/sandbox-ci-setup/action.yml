@@ -2,12 +2,6 @@ name: Sandbox CI Setup
 description: Prepare AENV sandbox prerequisites for Firecracker-based integration runs.
 
 inputs:
-  ghcr_username:
-    description: Username for GHCR login.
-    required: true
-  ghcr_token:
-    description: Token for GHCR login.
-    required: true
   cache_root:
     description: Root directory for self-hosted local CI cache.
     required: false
@@ -83,14 +77,6 @@ runs:
       run: |
         sudo chown "$(id -un)" /dev/kvm || true
         sudo chmod 0600 /dev/kvm
-
-    - name: Login to GitHub Container Registry
-      if: ${{ inputs.ghcr_username != '' }}
-      uses: docker/login-action@v4
-      with:
-        registry: ghcr.io
-        username: ${{ inputs.ghcr_username }}
-        password: ${{ inputs.ghcr_token }}
 
     # Best-effort: copy whatever the local cache has into the deps path. The
     # provision step below is authoritative and fills any gaps; the save step
