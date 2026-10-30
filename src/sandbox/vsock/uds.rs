@@ -519,8 +519,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn service_socket_path_appends_port_to_the_path() {
+    #[tokio::test]
+    async fn service_socket_path_appends_port_to_the_path() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let path = service_socket_path(Path::new("/run/fc/vsock.sock"), 5000);
         assert_eq!(path, PathBuf::from("/run/fc/vsock.sock_5000"));
         let relative = service_socket_path(Path::new("vsock.sock"), 49983);
@@ -536,6 +538,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_rejects_reserved_ports() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("ports");
         for port in [0_u32, VSOCK_PORT_LIMIT, u32::MAX] {
             let err = bind_service(&dir.uds(), port).unwrap_err();
@@ -545,6 +548,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_rejects_overlong_paths() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("longpath");
         let long = dir.path().join("x".repeat(120));
         let err = bind_service(&long, 5000).unwrap_err();
@@ -553,6 +557,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_accepts_a_path_at_the_sun_path_limit() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("sunlimit");
         let suffix = "_5000";
         let dir_len = dir.path().as_os_str().as_bytes().len();
@@ -572,6 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_refuses_symlink_without_following_it() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("symlink");
         let target = dir.path().join("target");
         fs::write(&target, b"do not touch").unwrap();
@@ -587,6 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_refuses_non_socket_files() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("regular");
         let path = service_socket_path(&dir.uds(), 5000);
         fs::write(&path, b"not a socket").unwrap();
@@ -597,6 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_never_steals_a_live_socket() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("live");
         let path = service_socket_path(&dir.uds(), 5000);
         let live = StdUnixListener::bind(&path).unwrap();
@@ -617,6 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_replaces_stale_socket_with_private_mode() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("stale");
         let path = service_socket_path(&dir.uds(), 5000);
         drop(StdUnixListener::bind(&path).unwrap());
@@ -633,6 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_reads_exactly_through_the_ack_newline() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("handshake");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let guest = muxer.guest_listen(5004).unwrap();
@@ -682,6 +692,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_rejects_malformed_acks() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         assert_ack_rejected(b"OKAY\n", Duration::from_millis(500)).await;
         assert_ack_rejected(b"OK +5\n", Duration::from_millis(500)).await;
         assert_ack_rejected(b"OK 12x4\n", Duration::from_millis(500)).await;
@@ -694,6 +705,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_times_out_when_the_device_stalls() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("acktimeout");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let _guest = muxer.guest_listen(5004).unwrap();
@@ -709,6 +721,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_rejects_reserved_ports_before_dialing() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         for port in [0_u32, VSOCK_PORT_LIMIT] {
             let err = connect_guest(
                 Path::new("/nonexistent/vsock.sock"),
@@ -723,6 +736,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_rejects_an_overflowing_timeout() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let err = connect_guest(Path::new("/nonexistent/vsock.sock"), 5000, Duration::MAX)
             .await
             .unwrap_err();
@@ -731,6 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_rejects_an_expired_deadline() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let err = connect_guest(
             Path::new("/nonexistent/vsock.sock"),
             5000,
@@ -798,6 +813,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_reports_missing_device_socket() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("nodevice");
         let err = connect_guest(&dir.uds(), 5004, Duration::from_millis(200))
             .await
@@ -813,6 +829,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_guest_fails_when_no_guest_listener_exists() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("noguest");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let err = connect_guest(&muxer.uds_path(), 5004, Duration::from_secs(1))
@@ -872,6 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_enforces_the_device_connection_limit() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("cap");
         let muxer = FakeMuxer::with_limits(dir.path(), 4, Duration::from_secs(2)).unwrap();
         let host =
@@ -892,6 +910,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_denies_slow_silent_host_peers() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("slowpeer");
         let muxer = FakeMuxer::with_limits(dir.path(), 8, Duration::from_millis(100)).unwrap();
         let _guest = muxer.guest_listen(5004).unwrap();
@@ -905,6 +924,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_rejects_malformed_connect_requests() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("malformed");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let _guest = muxer.guest_listen(5004).unwrap();
@@ -931,6 +951,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_guest_to_host_round_trip_and_half_close() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("guesttohost");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let listener = bind_service(&muxer.uds_path(), 5000).unwrap();
@@ -958,6 +979,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_frees_guest_slot_after_host_close_expiry() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("guestkill");
         let muxer = FakeMuxer::with_kill_timeout(
             dir.path(),
@@ -989,6 +1011,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_failed_guest_connect_consumes_no_slot() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("failfast");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         // No host listener at <uds>_5000: the guest connect fails and
@@ -1007,6 +1030,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_drops_host_connect_at_cap_without_handshake() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("hostcap");
         let muxer = FakeMuxer::with_limits(dir.path(), 2, Duration::from_secs(2)).unwrap();
         let path = fixture::service_path(&muxer.uds_path(), 5000);
@@ -1030,6 +1054,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_frees_host_initiated_slot_at_expiry_with_silent_guest() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("hostkill");
         let muxer = FakeMuxer::with_kill_timeout(
             dir.path(),
@@ -1058,8 +1083,10 @@ mod tests {
         drop(guest_side);
     }
 
-    #[test]
-    fn fixture_drop_wakes_accept_without_the_device_path() {
+    #[tokio::test]
+    async fn fixture_drop_wakes_accept_without_the_device_path() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("dropwake");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         // Drop must not depend on connecting to the device path (a full
@@ -1076,6 +1103,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_reset_aborts_live_streams_but_keeps_listeners() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = TestDir::new("reset");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let guest = muxer.guest_listen(5004).unwrap();
