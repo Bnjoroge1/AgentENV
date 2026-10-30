@@ -14,11 +14,11 @@
 //! in-guest relay.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
@@ -377,8 +377,11 @@ impl RefusingGuard {
             return;
         }
         self.active = true;
-        self.counters.breaker_refusing.fetch_add(1, Ordering::Relaxed);
-        metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.service).increment(1.0);
+        self.counters
+            .breaker_refusing
+            .fetch_add(1, Ordering::Relaxed);
+        metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.service)
+            .increment(1.0);
     }
 
     fn leave(&mut self, elapsed: Option<Duration>) {
@@ -386,8 +389,11 @@ impl RefusingGuard {
             return;
         }
         self.active = false;
-        self.counters.breaker_refusing.fetch_sub(1, Ordering::Relaxed);
-        metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.service).decrement(1.0);
+        self.counters
+            .breaker_refusing
+            .fetch_sub(1, Ordering::Relaxed);
+        metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.service)
+            .decrement(1.0);
         if let Some(elapsed) = elapsed {
             metrics::histogram!("agentenv_vsock_refusing_duration_seconds", "service" => self.service)
                 .record(elapsed.as_secs_f64());
@@ -898,7 +904,9 @@ impl AcceptLoop {
         self.counters
             .guest_shed_sandbox_cap
             .fetch_add(1, Ordering::Relaxed);
-        self.counters.guest_lingering.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .guest_lingering
+            .fetch_add(1, Ordering::Relaxed);
         let counters = Arc::clone(&self.counters);
         tokio::spawn(async move {
             tokio::time::sleep(TABLE_LINGER).await;
@@ -930,8 +938,7 @@ impl AcceptLoop {
         reopen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut trip_rx = self.trip.subscribe();
         let mut shed_logged = false;
-        let mut refusing_guard =
-            RefusingGuard::new(Arc::clone(&self.counters), self.port.name());
+        let mut refusing_guard = RefusingGuard::new(Arc::clone(&self.counters), self.port.name());
         // Starts the cool-down and closes the listener: queued, not yet
         // accepted connections are closed so no table entry outlives the
         // transition by more than the backlog that existed at that instant.
@@ -2006,7 +2013,10 @@ mod muxer_tests {
             "accepted count raced beyond one queued connect: {stats:?}"
         );
         assert_eq!(stats.breaker_trips, 1, "{stats:?}");
-        assert_eq!(stats.guest_accept_errors, 0, "fd exhaustion reached accept: {stats:?}");
+        assert_eq!(
+            stats.guest_accept_errors, 0,
+            "fd exhaustion reached accept: {stats:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -121,10 +121,7 @@ pub(crate) fn bind_service_with_backlog(
 
 /// Creates, binds, and listens on a Unix socket with an explicit backlog.
 /// The std listener owns the fd and closes it on any failure.
-fn bind_unix_listener(
-    path: &Path,
-    backlog: i32,
-) -> io::Result<std::os::unix::net::UnixListener> {
+fn bind_unix_listener(path: &Path, backlog: i32) -> io::Result<std::os::unix::net::UnixListener> {
     let (addr, addr_len) = unix_sockaddr(path)?;
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
