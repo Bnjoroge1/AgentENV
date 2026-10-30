@@ -881,18 +881,19 @@ mod tests {
         let mut git = Vec::new();
         for _ in 0..3 {
             git.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+            let expected = git.len() as u64;
+            wait_until(|| endpoint.stats().guest_accepted >= expected).await;
         }
-        wait_until(|| endpoint.stats().guest_accepted == 3).await;
         let mut shed = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
         assert!(is_closed(&mut shed).await);
         assert_eq!(endpoint.stats().guest_shed_service_cap, 1);
 
         // Node cap (5): two cache connections fit, the third is shed.
-        let mut cache = vec![
-            dial(&endpoint, ServicePort::CacheProxy).await.unwrap(),
-            dial(&endpoint, ServicePort::CacheProxy).await.unwrap(),
-        ];
-        wait_until(|| endpoint.stats().guest_accepted == 5).await;
+        let mut cache = Vec::new();
+        for _ in 0..2 {
+            cache.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
+            wait_until(|| endpoint.stats().guest_accepted >= 3 + cache.len() as u64).await;
+        }
         let mut shed = dial(&endpoint, ServicePort::CacheProxy).await.unwrap();
         assert!(is_closed(&mut shed).await);
         assert_eq!(endpoint.stats().guest_shed_node_cap, 1);
@@ -933,7 +934,7 @@ mod tests {
     async fn idle_guest_connections_are_closed_but_active_ones_survive() {
         let dir = tempfile::tempdir().unwrap();
         let mut limits = limits();
-        limits.idle_timeout = Duration::from_millis(300);
+        limits.service_idle_timeouts[0] = Duration::from_millis(300);
         let endpoint = bind(dir.path(), &limits, &services(ServicePort::GitMirror, Echo)).unwrap();
 
         let mut idle = dial(&endpoint, ServicePort::GitMirror).await.unwrap();

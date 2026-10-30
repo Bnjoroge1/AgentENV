@@ -467,6 +467,14 @@ pub struct VsockConfig {
     /// `OK` acknowledgement, in milliseconds.
     #[config(default = 5000u64)]
     pub connect_timeout_ms: u64,
+    /// Fraction of the process soft RLIMIT_NOFILE reserved for vsock broker
+    /// connections. Each connection consumes two budget units.
+    #[config(default = 40usize)]
+    pub process_fd_budget_percent: usize,
+    /// File-descriptor units held back for the API, Firecracker, logs, and
+    /// unrelated node work.
+    #[config(default = 128usize)]
+    pub process_fd_reserve: usize,
 }
 
 impl VsockConfig {
