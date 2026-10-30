@@ -211,7 +211,45 @@ def throughput(byte_count, elapsed_ns):
     return byte_count / (elapsed_ns / 1e9)
 
 
-def boot(workdir, serial_log):
+TAP_HOST_IP = "192.168.7.1"
+TAP_GUEST_IP = "192.168.7.2"
+TAP_SUBNET = "192.168.7.0/24"
+TAP_TCP_PORT = "15000"
+
+
+def sudo(command):
+    result = subprocess.run(["sudo", "-n"] + command, capture_output=True, text=True)
+    return result.returncode == 0, (result.stderr or result.stdout).strip()
+
+
+def setup_tap():
+    """Creates a uniquely named tap for the optional TCP comparison."""
+    name = f"avs{os.getpid() % 1000000}"[:15]
+    sudo(["ip", "link", "del", name])  # clear a stale device from a crash
+    for command in (
+        ["ip", "tuntap", "add", "dev", name, "mode", "tap", "user", str(os.getuid())],
+        ["ip", "addr", "add", f"{TAP_HOST_IP}/24", "dev", name],
+        ["ip", "link", "set", name, "up"],
+    ):
+        ok, detail = sudo(command)
+        if not ok:
+            raise RuntimeError(f"tap setup failed ({' '.join(command)}): {detail}")
+    sudo(["iptables", "-D", "INPUT", "-i", name, "-s", TAP_SUBNET, "-j", "ACCEPT"])
+    ok, detail = sudo(
+        ["iptables", "-I", "INPUT", "1", "-i", name, "-s", TAP_SUBNET, "-j", "ACCEPT"])
+    if not ok:
+        raise RuntimeError(f"iptables setup failed: {detail}")
+    return name
+
+
+def teardown_tap(name):
+    if not name:
+        return
+    sudo(["iptables", "-D", "INPUT", "-i", name, "-s", TAP_SUBNET, "-j", "ACCEPT"])
+    sudo(["ip", "link", "del", name])
+
+
+def boot(workdir, serial_log, tap=None):
     os.makedirs(workdir, exist_ok=True)
     api_sock = os.path.join(workdir, "fc.sock")
     serial_path = os.path.join(workdir, serial_log)
@@ -238,6 +276,11 @@ def boot(workdir, serial_log):
     # rebound against each process's own cwd on restore. This is the isolation
     # property the design depends on.
     api(api_sock, "PUT", "/vsock", {"guest_cid": 3, "uds_path": "vsock.sock"})
+    if tap:
+        api(api_sock, "PUT", "/network-interfaces/eth0", {
+            "iface_id": "eth0",
+            "host_dev_name": tap,
+        })
     api(api_sock, "PUT", "/machine-config", {
         "vcpu_count": VCPUS,
         "mem_size_mib": MEM_MIB,
@@ -277,6 +320,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--workdir", default=os.path.join(HERE, "run"))
     parser.add_argument("--keep", action="store_true", help="keep the work directories")
+    parser.add_argument("--tcp", action="store_true",
+                        help="also measure plain TCP baselines (creates a tap and an "
+                             "iptables rule; requires passwordless sudo for ip/iptables)")
     arguments = parser.parse_args()
 
     for binary in (FC, KERNEL, ROOTFS, HOSTSVC):
@@ -295,8 +341,11 @@ def main():
     summary = {}
     firecracker = None
     services = []
+    tap = None
     try:
-        firecracker, api_sock, serial_stream, serial = boot(work1, "serial.log")
+        if arguments.tcp:
+            tap = setup_tap()
+        firecracker, api_sock, serial_stream, serial = boot(work1, "serial.log", tap)
         serial.wait_for("AGENT_READY", timeout=60)
         uds1 = os.path.join(work1, "vsock.sock")
         wait_path(uds1)
@@ -397,6 +446,41 @@ def main():
         raw_h2g_bps = throughput(int(raw_ingress_values["bytes"]),
                                  int(raw_ingress_values["elapsed_ns"]))
         summary["raw_host_to_guest"] = {"line": line, "bytes_per_s": raw_h2g_bps}
+
+        # --- optional TCP baselines (no relay, requires --tcp) -------------
+        if tap:
+            tcp_sink = HostService([
+                "tcp-sink", TAP_HOST_IP, TAP_TCP_PORT, str(BULK_BYTES)])
+            services.append(tcp_sink)
+            tcp_sink.wait_for("READY")
+            guest_line = guest_command(
+                uds1, f"tcp-send {TAP_HOST_IP} {TAP_TCP_PORT} {BULK_BYTES}", timeout=300)
+            tcp_sink_line = tcp_sink.wait_for("SINK ", timeout=300)
+            tcp_sink.stop()
+            services.remove(tcp_sink)
+            values = dict(re.findall(r"(\w+)=(\d+)", tcp_sink_line))
+            tcp_g2h_bps = throughput(int(values["bytes"]), int(values["elapsed_ns"]))
+
+            tcp_ingress = HostService([
+                "tcp-ingress", TAP_GUEST_IP, "22", str(BULK_BYTES),
+                f"sink {BULK_BYTES}\n", "1",
+            ])
+            services.append(tcp_ingress)
+            tcp_ingress_line = tcp_ingress.wait_for("INGRESS ", timeout=300)
+            tcp_ingress.stop()
+            services.remove(tcp_ingress)
+            values = dict(re.findall(r"(\w+)=(\d+)", tcp_ingress_line))
+            tcp_h2g_bps = throughput(int(values["bytes"]), int(values["elapsed_ns"]))
+
+            summary["tcp_guest_to_host"] = {
+                "line": tcp_sink_line, "guest": guest_line, "bytes_per_s": tcp_g2h_bps}
+            summary["tcp_host_to_guest"] = {
+                "line": tcp_ingress_line, "bytes_per_s": tcp_h2g_bps}
+            print(f"TCP baseline (no relay): guest->host={tcp_g2h_bps/1e9:.2f} GiB/s "
+                  f"host->guest={tcp_h2g_bps/1e9:.2f} GiB/s", flush=True)
+            check("tcp baseline: guest->host delivered",
+                  int(dict(re.findall(r"(\w+)=(\d+)", tcp_sink_line))["bytes"]) == BULK_BYTES,
+                  tcp_sink_line)
 
         check("perf: relay guest->host >= 70% of raw",
               relay_g2h_bps >= 0.70 * raw_g2h_bps,
@@ -588,6 +672,7 @@ def main():
                 pass
         if firecracker is not None:
             stop_firecracker(firecracker)
+        teardown_tap(tap)
         if not arguments.keep:
             shutil.rmtree(base, ignore_errors=True)
 

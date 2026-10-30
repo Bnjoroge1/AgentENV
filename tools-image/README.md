@@ -72,6 +72,12 @@ lacks AF_VSOCK, the relay logs once and parks instead of crash-looping under
 runsv. Drives built before vsock support contain no relay; `pivot-init` skips
 supervision and the guest continues to use TCP.
 
+The relay propagates half-closes at its own socket boundaries, but Firecracker
+1.15's UDS muxer turns any one-sided shutdown into a full teardown: a guest
+`shutdown(SHUT_WR)` never reaches a host listener as EOF, and after a host
+half-close the guest cannot send a reply. Protocols carried over the relay must
+be length-delimited or full-duplex; do not depend on EOF-then-reply.
+
 ## Versioning
 
 `TOOLS_VERSION` is the SemVer release of the complete drive, including envd,

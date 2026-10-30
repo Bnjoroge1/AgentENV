@@ -186,21 +186,17 @@ static int fc_connect(const char *uds, unsigned port) {
     return fd;
 }
 
-static int sink_mode(const char *path, uint64_t expected) {
-    int listener = unix_listen(path);
-    if (listener < 0) {
-        say("ERROR listen %s: %s\n", path, strerror(errno));
-        return 1;
-    }
-    say("READY\n");
-    int fd = accept(listener, NULL, NULL);
-    close(listener);
-    if (fd < 0) {
-        say("ERROR accept: %s\n", strerror(errno));
-        return 1;
-    }
-    set_timeout(fd, 120);
+// Reads exactly `expected` bytes (or until EOF when expected is 0), returning
+// the byte count and the time between the first and last byte. Completion is
+// length-delimited on purpose: Firecracker 1.15 does not surface a guest-side
+// shutdown(SHUT_WR) as EOF on this host socket, so an EOF-driven benchmark
+// would stall.
+static uint64_t drain_expected(int fd, uint64_t expected, uint64_t *elapsed_ns) {
     char *buffer = malloc(CHUNK);
+    if (!buffer) {
+        *elapsed_ns = 0;
+        return 0;
+    }
     uint64_t total = 0;
     uint64_t started = 0;
     for (;;) {
@@ -223,16 +219,20 @@ static int sink_mode(const char *path, uint64_t expected) {
         }
         total += (uint64_t)read;
     }
-    uint64_t elapsed = started ? now_ns() - started : 0;
-    // Completion is length-delimited on purpose: Firecracker 1.15 does not
-    // surface a guest-side shutdown(SHUT_WR) as EOF on this host socket (an
-    // observed limitation, not a relay property), so an EOF-driven benchmark
-    // would stall. Writing "bye" here also proves the host->guest direction
-    // still carries data after the guest half-closed.
+    free(buffer);
+    *elapsed_ns = started ? now_ns() - started : 0;
+    return total;
+}
+
+static int finish_sink(int fd, uint64_t expected) {
+    set_timeout(fd, 120);
+    uint64_t elapsed = 0;
+    uint64_t total = drain_expected(fd, expected, &elapsed);
+    // Writing "bye" also proves the host->guest direction still carries data
+    // after the guest half-closed.
     write_all(fd, "bye", 3);
     shutdown(fd, SHUT_WR);
     close(fd);
-    free(buffer);
     say("SINK bytes=%llu elapsed_ns=%llu\n", (unsigned long long)total,
         (unsigned long long)elapsed);
     if (expected != 0 && total != expected) {
@@ -241,6 +241,51 @@ static int sink_mode(const char *path, uint64_t expected) {
         return 2;
     }
     return 0;
+}
+
+static int sink_mode(const char *path, uint64_t expected) {
+    int listener = unix_listen(path);
+    if (listener < 0) {
+        say("ERROR listen %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    say("READY\n");
+    int fd = accept(listener, NULL, NULL);
+    close(listener);
+    if (fd < 0) {
+        say("ERROR accept: %s\n", strerror(errno));
+        return 1;
+    }
+    return finish_sink(fd, expected);
+}
+
+static int tcp_sink(const char *ip, unsigned port, uint64_t expected) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) {
+        say("ERROR tcp socket: %s\n", strerror(errno));
+        return 1;
+    }
+    int one = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &address.sin_addr) != 1 ||
+        bind(listener, (struct sockaddr *)&address, sizeof address) != 0 ||
+        listen(listener, 128) != 0) {
+        say("ERROR tcp bind %s:%u: %s\n", ip, port, strerror(errno));
+        close(listener);
+        return 1;
+    }
+    say("READY\n");
+    int fd = accept(listener, NULL, NULL);
+    close(listener);
+    if (fd < 0) {
+        say("ERROR accept: %s\n", strerror(errno));
+        return 1;
+    }
+    return finish_sink(fd, expected);
 }
 
 struct echo_state {
@@ -295,18 +340,13 @@ static int echo_mode(const char *path, int connections) {
     return accepted == connections ? 0 : 2;
 }
 
-static int ingress_mode(const char *uds, unsigned port, uint64_t bytes, const char *prefix,
-                        int expect_response) {
-    int fd = fc_connect(uds, port);
-    if (fd < 0) {
-        say("ERROR fc_connect %s:%u: %s\n", uds, port, strerror(errno));
-        return 1;
-    }
+// Moves `bytes` over an established connection, optionally waits for the
+// guest's length-delimited reply, and reports the write-elapsed throughput.
+static int ingress_on_fd(int fd, uint64_t bytes, const char *prefix, int expect_response) {
     set_timeout(fd, 120);
     if (prefix && prefix[0] != '\0') {
         if (write_all(fd, prefix, strlen(prefix)) != 0) {
             say("ERROR prefix write\n");
-            close(fd);
             return 1;
         }
     }
@@ -346,10 +386,43 @@ static int ingress_mode(const char *uds, unsigned port, uint64_t bytes, const ch
             response += (uint64_t)read;
         }
     }
-    close(fd);
     say("INGRESS bytes=%llu elapsed_ns=%llu resp=%llu\n", (unsigned long long)sent,
         (unsigned long long)elapsed, (unsigned long long)response);
     return sent == bytes ? 0 : 2;
+}
+
+static int ingress_mode(const char *uds, unsigned port, uint64_t bytes, const char *prefix,
+                        int expect_response) {
+    int fd = fc_connect(uds, port);
+    if (fd < 0) {
+        say("ERROR fc_connect %s:%u: %s\n", uds, port, strerror(errno));
+        return 1;
+    }
+    int status = ingress_on_fd(fd, bytes, prefix, expect_response);
+    close(fd);
+    return status;
+}
+
+static int tcp_ingress(const char *ip, unsigned port, uint64_t bytes, const char *prefix,
+                       int expect_response) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        say("ERROR tcp socket: %s\n", strerror(errno));
+        return 1;
+    }
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &address.sin_addr) != 1 ||
+        connect(fd, (struct sockaddr *)&address, sizeof address) != 0) {
+        say("ERROR tcp connect %s:%u: %s\n", ip, port, strerror(errno));
+        close(fd);
+        return 1;
+    }
+    int status = ingress_on_fd(fd, bytes, prefix, expect_response);
+    close(fd);
+    return status;
 }
 
 static int compare_u64(const void *left, const void *right) {
@@ -459,6 +532,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "sink") == 0 && argc == 4) {
         return sink_mode(argv[2], strtoull(argv[3], NULL, 10));
+    }
+    if (strcmp(argv[1], "tcp-sink") == 0 && argc == 5) {
+        return tcp_sink(argv[2], (unsigned)atoi(argv[3]), strtoull(argv[4], NULL, 10));
+    }
+    if (strcmp(argv[1], "tcp-ingress") == 0 && argc >= 5) {
+        return tcp_ingress(argv[2], (unsigned)atoi(argv[3]), strtoull(argv[4], NULL, 10),
+                           argc >= 6 ? argv[5] : "", argc >= 7 ? atoi(argv[6]) : 0);
     }
     if (strcmp(argv[1], "echo") == 0 && argc == 4) {
         return echo_mode(argv[2], atoi(argv[3]));

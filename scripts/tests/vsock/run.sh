@@ -3,6 +3,9 @@
 #
 # Usage: ./run.sh [bench.py options]
 #   ./run.sh --keep        keep the run directories and serial logs
+#   ./run.sh --tcp         also measure plain TCP baselines (creates a uniquely
+#                          named tap and one INPUT rule, removed on exit; needs
+#                          passwordless sudo for ip/iptables; off by default)
 #
 # Environment:
 #   FC        Firecracker binary (default: ~/vsock-bench/firecracker 1.15.1)

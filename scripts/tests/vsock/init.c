@@ -117,7 +117,7 @@ static int read_line(int fd, char *buffer, size_t capacity) {
     }
 }
 
-static int tcp_listen_loopback(unsigned port) {
+static int tcp_listen_control(unsigned port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return -1;
@@ -127,7 +127,9 @@ static int tcp_listen_loopback(unsigned port) {
     struct sockaddr_in address;
     memset(&address, 0, sizeof address);
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    // Reachable over the optional tap (TCP comparison) and over the relay's
+    // guest-loopback mapping on 127.0.0.1.
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&address, sizeof address) != 0 || listen(fd, 1024) != 0) {
         close(fd);
@@ -343,6 +345,64 @@ static void bulk_send(int control, const char *path, uint64_t bytes) {
     write_all(control, line, (size_t)length);
 }
 
+static int tcp_connect_ip(const char *ip, unsigned port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &address.sin_addr) != 1 ||
+        connect(fd, (struct sockaddr *)&address, sizeof address) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Sends N bytes over a plain TCP connection (the optional TCP baseline). The
+// host sink is length-delimited and answers with "bye".
+static void tcp_send(int control, const char *ip, unsigned port, uint64_t bytes) {
+    int fd = tcp_connect_ip(ip, port);
+    if (fd < 0) {
+        write_all(control, "tcp-send-err connect\n", 21);
+        return;
+    }
+    char *buffer = malloc(CHUNK);
+    memset(buffer, 'T', CHUNK);
+    uint64_t started = now_ns();
+    uint64_t sent = 0;
+    int failed = 0;
+    while (sent < bytes) {
+        size_t want = bytes - sent < CHUNK ? (size_t)(bytes - sent) : CHUNK;
+        if (write_all(fd, buffer, want) != 0) {
+            failed = 1;
+            break;
+        }
+        sent += want;
+    }
+    struct timeval timeout = {.tv_sec = 60, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    uint64_t response = 0;
+    char byte;
+    while (response < 3) {
+        if (recv(fd, &byte, 1, 0) != 1) {
+            break;
+        }
+        response++;
+    }
+    uint64_t elapsed = now_ns() - started;
+    close(fd);
+    free(buffer);
+    char line[128];
+    int length = snprintf(line, sizeof line, "tcp-send %s sent=%llu resp=%llu ns=%llu\n",
+                          failed ? "err" : "ok", (unsigned long long)sent,
+                          (unsigned long long)response, (unsigned long long)elapsed);
+    write_all(control, line, (size_t)length);
+}
+
 static void raw_send(int control, unsigned port, uint64_t bytes) {
     int fd = vsock_connect(port);
     if (fd < 0) {
@@ -553,6 +613,9 @@ static void *control_connection(void *argument) {
         } else if (sscanf(line, "raw-send %u %llu", &port, &bytes) == 2) {
             raw_send(fd, port, (uint64_t)bytes);
             break;
+        } else if (sscanf(line, "tcp-send %63s %u %llu", path, &port, &bytes) == 3) {
+            tcp_send(fd, path, port, (uint64_t)bytes);
+            break;
         } else if (sscanf(line, "connect-many %255s %d", path, &count) == 2) {
             connect_many(fd, path, count);
             break;
@@ -629,6 +692,43 @@ static void loopback_up(void) {
     close(socket_fd);
 }
 
+// Configures eth0 when the host attached the optional tap for TCP comparison.
+// Without a network interface the ioctls fail and this is a no-op.
+static void configure_eth0(void) {
+    int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (socket_fd < 0) {
+        return;
+    }
+    struct ifreq request;
+    memset(&request, 0, sizeof request);
+    snprintf(request.ifr_name, IFNAMSIZ, "eth0");
+    if (ioctl(socket_fd, SIOCGIFFLAGS, &request) != 0) {
+        close(socket_fd);
+        return;
+    }
+    memset(&request, 0, sizeof request);
+    snprintf(request.ifr_name, IFNAMSIZ, "eth0");
+    struct sockaddr_in *address = (struct sockaddr_in *)&request.ifr_addr;
+    address->sin_family = AF_INET;
+    inet_pton(AF_INET, "192.168.7.2", &address->sin_addr);
+    ioctl(socket_fd, SIOCSIFADDR, &request);
+
+    memset(&request, 0, sizeof request);
+    snprintf(request.ifr_name, IFNAMSIZ, "eth0");
+    address = (struct sockaddr_in *)&request.ifr_addr;
+    address->sin_family = AF_INET;
+    inet_pton(AF_INET, "255.255.255.0", &address->sin_addr);
+    ioctl(socket_fd, SIOCSIFNETMASK, &request);
+
+    memset(&request, 0, sizeof request);
+    snprintf(request.ifr_name, IFNAMSIZ, "eth0");
+    if (ioctl(socket_fd, SIOCGIFFLAGS, &request) == 0) {
+        request.ifr_flags |= IFF_UP | IFF_RUNNING;
+        ioctl(socket_fd, SIOCSIFFLAGS, &request);
+    }
+    close(socket_fd);
+}
+
 int main(void) {
     signal(SIGCHLD, SIG_IGN);
     struct rlimit limits = {.rlim_cur = 65536, .rlim_max = 65536};
@@ -636,8 +736,9 @@ int main(void) {
 
     mount_runtime();
     loopback_up();
+    configure_eth0();
 
-    int control = tcp_listen_loopback(CONTROL_PORT);
+    int control = tcp_listen_control(CONTROL_PORT);
     if (control < 0) {
         say("CONTROL_LISTEN_FAILED errno=%d\n", errno);
     }
