@@ -74,6 +74,9 @@ struct Shared {
 pub struct FakeMuxer {
     shared: Arc<Shared>,
     accept_thread: Option<thread::JoinHandle<()>>,
+    // Writing a byte (or dropping the handle) wakes the non-blocking accept
+    // loop; it never depends on the device socket path or its backlog.
+    wake: Option<StdUnixStream>,
 }
 
 impl FakeMuxer {
@@ -103,6 +106,11 @@ impl FakeMuxer {
             Err(err) => return Err(err),
         }
         let listener = StdUnixListener::bind(&uds)?;
+        // Non-blocking accept plus a socketpair wake: Drop must never block on
+        // a full accept queue or on a path that a test already unlinked.
+        listener.set_nonblocking(true)?;
+        let (wake_reader, wake_writer) = StdUnixStream::pair()?;
+        wake_reader.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             root: dir.to_path_buf(),
             uds,
@@ -118,10 +126,11 @@ impl FakeMuxer {
             ack_delay: Mutex::new(Duration::ZERO),
         });
         let accept_shared = Arc::clone(&shared);
-        let accept_thread = thread::spawn(move || accept_loop(listener, accept_shared));
+        let accept_thread = thread::spawn(move || accept_loop(listener, wake_reader, accept_shared));
         Ok(Self {
             shared,
             accept_thread: Some(accept_thread),
+            wake: Some(wake_writer),
         })
     }
 
@@ -221,8 +230,12 @@ impl FakeMuxer {
 impl Drop for FakeMuxer {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept loop and let it observe the stop flag.
-        let _ = StdUnixStream::connect(&self.shared.uds);
+        // Wake the accept loop through the socketpair; connecting to the
+        // device path could block on a full backlog or fail if the test
+        // already unlinked it.
+        if let Some(mut wake) = self.wake.take() {
+            let _ = wake.write_all(b"x");
+        }
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
@@ -356,14 +369,30 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn accept_loop(listener: StdUnixListener, shared: Arc<Shared>) {
+fn accept_loop(listener: StdUnixListener, mut wake: StdUnixStream, shared: Arc<Shared>) {
     loop {
-        let (stream, _) = match listener.accept() {
-            Ok(accepted) => accepted,
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        // A byte or EOF on the wake socket means Drop is joining us.
+        let mut wake_byte = [0_u8; 1];
+        match wake.read(&mut wake_byte) {
+            Ok(0) | Ok(_) => return,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return,
+        }
+        let stream = match listener.accept() {
+            Ok((accepted, _)) => accepted,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) if shared.stop.load(Ordering::SeqCst) => return,
             Err(_) => continue,
         };
+        // Accepted streams must stay blocking for the relay threads.
+        let _ = stream.set_nonblocking(false);
         if shared.stop.load(Ordering::SeqCst) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return;

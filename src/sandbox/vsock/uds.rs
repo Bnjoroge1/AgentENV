@@ -954,6 +954,22 @@ mod tests {
         assert_eq!(&tail, b"bye");
     }
 
+    #[test]
+    fn fixture_drop_wakes_accept_without_the_device_path() {
+        let dir = TestDir::new("dropwake");
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        // Drop must not depend on connecting to the device path (a full
+        // backlog or an unlinked path used to deadlock the accept join).
+        fs::remove_file(muxer.uds_path()).unwrap();
+        let started = Instant::now();
+        drop(muxer);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "fixture Drop blocked for {:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn fixture_reset_aborts_live_streams_but_keeps_listeners() {
         let dir = TestDir::new("reset");
