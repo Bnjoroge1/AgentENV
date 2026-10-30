@@ -1,0 +1,538 @@
+//! In-process emulation of Firecracker's virtio-vsock host muxer.
+//!
+//! The fixture is used by unit tests (through `super::uds::tests`) and by
+//! integration tests (included with `#[path = "../src/sandbox/vsock/fixture.rs"]`),
+//! so it must only depend on `std` and `tokio`.
+//!
+//! Behaviour mirrored from Firecracker:
+//!
+//! * the device socket is `<dir>/vsock.sock`;
+//! * a host connection starts with `CONNECT <guest-port>\n` (at most 32 bytes
+//!   including the newline) and receives `OK <host-port>\n` only after the
+//!   guest accepts, where `host-port` lies in `[2^30, 2^31)`;
+//! * guest-initiated connections to port `N` appear at `<dir>/vsock.sock_N`;
+//! * at most 1023 connections exist at once, across both directions; the next
+//!   connection is closed instead of being established;
+//! * snapshot creation resets every live connection while guest listeners
+//!   survive (`reset_all`).
+#![allow(dead_code)] // The fixture API is intentionally wider than any one test.
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Read, Write},
+    os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    task::{Context, Poll},
+    thread,
+    time::Duration,
+};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{UnixListener as TokioUnixListener, UnixStream as TokioUnixStream};
+
+/// Firecracker's per-device connection limit (both directions, all ports).
+pub const FIRECRACKER_MAX_CONNECTIONS: usize = 1023;
+
+/// Guest ports at or above this value are reserved by Firecracker. Kept in
+/// sync with `uds::VSOCK_PORT_LIMIT`.
+pub const GUEST_PORT_LIMIT: u32 = 1 << 30;
+
+const MAX_CONNECT_BYTES: usize = 32;
+const HOST_PORT_BASE: u32 = 1 << 30;
+const HOST_PORT_END: u32 = 1 << 31;
+
+/// Path Firecracker dials for a guest-initiated connection to `port`.
+/// Mirrors `uds::service_socket_path`; keep the two in sync.
+pub fn service_path(vsock_uds: &Path, port: u32) -> PathBuf {
+    let mut path = vsock_uds.as_os_str().to_os_string();
+    path.push(format!("_{port}"));
+    PathBuf::from(path)
+}
+
+struct Shared {
+    root: PathBuf,
+    uds: PathBuf,
+    max_conns: usize,
+    handshake_timeout: Duration,
+    active: AtomicUsize,
+    next_id: AtomicU64,
+    next_host_port: AtomicU32,
+    stop: AtomicBool,
+    guest_listeners: Mutex<HashMap<u32, PathBuf>>,
+    live: Mutex<HashMap<u64, Vec<StdUnixStream>>>,
+    ack_reply: Mutex<Option<Vec<u8>>>,
+    ack_delay: Mutex<Duration>,
+}
+
+/// A fake Firecracker vsock device.
+pub struct FakeMuxer {
+    shared: Arc<Shared>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl FakeMuxer {
+    /// Starts a muxer bound at `<dir>/vsock.sock` with Firecracker's default
+    /// connection limit and a 5 second CONNECT handshake timeout.
+    pub fn new(dir: &Path) -> io::Result<Self> {
+        Self::with_limits(dir, FIRECRACKER_MAX_CONNECTIONS, Duration::from_secs(5))
+    }
+
+    /// Starts a muxer with test-friendly limits.
+    pub fn with_limits(
+        dir: &Path,
+        max_conns: usize,
+        handshake_timeout: Duration,
+    ) -> io::Result<Self> {
+        if max_conns == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connection limit must be positive",
+            ));
+        }
+        fs::create_dir_all(dir)?;
+        let uds = dir.join("vsock.sock");
+        match fs::remove_file(&uds) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let listener = StdUnixListener::bind(&uds)?;
+        let shared = Arc::new(Shared {
+            root: dir.to_path_buf(),
+            uds,
+            max_conns,
+            handshake_timeout,
+            active: AtomicUsize::new(0),
+            next_id: AtomicU64::new(0),
+            next_host_port: AtomicU32::new(HOST_PORT_BASE),
+            stop: AtomicBool::new(false),
+            guest_listeners: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
+            ack_reply: Mutex::new(None),
+            ack_delay: Mutex::new(Duration::ZERO),
+        });
+        let accept_shared = Arc::clone(&shared);
+        let accept_thread = thread::spawn(move || accept_loop(listener, accept_shared));
+        Ok(Self {
+            shared,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// Device socket path (`<dir>/vsock.sock`).
+    pub fn uds_path(&self) -> PathBuf {
+        self.shared.uds.clone()
+    }
+
+    /// Root directory passed to the constructor.
+    pub fn root(&self) -> &Path {
+        &self.shared.root
+    }
+
+    /// Registers a guest-side listener. Incoming host `CONNECT` requests for
+    /// `port` are dialled into this listener after it is accepted.
+    pub fn guest_listen(&self, port: u32) -> io::Result<GuestListener> {
+        validate_port(port)?;
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let path = self.shared.root.join(format!(".guest-{port}-{id}.sock"));
+        let _ = fs::remove_file(&path);
+        let listener = StdUnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        self.shared
+            .guest_listeners
+            .lock()
+            .expect("fixture mutex poisoned")
+            .insert(port, path.clone());
+        Ok(GuestListener {
+            shared: Arc::clone(&self.shared),
+            port,
+            path,
+            listener: TokioUnixListener::from_std(listener)?,
+        })
+    }
+
+    /// Emulates a guest connecting to CID 2 port `port`. The returned stream
+    /// is the guest end of the connection; the peer is whatever listens at
+    /// `<dir>/vsock.sock_<port>`.
+    pub async fn guest_dial(&self, port: u32) -> io::Result<GuestStream> {
+        validate_port(port)?;
+        let slot = ConnectionSlot::acquire(&self.shared)?;
+        let path = service_path(&self.shared.uds, port);
+        let stream = TokioUnixStream::connect(&path).await?;
+        let std_stream = stream.into_std()?;
+        let monitor = std_stream.try_clone()?;
+        let inner = TokioUnixStream::from_std(std_stream)?;
+        let live_id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .live
+            .lock()
+            .expect("fixture mutex poisoned")
+            .insert(live_id, vec![monitor]);
+        Ok(GuestStream {
+            inner,
+            shared: Arc::clone(&self.shared),
+            live_id,
+            _slot: slot,
+        })
+    }
+
+    /// Emulates Firecracker's snapshot `TRANSPORT_RESET`: every live stream is
+    /// shut down, registered guest listeners keep accepting.
+    pub fn reset_all(&self) {
+        let live = std::mem::take(
+            &mut *self
+                .shared
+                .live
+                .lock()
+                .expect("fixture mutex poisoned"),
+        );
+        for streams in live.values() {
+            for stream in streams {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Overrides the `OK <host-port>\n` reply for subsequent host-initiated
+    /// connections. Used to inject garbage or an oversized acknowledgement.
+    pub fn set_ack_reply(&self, reply: Option<Vec<u8>>) {
+        *self.shared.ack_reply.lock().expect("fixture mutex poisoned") = reply;
+    }
+
+    /// Delays the acknowledgement for subsequent host-initiated connections.
+    pub fn set_ack_delay(&self, delay: Duration) {
+        *self.shared.ack_delay.lock().expect("fixture mutex poisoned") = delay;
+    }
+
+    /// Number of connections currently counted against the device limit.
+    pub fn active_connections(&self) -> usize {
+        self.shared.active.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FakeMuxer {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept loop and let it observe the stop flag.
+        let _ = StdUnixStream::connect(&self.shared.uds);
+        if let Some(thread) = self.accept_thread.take() {
+            let _ = thread.join();
+        }
+        self.reset_all();
+        let _ = fs::remove_file(&self.shared.uds);
+    }
+}
+
+/// A registered guest-side listener (the guest end of host-initiated conns).
+pub struct GuestListener {
+    shared: Arc<Shared>,
+    port: u32,
+    path: PathBuf,
+    listener: TokioUnixListener,
+}
+
+impl GuestListener {
+    /// Accepts the next host-initiated connection.
+    pub async fn accept(&self) -> io::Result<TokioUnixStream> {
+        let (stream, _) = self.listener.accept().await?;
+        Ok(stream)
+    }
+
+    pub fn port(&self) -> u32 {
+        self.port
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for GuestListener {
+    fn drop(&mut self) {
+        let mut listeners = self
+            .shared
+            .guest_listeners
+            .lock()
+            .expect("fixture mutex poisoned");
+        if listeners.get(&self.port) == Some(&self.path) {
+            listeners.remove(&self.port);
+        }
+        drop(listeners);
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Guest end of a guest-initiated connection. Counts against the device
+/// connection limit until dropped.
+pub struct GuestStream {
+    inner: TokioUnixStream,
+    shared: Arc<Shared>,
+    live_id: u64,
+    _slot: ConnectionSlot,
+}
+
+impl GuestStream {
+    /// Borrows the underlying stream.
+    pub fn get_ref(&self) -> &TokioUnixStream {
+        &self.inner
+    }
+}
+
+impl std::fmt::Debug for GuestStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GuestStream")
+    }
+}
+
+impl Drop for GuestStream {
+    fn drop(&mut self) {
+        self.shared
+            .live
+            .lock()
+            .expect("fixture mutex poisoned")
+            .remove(&self.live_id);
+    }
+}
+
+impl AsyncRead for GuestStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GuestStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct ConnectionSlot {
+    shared: Arc<Shared>,
+}
+
+impl ConnectionSlot {
+    fn acquire(shared: &Arc<Shared>) -> io::Result<Self> {
+        let count = shared.active.fetch_add(1, Ordering::SeqCst);
+        if count >= shared.max_conns {
+            shared.active.fetch_sub(1, Ordering::SeqCst);
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "Firecracker vsock connection limit reached",
+            ));
+        }
+        Ok(Self {
+            shared: Arc::clone(shared),
+        })
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.shared.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn accept_loop(listener: StdUnixListener, shared: Arc<Shared>) {
+    loop {
+        let (stream, _) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if shared.stop.load(Ordering::SeqCst) => return,
+            Err(_) => continue,
+        };
+        if shared.stop.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let count = shared.active.fetch_add(1, Ordering::SeqCst);
+        if count >= shared.max_conns {
+            shared.active.fetch_sub(1, Ordering::SeqCst);
+            // Excess connections are dropped without a handshake, matching a
+            // device that has exhausted its connection table.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            continue;
+        }
+        let connection_shared = Arc::clone(&shared);
+        thread::spawn(move || {
+            handle_host_connection(stream, &connection_shared);
+            connection_shared.active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+fn handle_host_connection(mut host: StdUnixStream, shared: &Arc<Shared>) {
+    let _ = host.set_read_timeout(Some(shared.handshake_timeout));
+    let port = match read_connect_request(&mut host) {
+        Ok(port) => port,
+        Err(_) => return,
+    };
+    let guest_path = shared
+        .guest_listeners
+        .lock()
+        .expect("fixture mutex poisoned")
+        .get(&port)
+        .cloned();
+    let Some(guest_path) = guest_path else {
+        // Firecracker closes the host connection when nothing listens.
+        return;
+    };
+    let delay = *shared.ack_delay.lock().expect("fixture mutex poisoned");
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
+    let guest = match StdUnixStream::connect(&guest_path) {
+        Ok(guest) => guest,
+        Err(_) => return,
+    };
+    let reply = shared
+        .ack_reply
+        .lock()
+        .expect("fixture mutex poisoned")
+        .clone()
+        .unwrap_or_else(|| format!("OK {}\n", next_host_port(shared)).into_bytes());
+    if host.write_all(&reply).is_err() {
+        return;
+    }
+    let _ = host.set_read_timeout(None);
+
+    let live_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let monitors = host
+        .try_clone()
+        .and_then(|host_clone| Ok(vec![host_clone, guest.try_clone()?]));
+    if let Ok(monitors) = monitors {
+        shared
+            .live
+            .lock()
+            .expect("fixture mutex poisoned")
+            .insert(live_id, monitors);
+    }
+    relay_pair(host, guest);
+    shared
+        .live
+        .lock()
+        .expect("fixture mutex poisoned")
+        .remove(&live_id);
+}
+
+fn read_connect_request(stream: &mut StdUnixStream) -> io::Result<u32> {
+    let mut line = Vec::with_capacity(MAX_CONNECT_BYTES);
+    let mut byte = [0_u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "host closed before sending CONNECT",
+                ))
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+                if line.len() + 1 > MAX_CONNECT_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "CONNECT request exceeds 32 bytes",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let line = std::str::from_utf8(&line)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CONNECT is not UTF-8"))?;
+    let port = line
+        .strip_prefix("CONNECT ")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing CONNECT prefix"))?;
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CONNECT port is not numeric",
+        ));
+    }
+    let port: u32 = port
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CONNECT port overflows u32"))?;
+    validate_port(port)?;
+    Ok(port)
+}
+
+fn validate_port(port: u32) -> io::Result<()> {
+    if port == 0 || port >= GUEST_PORT_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("guest port {port} is outside the usable range"),
+        ));
+    }
+    Ok(())
+}
+
+/// Firecracker allocates host ports from the top half of the u32 space.
+fn next_host_port(shared: &Shared) -> u32 {
+    loop {
+        let current = shared.next_host_port.load(Ordering::Relaxed);
+        let next = if current + 1 >= HOST_PORT_END {
+            HOST_PORT_BASE
+        } else {
+            current + 1
+        };
+        if shared
+            .next_host_port
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return current;
+        }
+    }
+}
+
+fn relay_pair(host: StdUnixStream, guest: StdUnixStream) {
+    let (host_reader, guest_writer) = match (host.try_clone(), guest.try_clone()) {
+        (Ok(host_reader), Ok(guest_writer)) => (host_reader, guest_writer),
+        _ => return,
+    };
+    let forward = thread::spawn(move || copy_half(host_reader, guest_writer));
+    copy_half(guest, host);
+    let _ = forward.join();
+}
+
+fn copy_half(mut from: StdUnixStream, mut to: StdUnixStream) {
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                if to.write_all(&buf[..read]).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}
