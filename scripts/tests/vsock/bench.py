@@ -136,7 +136,10 @@ class HostService:
     def wait_for(self, prefix, timeout=180.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            line = self.readline(timeout=min(5.0, max(0.1, deadline - time.time())))
+            try:
+                line = self.readline(timeout=min(5.0, max(0.1, deadline - time.time())))
+            except TimeoutError:
+                continue
             if line.startswith(prefix):
                 return line
         raise TimeoutError(f"hostsvc {self.arguments[0]} never printed {prefix!r}")
@@ -226,20 +229,28 @@ def sudo(command):
 def setup_tap():
     """Creates a uniquely named tap for the optional TCP comparison."""
     name = f"avs{os.getpid() % 1000000}"[:15]
-    sudo(["ip", "link", "del", name])  # clear a stale device from a crash
-    for command in (
-        ["ip", "tuntap", "add", "dev", name, "mode", "tap", "user", str(os.getuid())],
-        ["ip", "addr", "add", f"{TAP_HOST_IP}/24", "dev", name],
-        ["ip", "link", "set", name, "up"],
-    ):
-        ok, detail = sudo(command)
+    if sudo(["ip", "link", "show", name])[0]:
+        raise RuntimeError(f"tap {name} already exists; refusing to touch it")
+    created = False
+    try:
+        for command in (
+            ["ip", "tuntap", "add", "dev", name, "mode", "tap", "user", str(os.getuid())],
+            ["ip", "addr", "add", f"{TAP_HOST_IP}/24", "dev", name],
+            ["ip", "link", "set", name, "up"],
+        ):
+            if command[1] == "tuntap":
+                created = True
+            ok, detail = sudo(command)
+            if not ok:
+                raise RuntimeError(f"tap setup failed ({' '.join(command)}): {detail}")
+        ok, detail = sudo(
+            ["iptables", "-I", "INPUT", "1", "-i", name, "-s", TAP_SUBNET, "-j", "ACCEPT"])
         if not ok:
-            raise RuntimeError(f"tap setup failed ({' '.join(command)}): {detail}")
-    sudo(["iptables", "-D", "INPUT", "-i", name, "-s", TAP_SUBNET, "-j", "ACCEPT"])
-    ok, detail = sudo(
-        ["iptables", "-I", "INPUT", "1", "-i", name, "-s", TAP_SUBNET, "-j", "ACCEPT"])
-    if not ok:
-        raise RuntimeError(f"iptables setup failed: {detail}")
+            raise RuntimeError(f"iptables setup failed: {detail}")
+    except Exception:
+        if created:
+            sudo(["ip", "link", "del", name])
+        raise
     return name
 
 
@@ -263,32 +274,39 @@ def boot(workdir, serial_log, tap=None):
         start_new_session=True,
     )
     wait_path(api_sock)
-    api(api_sock, "PUT", "/boot-source", {
-        "kernel_image_path": KERNEL,
-        "boot_args": "console=ttyS0 root=/dev/vda rw init=/init panic=1",
-    })
-    api(api_sock, "PUT", "/drives/rootfs", {
-        "drive_id": "rootfs",
-        "path_on_host": ROOTFS,
-        "is_root_device": True,
-        "is_read_only": False,
-    })
-    # Relative on purpose: the same literal is stored in the snapshot and is
-    # rebound against each process's own cwd on restore. This is the isolation
-    # property the design depends on.
-    api(api_sock, "PUT", "/vsock", {"guest_cid": 3, "uds_path": "vsock.sock"})
-    if tap:
-        api(api_sock, "PUT", "/network-interfaces/eth0", {
-            "iface_id": "eth0",
-            "host_dev_name": tap,
+    try:
+        api(api_sock, "PUT", "/boot-source", {
+            "kernel_image_path": KERNEL,
+            "boot_args": "console=ttyS0 root=/dev/vda rw init=/init panic=1",
         })
-    api(api_sock, "PUT", "/machine-config", {
-        "vcpu_count": VCPUS,
-        "mem_size_mib": MEM_MIB,
-        "smt": False,
-        "track_dirty_pages": False,
-    })
-    api(api_sock, "PUT", "/actions", {"action_type": "InstanceStart"})
+        api(api_sock, "PUT", "/drives/rootfs", {
+            "drive_id": "rootfs",
+            "path_on_host": ROOTFS,
+            "is_root_device": True,
+            "is_read_only": False,
+        })
+        # Relative on purpose: the same literal is stored in the snapshot and is
+        # rebound against each process's own cwd on restore. This is the isolation
+        # property the design depends on.
+        api(api_sock, "PUT", "/vsock", {"guest_cid": 3, "uds_path": "vsock.sock"})
+        if tap:
+            api(api_sock, "PUT", "/network-interfaces/eth0", {
+                "iface_id": "eth0",
+                "host_dev_name": tap,
+            })
+        api(api_sock, "PUT", "/machine-config", {
+            "vcpu_count": VCPUS,
+            "mem_size_mib": MEM_MIB,
+            "smt": False,
+            "track_dirty_pages": False,
+        })
+        api(api_sock, "PUT", "/actions", {"action_type": "InstanceStart"})
+    except Exception:
+        # Never leave an orphaned Firecracker behind when boot configuration
+        # fails half-way.
+        stop_firecracker(process)
+        serial_stream.close()
+        raise
     return process, api_sock, serial_stream, Serial(serial_path)
 
 
@@ -544,17 +562,22 @@ def main():
               int(values["ok"]) == CONNECTIONS, line)
 
         # --- max-conns shedding -------------------------------------------
-        echo = HostService(["echo", uds1 + "_5003", "8"])
+        # The oracle accepts any number of connections (echoing one byte each)
+        # and reports how many arrived, so a broken cap shows up as a ninth
+        # accept instead of being hidden by a listener that stops at eight.
+        echo = HostService(["shed-accept", uds1 + "_5003", "8", "2000"])
         services.append(echo)
         echo.wait_for("READY")
         line = guest_command(uds1, f"connect-many {SHED_SOCKET} 9")
-        echo_line = echo.wait_for("ECHO ", timeout=30)
+        echo_line = echo.wait_for("SHED_ACCEPTED", timeout=30)
         echo.stop()
         services.remove(echo)
         values = dict(re.findall(r"(\w+)=(\d+)", line))
+        accepted_by_host = int(dict(re.findall(r"(\w+)=(\d+)", echo_line))["n"])
         summary["shedding"] = {"guest": line, "host": echo_line}
         check("relay publish: max-conns sheds the 9th connection",
-              int(values.get("ok", 0)) == 8 and int(values.get("shed", 0)) == 1,
+              int(values.get("ok", 0)) == 8 and int(values.get("shed", 0)) == 1
+              and accepted_by_host == 8,
               f"{line} / {echo_line}")
 
         # --- idle timeout --------------------------------------------------

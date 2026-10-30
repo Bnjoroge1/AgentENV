@@ -144,7 +144,16 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
 /// but its backlog is full, which still counts as live.
 fn socket_is_live(path: &Path) -> io::Result<bool> {
     let (addr, addr_len) = unix_sockaddr(path)?;
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    // Non-blocking on purpose: a live listener whose accept queue is full
+    // reports EAGAIN, which still means live. A blocking connect would stall
+    // bind_service (and its per-port lock) for as long as the kernel allows.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -210,15 +219,19 @@ pub(crate) async fn connect_guest(
     timeout: Duration,
 ) -> io::Result<tokio::net::UnixStream> {
     validate_guest_port(port)?;
+    // Fix the deadline before enqueueing the blocking handshake so time spent
+    // waiting for a blocking-pool slot is charged to the caller's timeout.
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid_input("vsock connect timeout is too large"))?;
+    let async_deadline = tokio::time::Instant::from_std(deadline);
     let uds = vsock_uds.to_path_buf();
-    // The connect and handshake use poll(2) against an explicit deadline. Run
-    // them on the blocking pool so a stalled device socket (Firecracker's
-    // listener backlog can fill while the guest is descheduled) cannot pin a
-    // runtime worker.
-    let std_stream =
-        tokio::task::spawn_blocking(move || connect_guest_blocking(&uds, port, timeout))
-            .await
-            .map_err(|err| io::Error::other(format!("vsock handshake task failed: {err}")))??;
+    let task = tokio::task::spawn_blocking(move || connect_guest_blocking(&uds, port, deadline));
+    let std_stream = match tokio::time::timeout_at(async_deadline, task).await {
+        Ok(joined) => joined.map_err(|err| io::Error::other(format!("vsock handshake task failed: {err}")))??,
+        // The queued task observes the expired deadline and returns promptly.
+        Err(_) => return Err(timed_out("connecting to the Firecracker vsock socket")),
+    };
     // `connect_guest_blocking` leaves the socket non-blocking for tokio.
     tokio::net::UnixStream::from_std(std_stream)
 }
@@ -226,11 +239,11 @@ pub(crate) async fn connect_guest(
 fn connect_guest_blocking(
     vsock_uds: &Path,
     port: u32,
-    timeout: Duration,
+    deadline: Instant,
 ) -> io::Result<std::os::unix::net::UnixStream> {
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| invalid_input("vsock connect timeout is too large"))?;
+    if Instant::now() >= deadline {
+        return Err(timed_out("connecting to the Firecracker vsock socket"));
+    }
     let mut stream = connect_unix_nonblocking(vsock_uds, deadline)?;
     let request = format!("CONNECT {port}\n");
     write_all_deadline(&mut stream, request.as_bytes(), deadline)?;
@@ -714,6 +727,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn connect_guest_rejects_an_expired_deadline() {
+        let err = connect_guest(
+            Path::new("/nonexistent/vsock.sock"),
+            5000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    fn nonblocking_connect(path: &Path) -> io::Result<()> {
+        let (address, length) = unix_sockaddr(path)?;
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                &address as *const libc::sockaddr_un as *const libc::sockaddr,
+                length,
+            )
+        };
+        let result = if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        unsafe { libc::close(fd) };
+        result
+    }
+
+    #[tokio::test]
+    async fn bind_service_probes_a_full_backlog_without_blocking() {
+        let dir = TestDir::new("backlog");
+        let path = service_socket_path(&dir.uds(), 5000);
+        let live = StdUnixListener::bind(&path).unwrap();
+        let mut queued = 0;
+        for _ in 0..512 {
+            match nonblocking_connect(&path) {
+                Ok(()) => queued += 1,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        assert!(queued > 0, "could not fill the listener backlog");
+
+        let started = Instant::now();
+        let err = bind_service(&dir.uds(), 5000).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "liveness probe blocked for {:?} on a full accept queue",
+            started.elapsed()
+        );
+        drop(live);
     }
 
     #[tokio::test]

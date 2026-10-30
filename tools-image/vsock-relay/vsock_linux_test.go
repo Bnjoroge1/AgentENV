@@ -5,6 +5,9 @@ package main
 import (
 	"errors"
 	"net"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,8 +30,11 @@ func socketPair(t *testing.T) (int, int) {
 func TestClosedVsockConnNeverTouchesRecycledFD(t *testing.T) {
 	fd, originalPeer := socketPair(t)
 	defer unix.Close(originalPeer)
-	connection := newVsockConn(fd, vsockAddr{}, vsockAddr{})
-	closedFD := connection.fd
+	connection, err := newVsockConn(fd, vsockAddr{}, vsockAddr{})
+	if err != nil {
+		t.Fatalf("newVsockConn: %v", err)
+	}
+	closedFD := fd
 	if err := connection.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -96,7 +102,10 @@ func TestClosedVsockConnNeverTouchesRecycledFD(t *testing.T) {
 func TestConcurrentCloseAndIO(t *testing.T) {
 	fd, peer := socketPair(t)
 	defer unix.Close(peer)
-	connection := newVsockConn(fd, vsockAddr{}, vsockAddr{})
+	connection, err := newVsockConn(fd, vsockAddr{}, vsockAddr{})
+	if err != nil {
+		t.Fatalf("newVsockConn: %v", err)
+	}
 
 	var wait sync.WaitGroup
 	stop := make(chan struct{})
@@ -129,5 +138,109 @@ func TestConcurrentCloseAndIO(t *testing.T) {
 	// would have corrupted it.
 	if _, err := unix.GetsockoptInt(peer, unix.SOL_SOCKET, unix.SO_TYPE); err != nil {
 		t.Fatalf("peer socket invalid after concurrent close: %v", err)
+	}
+}
+
+// SR-05: an already-expired deadline must fail immediately, not wait forever
+// (a zero timeval used to mean "no timeout").
+func TestPastDeadlineFailsImmediately(t *testing.T) {
+	fd, peer := socketPair(t)
+	defer unix.Close(peer)
+	connection, err := newVsockConn(fd, vsockAddr{}, vsockAddr{})
+	if err != nil {
+		t.Fatalf("newVsockConn: %v", err)
+	}
+	defer connection.Close()
+	if err := connection.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	started := time.Now()
+	if _, err := connection.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("expired deadline took %s", elapsed)
+	}
+}
+
+// SR-02: idle connections must park in the runtime poller, not pin one OS
+// thread each.
+func threadCount(t *testing.T) int {
+	t.Helper()
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "Threads:") {
+			value, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "Threads:")))
+			if err != nil {
+				t.Fatalf("parse threads: %v", err)
+			}
+			return value
+		}
+	}
+	t.Fatal("Threads line not found")
+	return 0
+}
+
+func TestIdleConnectionsDoNotPinThreads(t *testing.T) {
+	baseline := threadCount(t)
+	const connections = 180
+	readers := make([]*vsockConn, 0, connections)
+	peers := make([]int, 0, connections)
+	for range connections {
+		fd, peer := socketPair(t)
+		connection, err := newVsockConn(fd, vsockAddr{}, vsockAddr{})
+		if err != nil {
+			t.Fatalf("newVsockConn: %v", err)
+		}
+		readers = append(readers, connection)
+		peers = append(peers, peer)
+		go func(connection *vsockConn) {
+			buffer := make([]byte, 1)
+			_, _ = connection.Read(buffer)
+		}(connection)
+	}
+	time.Sleep(200 * time.Millisecond)
+	idle := threadCount(t)
+	if idle > baseline+40 {
+		t.Fatalf("threads with %d idle connections = %d (baseline %d); blocked reads are pinning threads",
+			connections, idle, baseline)
+	}
+	for _, connection := range readers {
+		_ = connection.Close()
+	}
+	for _, peer := range peers {
+		_ = unix.Close(peer)
+	}
+}
+
+// Close must wake a blocked Accept and every later Accept must report
+// net.ErrClosed.
+func TestListenerCloseWakesAccept(t *testing.T) {
+	listener, err := listenVsock(5999)
+	if err != nil {
+		t.Skipf("AF_VSOCK listen unavailable here: %v", err)
+	}
+	accepted := make(chan error, 1)
+	go func() {
+		_, err := listener.Accept()
+		accepted <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	select {
+	case err := <-accepted:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("blocked Accept returned %v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not wake Accept")
+	}
+	if _, err := listener.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept after Close = %v, want net.ErrClosed", err)
 	}
 }

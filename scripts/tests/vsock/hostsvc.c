@@ -26,6 +26,8 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -375,6 +377,62 @@ static int hold_mode(const char *path, int connections) {
     }
 }
 
+// Accepts guest connections until <settle_ms> passes with no new one, echoes
+// one byte per connection, and holds them open. Unlike `echo`, this accepts an
+// unbounded number (up to the hard cap) so it is a real oracle for the relay's
+// --max-conns shedding: a broken cap is visible as an extra accept.
+static int shed_accept_mode(const char *path, int limit, int settle_ms) {
+    int listener = unix_listen(path);
+    if (listener < 0) {
+        say("ERROR listen %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    int flags = fcntl(listener, F_GETFL, 0);
+    if (flags < 0 || fcntl(listener, F_SETFL, flags | O_NONBLOCK) != 0) {
+        say("ERROR nonblocking listener: %s\n", strerror(errno));
+        return 1;
+    }
+    say("READY\n");
+    int accepted = 0;
+    int held[128];
+    uint64_t deadline = now_ns() + 20ULL * 1000000000ULL;
+    while (now_ns() < deadline) {
+        struct pollfd descriptor = {.fd = listener, .events = POLLIN};
+        int ready = poll(&descriptor, 1, settle_ms);
+        if (ready == 0) {
+            break;
+        }
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EAGAIN || errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        set_timeout(fd, 30);
+        char byte;
+        if (recv(fd, &byte, 1, 0) == 1) {
+            write_all(fd, &byte, 1);
+        }
+        if (accepted < (int)(sizeof held / sizeof held[0])) {
+            held[accepted] = fd;
+        }
+        accepted++;
+    }
+    close(listener);
+    (void)held;
+    say("SHED_ACCEPTED n=%d limit=%d\n", accepted, limit);
+    for (;;) {
+        pause();
+    }
+}
+
 // Moves `bytes` over an established connection, optionally waits for the
 // guest's length-delimited reply, and reports the write-elapsed throughput.
 static int ingress_on_fd(int fd, uint64_t bytes, const char *prefix, int expect_response) {
@@ -503,11 +561,12 @@ static int latency_mode(const char *uds, unsigned port, int samples, int warmup)
         return 1;
     }
     qsort(latencies, (size_t)recorded, sizeof *latencies, compare_u64);
-    uint64_t p50 = latencies[(size_t)((double)recorded * 0.50)];
-    uint64_t p99 = latencies[(size_t)((double)recorded * 0.99)];
-    if (p99 >= (uint64_t)recorded) {
-        p99 = latencies[recorded - 1];
+    uint64_t p50 = latencies[(size_t)recorded / 2];
+    size_t p99_index = ((size_t)recorded * 99) / 100;
+    if (p99_index >= (size_t)recorded) {
+        p99_index = (size_t)recorded - 1;
     }
+    uint64_t p99 = latencies[p99_index];
     say("LAT p50_ns=%llu p99_ns=%llu min_ns=%llu max_ns=%llu samples=%d\n",
         (unsigned long long)p50, (unsigned long long)p99,
         (unsigned long long)latencies[0], (unsigned long long)latencies[recorded - 1],
@@ -520,10 +579,14 @@ struct check_state {
     const char *uds;
     unsigned port;
     int ok;
+    pthread_barrier_t *barrier;
 };
 
 static void *check_connection(void *argument) {
     struct check_state *state = argument;
+    // All workers connect together so the test really exercises the
+    // simultaneous burst and not a slow sequential ramp.
+    pthread_barrier_wait(state->barrier);
     int fd = fc_connect(state->uds, state->port);
     if (fd < 0) {
         return NULL;
@@ -541,9 +604,15 @@ static void *check_connection(void *argument) {
 static int conncheck_mode(const char *uds, unsigned port, int connections) {
     struct check_state *states = calloc((size_t)connections, sizeof *states);
     pthread_t *threads = calloc((size_t)connections, sizeof *threads);
+    pthread_barrier_t barrier;
+    if (pthread_barrier_init(&barrier, NULL, (unsigned)connections) != 0) {
+        say("ERROR pthread_barrier_init\n");
+        return 1;
+    }
     for (int index = 0; index < connections; index++) {
         states[index].uds = uds;
         states[index].port = port;
+        states[index].barrier = &barrier;
         if (pthread_create(&threads[index], NULL, check_connection, &states[index]) != 0) {
             say("ERROR pthread_create\n");
             return 1;
@@ -554,6 +623,7 @@ static int conncheck_mode(const char *uds, unsigned port, int connections) {
         pthread_join(threads[index], NULL);
         ok += states[index].ok;
     }
+    pthread_barrier_destroy(&barrier);
     free(threads);
     free(states);
     say("CONNCHECK ok=%d fail=%d\n", ok, connections - ok);
@@ -580,6 +650,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "hold") == 0 && argc == 4) {
         return hold_mode(argv[2], atoi(argv[3]));
+    }
+    if (strcmp(argv[1], "shed-accept") == 0 && argc == 5) {
+        return shed_accept_mode(argv[2], atoi(argv[3]), atoi(argv[4]));
     }
     if (strcmp(argv[1], "ingress") == 0 && argc >= 5) {
         return ingress_mode(argv[2], (unsigned)atoi(argv[3]),
