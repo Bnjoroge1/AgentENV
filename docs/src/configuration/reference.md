@@ -355,7 +355,7 @@ existing snapshots and paused states without that field remain TCP-only.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | boolean | `false` | Attach one Firecracker vsock device and start the host broker for newly booted sandboxes. A setup failure fails the launch closed. |
-| `proxy_envd` | boolean | `false` | Use vsock only for reverse-proxy requests whose target is the sandbox control-plane port. Requires `enabled`; all other proxy traffic remains TCP. |
+| `proxy_envd` | boolean | `false` | Use vsock only for reverse-proxy requests whose target is the sandbox control-plane port. Requires `enabled` and `tools.control_plane_port = 49983` because the shipped relay is fixed to 49983; other proxy traffic remains TCP. |
 | `max_guest_connections` | integer | `768` | Per-sandbox cap for guest-initiated connections across all registered services. Leaves headroom below Firecracker's 1023-device limit. |
 | `max_connections_per_service` | integer | `256` | Per-sandbox cap for one guest-to-host service. Excess connections are closed immediately; accept loops never wait. |
 | `max_host_connections` | integer | `192` | Per-sandbox cap for host-initiated envd and shell connections, reserved from guest floods. |

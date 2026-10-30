@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
@@ -45,6 +46,10 @@ pub const UDS_FILE_NAME: &str = "vsock.sock";
 
 /// Accept errors that clear on their own (fd or buffer exhaustion).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+/// The relay/listener backlog is eight; reserve that many table entries per
+/// registered guest-to-host service so accepted plus queued connections stay
+/// within the configured sandbox guest cap.
+const SERVICE_BACKLOG_RESERVE: usize = 8;
 
 /// Firecracker keeps a connection whose host side closed in its table for up to
 /// `CONN_SHUTDOWN_TIMEOUT_MS` (2000 ms) even if the guest never closes its end.
@@ -349,6 +354,52 @@ struct Counters {
     host_shed: AtomicU64,
 }
 
+/// Balances the refusing gauge even when the accept task is aborted while it is
+/// in the refusing state.
+struct RefusingGuard {
+    active: bool,
+    counters: Arc<Counters>,
+    service: &'static str,
+}
+
+impl RefusingGuard {
+    fn new(counters: Arc<Counters>, service: &'static str) -> Self {
+        Self {
+            active: false,
+            counters,
+            service,
+        }
+    }
+
+    fn enter(&mut self) {
+        if self.active {
+            return;
+        }
+        self.active = true;
+        self.counters.breaker_refusing.fetch_add(1, Ordering::Relaxed);
+        metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.service).increment(1.0);
+    }
+
+    fn leave(&mut self, elapsed: Option<Duration>) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.counters.breaker_refusing.fetch_sub(1, Ordering::Relaxed);
+        metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.service).decrement(1.0);
+        if let Some(elapsed) = elapsed {
+            metrics::histogram!("agentenv_vsock_refusing_duration_seconds", "service" => self.service)
+                .record(elapsed.as_secs_f64());
+        }
+    }
+}
+
+impl Drop for RefusingGuard {
+    fn drop(&mut self) {
+        self.leave(None);
+    }
+}
+
 /// Point-in-time copy of an endpoint's counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VsockStats {
@@ -376,15 +427,17 @@ pub struct VsockStats {
 /// Holds one of the sandbox's host-connection permits until dropped.
 pub struct VsockStream {
     stream: UnixStream,
-    created_at: Instant,
-    max_lifetime: Duration,
+    lifetime_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     _permit: OwnedSemaphorePermit,
     _gauge: ActiveGuard,
 }
 
 impl VsockStream {
-    fn expired(&self) -> bool {
-        !self.max_lifetime.is_zero() && self.created_at.elapsed() >= self.max_lifetime
+    fn expired(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.get_mut()
+            .lifetime_sleep
+            .as_mut()
+            .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
     }
 
     fn lifetime_error() -> io::Error {
@@ -401,7 +454,7 @@ impl AsyncRead for VsockStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.expired() {
+        if self.as_mut().expired(cx) {
             return Poll::Ready(Err(Self::lifetime_error()));
         }
         Pin::new(&mut self.stream).poll_read(cx, buf)
@@ -414,21 +467,21 @@ impl AsyncWrite for VsockStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.expired() {
+        if self.as_mut().expired(cx) {
             return Poll::Ready(Err(Self::lifetime_error()));
         }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.expired() {
+        if self.as_mut().expired(cx) {
             return Poll::Ready(Err(Self::lifetime_error()));
         }
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.expired() {
+        if self.as_mut().expired(cx) {
             return Poll::Ready(Err(Self::lifetime_error()));
         }
         Pin::new(&mut self.stream).poll_shutdown(cx)
@@ -523,7 +576,17 @@ impl VsockEndpoint {
     ) -> io::Result<Self> {
         let uds_path = work_dir.join(UDS_FILE_NAME);
         let counters = Arc::new(Counters::default());
-        let guest_permits = Arc::new(Semaphore::new(limits.max_guest_connections));
+        let registered = services.registered();
+        let queued_reserve = registered
+            .len()
+            .saturating_mul(SERVICE_BACKLOG_RESERVE)
+            .min(limits.max_guest_connections.saturating_sub(1));
+        let guest_capacity = limits.max_guest_connections.saturating_sub(queued_reserve);
+        let service_capacity = limits
+            .max_connections_per_service
+            .saturating_sub(SERVICE_BACKLOG_RESERVE)
+            .max(1);
+        let guest_permits = Arc::new(Semaphore::new(guest_capacity));
         let mut bound = Vec::new();
         let mut pending = Vec::new();
 
@@ -532,7 +595,7 @@ impl VsockEndpoint {
                 let _ = std::fs::remove_file(path);
             }
         };
-        for (port, service) in services.registered() {
+        for (port, service) in registered {
             match uds::bind_service(&uds_path, port.port()) {
                 Ok(listener) => {
                     bound.push(uds::service_socket_path(&uds_path, port.port()));
@@ -556,7 +619,7 @@ impl VsockEndpoint {
                 sandbox_id,
                 port,
                 service,
-                service_permits: Arc::new(Semaphore::new(limits.max_connections_per_service)),
+                service_permits: Arc::new(Semaphore::new(service_capacity)),
                 guest_permits: Arc::clone(&guest_permits),
                 node_permits: Arc::clone(&limits.node_guest_permits),
                 fd_budget: limits.fd_budget.clone(),
@@ -565,8 +628,8 @@ impl VsockEndpoint {
                 counters: Arc::clone(&counters),
                 uds_path: uds_path.clone(),
                 closed: Arc::clone(&closed),
-                service_cap: limits.max_connections_per_service,
-                sandbox_cap: limits.max_guest_connections,
+                service_cap: service_capacity,
+                sandbox_cap: guest_capacity,
                 node_total: limits.node_guest_total,
                 trip: Arc::clone(&trip),
                 refuse_cooldown: limits.refuse_cooldown,
@@ -691,8 +754,8 @@ impl VsockEndpoint {
                 debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
                 Ok(VsockStream {
                     stream,
-                    created_at: Instant::now(),
-                    max_lifetime: inner.max_connection_lifetime,
+                    lifetime_sleep: (!inner.max_connection_lifetime.is_zero())
+                        .then(|| Box::pin(tokio::time::sleep(inner.max_connection_lifetime))),
                     _permit: permit,
                     _gauge: ActiveGuard::new("host", service.name()),
                 })
@@ -759,6 +822,25 @@ struct AcceptLoop {
 type LiveConnections = HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)>;
 
 impl AcceptLoop {
+    fn account_drained(&self) {
+        self.counters
+            .guest_shed_sandbox_cap
+            .fetch_add(1, Ordering::Relaxed);
+        self.counters.guest_lingering.fetch_add(1, Ordering::Relaxed);
+        let counters = Arc::clone(&self.counters);
+        tokio::spawn(async move {
+            tokio::time::sleep(TABLE_LINGER).await;
+            counters.guest_lingering.fetch_sub(1, Ordering::Relaxed);
+        });
+        metrics::counter!(
+            "agentenv_vsock_connections_total",
+            "direction" => "guest",
+            "service" => self.port.name(),
+            "outcome" => "shed_backlog"
+        )
+        .increment(1);
+    }
+
     async fn run(self, listener: UnixListener) {
         let mut listener = Some(listener);
         let mut refusing_since: Option<Instant> = None;
@@ -776,7 +858,8 @@ impl AcceptLoop {
         reopen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut trip_rx = self.trip.subscribe();
         let mut shed_logged = false;
-
+        let mut refusing_guard =
+            RefusingGuard::new(Arc::clone(&self.counters), self.port.name());
         // Starts the cool-down and closes the listener: queued, not yet
         // accepted connections are closed so no table entry outlives the
         // transition by more than the backlog that existed at that instant.
@@ -784,6 +867,7 @@ impl AcceptLoop {
             () => {
                 if let Some(bound) = listener.take() {
                     while let Some(Ok((queued, _))) = bound.accept().now_or_never() {
+                        self.account_drained();
                         drop(queued);
                     }
                     drop(bound);
@@ -793,10 +877,9 @@ impl AcceptLoop {
                     ));
                     refusing_since = Some(Instant::now());
                     self.trip.send_replace(());
+                    refusing_guard.enter();
                     self.counters.breaker_trips.fetch_add(1, Ordering::Relaxed);
-                    self.counters.breaker_refusing.fetch_add(1, Ordering::Relaxed);
                     metrics::counter!("agentenv_vsock_breaker_transitions_total", "service" => self.port.name(), "to" => "refusing").increment(1);
-                    metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name()).increment(1.0);
                     info!(sandbox_id = %self.sandbox_id, service = self.port.name(), "vsock service saturated; refusing connects");
                 }
             };
@@ -853,10 +936,8 @@ impl AcceptLoop {
                                 refusing_since = None;
                                 shed_logged = false;
                                 self.counters.breaker_reopens.fetch_add(1, Ordering::Relaxed);
-                                self.counters.breaker_refusing.fetch_sub(1, Ordering::Relaxed);
+                                refusing_guard.leave(Some(since.elapsed()));
                                 metrics::counter!("agentenv_vsock_breaker_transitions_total", "service" => self.port.name(), "to" => "listening").increment(1);
-                                metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name()).decrement(1.0);
-                                metrics::histogram!("agentenv_vsock_refusing_duration_seconds", "service" => self.port.name()).record(since.elapsed().as_secs_f64());
                                 info!(sandbox_id = %self.sandbox_id, service = self.port.name(), "vsock service reopened");
                             }
                             Err(err) => {
@@ -881,13 +962,6 @@ impl AcceptLoop {
                     }
                 }
             }
-        }
-        if refusing_since.is_some() {
-            self.counters
-                .breaker_refusing
-                .fetch_sub(1, Ordering::Relaxed);
-            metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name())
-                .decrement(1.0);
         }
     }
 
@@ -1033,8 +1107,8 @@ mod tests {
 
     fn limits() -> VsockLimits {
         VsockLimits {
-            max_guest_connections: 8,
-            max_connections_per_service: 4,
+            max_guest_connections: 32,
+            max_connections_per_service: 16,
             max_host_connections: 4,
             idle_timeout: Duration::from_secs(30),
             service_idle_timeouts: [Duration::from_secs(30); 3],
@@ -1278,8 +1352,8 @@ mod tests {
         services.register(ServicePort::CacheProxy, Arc::new(Hold));
         services.register(ServicePort::HostServices, Arc::new(Hold));
         let mut limits = limits();
-        limits.max_guest_connections = 6;
-        limits.max_connections_per_service = 3;
+        limits.max_guest_connections = 40;
+        limits.max_connections_per_service = 12;
         limits.node_guest_permits = Arc::new(Semaphore::new(5));
         limits.node_guest_total = 5;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
@@ -1341,8 +1415,8 @@ mod tests {
         services.register(ServicePort::GitMirror, Arc::new(Hold));
         services.register(ServicePort::CacheProxy, Arc::new(Hold));
         let mut limits = limits();
-        limits.max_guest_connections = 3;
-        limits.max_connections_per_service = 3;
+        limits.max_guest_connections = 30;
+        limits.max_connections_per_service = 12;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
 
         let mut open = vec![
@@ -1413,8 +1487,8 @@ mod tests {
         services.register(ServicePort::GitMirror, Arc::new(ReadToEof));
         services.register(ServicePort::CacheProxy, Arc::new(ReadToEof));
         let mut limits = limits();
-        limits.max_guest_connections = 50;
-        limits.max_connections_per_service = 3;
+        limits.max_guest_connections = 100;
+        limits.max_connections_per_service = 10;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
 
         let mut git = Vec::new();
@@ -1637,6 +1711,27 @@ mod muxer_tests {
 
         assert_eq!(&reply, b"PING");
         assert_eq!(endpoint.stats().host_connected, 1);
+    }
+
+    #[tokio::test]
+    async fn silent_host_stream_wakes_at_lifetime_deadline() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let mut limits = limits(8, 4, 4);
+        limits.max_connection_lifetime = Duration::from_millis(50);
+        let endpoint = broker(dir.path(), &limits);
+        let listener = muxer.guest_listen(u32::from(ENVD_PORT)).unwrap();
+        tokio::spawn(async move {
+            let _guest = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let mut stream = endpoint.connect(HostService::Envd).await.unwrap();
+        let started = Instant::now();
+        let err = stream.read(&mut [0_u8; 1]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[tokio::test]

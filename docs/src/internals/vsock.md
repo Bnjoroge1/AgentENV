@@ -39,6 +39,13 @@ retries transient `EAGAIN` errors caused by a full Firecracker AF_UNIX backlog.
 Host listeners accept promptly and shed excess connections by closing them;
 they never wait for a permit or handler before returning to `accept`.
 
+The repository currently registers no production handler for the guest-to-host
+git, cache, or host-services ports; those ports are extension points for the
+node integration. The reverse-proxy envd consumer is the production host-side
+vsock user. End-to-end flood tests install shim handlers explicitly and must
+not be read as proof that those three application services are wired in
+production.
+
 ## Lifecycle and persistence
 
 The broker binds service sockets in the sandbox work directory before
@@ -172,6 +179,13 @@ deadlines govern it. A handshake failure on a running sandbox maps to `502 Bad
 Gateway`; there is no silent TCP fallback that could mask a vsock failure.
 Non-envd proxy ports, readiness/init traffic, volume sync, and all traffic when
 the flags are off remain TCP.
+
+The endpoint owns accept loops and guest-handler tasks. A host-side
+`VsockStream` returned to a proxy/exec caller is caller-owned after return:
+`VsockEndpoint::shutdown()` cannot asynchronously revoke that already-returned
+stream. Normal sandbox stop kills Firecracker before endpoint teardown, which
+closes those streams; callers must also drop/timeout streams when a capture,
+pause or request cancellation requires an immediate reset.
 
 ### Threat model and trust boundaries
 

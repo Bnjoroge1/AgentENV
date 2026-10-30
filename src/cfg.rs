@@ -533,6 +533,11 @@ impl VsockConfig {
                 "tools.control_plane_port {control_plane_port} collides with a reserved vsock service port"
             );
         }
+        if self.proxy_envd && control_plane_port != 49_983 {
+            bail!(
+                "vsock.proxy_envd requires tools.control_plane_port = 49983 because the shipped guest relay is fixed to port 49983; configured {control_plane_port}"
+            );
+        }
         Ok(())
     }
 }
