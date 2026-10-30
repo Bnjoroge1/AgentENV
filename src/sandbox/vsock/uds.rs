@@ -431,9 +431,9 @@ fn validate_ack(ack: &[u8]) -> io::Result<u32> {
         return Err(invalid_data("malformed Firecracker vsock acknowledgement"));
     }
     let body = &ack[..ack.len() - 1];
-    let digits = body
-        .strip_prefix(b"OK ")
-        .ok_or_else(|| invalid_data("Firecracker vsock acknowledgement is missing the OK prefix"))?;
+    let digits = body.strip_prefix(b"OK ").ok_or_else(|| {
+        invalid_data("Firecracker vsock acknowledgement is missing the OK prefix")
+    })?;
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return Err(invalid_data(
             "Firecracker vsock acknowledgement has a non-numeric host port",
@@ -547,7 +547,10 @@ mod tests {
         assert!(name_len > 0);
         let base = dir.path().join("y".repeat(name_len));
         assert_eq!(
-            service_socket_path(&base, 5000).as_os_str().as_bytes().len(),
+            service_socket_path(&base, 5000)
+                .as_os_str()
+                .as_bytes()
+                .len(),
             MAX_SUN_PATH
         );
         let listener = bind_service(&base, 5000).expect("bind at exact limit");
@@ -694,9 +697,13 @@ mod tests {
     #[tokio::test]
     async fn connect_guest_rejects_reserved_ports_before_dialing() {
         for port in [0_u32, VSOCK_PORT_LIMIT] {
-            let err = connect_guest(Path::new("/nonexistent/vsock.sock"), port, Duration::from_millis(50))
-                .await
-                .unwrap_err();
+            let err = connect_guest(
+                Path::new("/nonexistent/vsock.sock"),
+                port,
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
     }
@@ -786,8 +793,8 @@ mod tests {
     async fn fixture_enforces_the_device_connection_limit() {
         let dir = TestDir::new("cap");
         let muxer = FakeMuxer::with_limits(dir.path(), 4, Duration::from_secs(2)).unwrap();
-        let host = tokio::net::UnixListener::bind(service_socket_path(&muxer.uds_path(), 5000))
-            .unwrap();
+        let host =
+            tokio::net::UnixListener::bind(service_socket_path(&muxer.uds_path(), 5000)).unwrap();
 
         let mut held = Vec::new();
         for _ in 0..4 {

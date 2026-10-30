@@ -185,13 +185,7 @@ impl FakeMuxer {
     /// Emulates Firecracker's snapshot `TRANSPORT_RESET`: every live stream is
     /// shut down, registered guest listeners keep accepting.
     pub fn reset_all(&self) {
-        let live = std::mem::take(
-            &mut *self
-                .shared
-                .live
-                .lock()
-                .expect("fixture mutex poisoned"),
-        );
+        let live = std::mem::take(&mut *self.shared.live.lock().expect("fixture mutex poisoned"));
         for streams in live.values() {
             for stream in streams {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -202,12 +196,20 @@ impl FakeMuxer {
     /// Overrides the `OK <host-port>\n` reply for subsequent host-initiated
     /// connections. Used to inject garbage or an oversized acknowledgement.
     pub fn set_ack_reply(&self, reply: Option<Vec<u8>>) {
-        *self.shared.ack_reply.lock().expect("fixture mutex poisoned") = reply;
+        *self
+            .shared
+            .ack_reply
+            .lock()
+            .expect("fixture mutex poisoned") = reply;
     }
 
     /// Delays the acknowledgement for subsequent host-initiated connections.
     pub fn set_ack_delay(&self, delay: Duration) {
-        *self.shared.ack_delay.lock().expect("fixture mutex poisoned") = delay;
+        *self
+            .shared
+            .ack_delay
+            .lock()
+            .expect("fixture mutex poisoned") = delay;
     }
 
     /// Number of connections currently counted against the device limit.
