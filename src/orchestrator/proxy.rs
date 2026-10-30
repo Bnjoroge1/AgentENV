@@ -8,7 +8,7 @@ use crate::types::SandboxId;
 pub struct ProxyTarget {
     pub ip: Ipv4Addr,
     /// vsock broker for this sandbox, present only when the node proxies envd
-    /// over vsock (`[sandbox.vsock].proxy_envd`) and the sandbox has one.
+    /// over vsock (`[vsock].proxy_envd`) and the sandbox has one.
     pub vsock: Option<VsockEndpoint>,
 }
 

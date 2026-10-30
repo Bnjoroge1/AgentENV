@@ -1601,7 +1601,7 @@ impl FirecrackerSandbox {
     /// the feature is enabled and the broker cannot be set up, the launch
     /// fails instead of silently degrading.
     fn bind_vsock_endpoint(&self, common: &FirecrackerCommonConfig) -> Result<Option<VsockEndpoint>> {
-        let settings = &ConfigManager::global_config().sandbox.vsock;
+        let settings = &ConfigManager::global_config().vsock;
         if common.vsock.is_none() || !settings.enabled {
             return Ok(None);
         }

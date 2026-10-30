@@ -224,7 +224,7 @@ poll_ms = 3
 # Hard deadline for one reseal, in seconds.
 # clone_reseal_timeout_secs = 10
 
-[sandbox.vsock]
+[vsock]
 # Opt-in virtio-vsock transport. Off by default: no device is attached and no
 # host listener is bound. Only newly created sandboxes gain a device; existing
 # snapshots, templates and paused sandboxes keep using TCP. KVM only (not

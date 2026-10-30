@@ -2918,7 +2918,6 @@ where
         // Only envd proxy traffic rides vsock, and only when the operator opted
         // in: everything else keeps the interaction-network route.
         let vsock = crate::cfg::ConfigManager::global_config()
-            .sandbox
             .vsock
             .proxy_envd
             .then(|| sandbox.vsock_endpoint())

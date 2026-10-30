@@ -2081,9 +2081,7 @@ mod tests {
 
     #[test]
     fn build_upstream_uri_preserves_path_and_query() {
-        let target = ProxyTarget {
-            ip: std::net::Ipv4Addr::LOCALHOST,
-        };
+        let target = ProxyTarget::new(std::net::Ipv4Addr::LOCALHOST);
 
         let uri =
             build_upstream_uri_with_scheme("http", &target, 8080, "echo/test", Some("foo=bar"))

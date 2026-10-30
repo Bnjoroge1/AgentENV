@@ -267,6 +267,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub sandbox_proxy: SandboxProxyConfig,
     #[config(nested)]
+    pub vsock: VsockConfig,
+    #[config(nested)]
     pub network: NetworkConfig,
     #[config(nested)]
     pub custom_extension: CustomExtensionConfig,
@@ -457,7 +459,7 @@ impl VsockConfig {
 
     fn validate(&self, control_plane_port: u16) -> Result<()> {
         if self.proxy_envd && !self.enabled {
-            bail!("sandbox.vsock.proxy_envd requires sandbox.vsock.enabled = true");
+            bail!("vsock.proxy_envd requires vsock.enabled = true");
         }
         if !self.enabled {
             return Ok(());
@@ -476,21 +478,21 @@ impl VsockConfig {
         ];
         for (name, value) in limits {
             if value == 0 {
-                bail!("sandbox.vsock.{name} must be greater than 0");
+                bail!("vsock.{name} must be greater than 0");
             }
         }
         if self.idle_timeout_secs == 0 || self.connect_timeout_ms == 0 {
-            bail!("sandbox.vsock.idle_timeout_secs and connect_timeout_ms must be greater than 0");
+            bail!("vsock.idle_timeout_secs and connect_timeout_ms must be greater than 0");
         }
         if self.max_connections_per_service > self.max_guest_connections {
             bail!(
-                "sandbox.vsock.max_connections_per_service must not exceed max_guest_connections"
+                "vsock.max_connections_per_service must not exceed max_guest_connections"
             );
         }
         if self.max_guest_connections + self.max_host_connections > Self::FIRECRACKER_MAX_CONNECTIONS
         {
             bail!(
-                "sandbox.vsock.max_guest_connections + max_host_connections must not exceed {} (Firecracker's per-device limit)",
+                "vsock.max_guest_connections + max_host_connections must not exceed {} (Firecracker's per-device limit)",
                 Self::FIRECRACKER_MAX_CONNECTIONS
             );
         }
@@ -522,8 +524,6 @@ pub struct SandboxConfig {
     /// at least 1; zero would fail every snapshot start.
     #[config(default = 10, env = "AENV_SANDBOX_CLONE_RESEAL_TIMEOUT_SECS")]
     pub clone_reseal_timeout_secs: u64,
-    #[config(nested)]
-    pub vsock: VsockConfig,
 }
 
 impl std::fmt::Debug for SandboxConfig {
@@ -1376,7 +1376,7 @@ impl AppConfig {
         if self.sandbox.clone_reseal_timeout_secs == 0 {
             bail!("sandbox.clone_reseal_timeout_secs must be greater than 0");
         }
-        self.sandbox.vsock.validate(self.tools.control_plane_port)?;
+        self.vsock.validate(self.tools.control_plane_port)?;
         Ok(())
     }
 

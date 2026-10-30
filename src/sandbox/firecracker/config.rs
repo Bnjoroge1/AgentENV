@@ -239,7 +239,7 @@ impl FirecrackerCommonConfig {
         common.rootfs_allow_shrink = config.ublk.overlaybd.allow_shrink;
         common.control_plane_port = config.tools.control_plane_port;
         // PVM is not validated with vsock: the flag never changes PVM behavior.
-        common.vsock = (config.sandbox.vsock.enabled
+        common.vsock = (config.vsock.enabled
             && config.virtualization_mode == crate::virtualization::VirtualizationMode::Kvm)
             .then(crate::sandbox::vsock::VsockDevice::standard);
         common.firecracker_work_base_dir = config.firecracker.work_dir.clone();

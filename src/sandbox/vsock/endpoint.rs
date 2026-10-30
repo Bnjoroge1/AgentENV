@@ -49,7 +49,6 @@ static NEXT_ENDPOINT_ID: AtomicU64 = AtomicU64::new(1);
 static NODE_GUEST_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(
         ConfigManager::global_config()
-            .sandbox
             .vsock
             .max_node_guest_connections,
     ))
