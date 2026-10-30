@@ -1813,7 +1813,7 @@ mod muxer_tests {
         let dir = tempfile::tempdir().unwrap();
         let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
         let _heavy = HEAVY.write().await;
-        let limits = limits(768, 768, 192).with_fd_budget(process_budget());
+        let limits = limits(64, 64, 192).with_fd_budget(process_budget());
         let endpoint = broker(dir.path(), &limits);
         spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
 
@@ -2021,7 +2021,7 @@ mod muxer_tests {
             )
             .unwrap(),
         );
-        let mut limits = limits(768, 768, 192).with_fd_budget(process_budget());
+        let mut limits = limits(64, 64, 192).with_fd_budget(process_budget());
         limits.refuse_cooldown = Duration::from_millis(2500);
         limits.table_linger = Duration::from_millis(2500);
         let endpoint = broker(dir.path(), &limits);
