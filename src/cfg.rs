@@ -443,10 +443,26 @@ pub struct VsockConfig {
     /// Node-wide cap on concurrent guest-initiated connections across sandboxes.
     #[config(default = 8192usize)]
     pub max_node_guest_connections: usize,
-    /// Close a guest-initiated connection after this many seconds without any
-    /// read or write progress.
+    /// Per-service inactivity policies for guest-to-host streams. Git and
+    /// cache are bounded HTTP request/response services; host-services has a
+    /// longer RPC budget. Zero disables the idle cutoff for a service.
+    #[config(default = 60u64)]
+    pub git_idle_timeout_secs: u64,
+    #[config(default = 60u64)]
+    pub cache_idle_timeout_secs: u64,
     #[config(default = 300u64)]
-    pub idle_timeout_secs: u64,
+    pub host_services_idle_timeout_secs: u64,
+    /// Reserved for host-to-guest policy documentation and future relay-side
+    /// enforcement; envd and shell are intentionally unbounded here.
+    #[config(default = 0u64)]
+    pub envd_idle_timeout_secs: u64,
+    #[config(default = 0u64)]
+    pub shell_idle_timeout_secs: u64,
+    /// Optional hostile-guest backstop. Zero (the default) means no transport
+    /// lifetime cutoff; application deadlines/keepalives govern long-lived
+    /// envd/Connect/SSH sessions.
+    #[config(default = 0u64)]
+    pub max_connection_lifetime_secs: u64,
     /// Maximum time to connect to a guest service and receive Firecracker's
     /// `OK` acknowledgement, in milliseconds.
     #[config(default = 5000u64)]
@@ -481,8 +497,14 @@ impl VsockConfig {
                 bail!("vsock.{name} must be greater than 0");
             }
         }
-        if self.idle_timeout_secs == 0 || self.connect_timeout_ms == 0 {
-            bail!("vsock.idle_timeout_secs and connect_timeout_ms must be greater than 0");
+        if self.git_idle_timeout_secs == 0
+            || self.cache_idle_timeout_secs == 0
+            || self.host_services_idle_timeout_secs == 0
+            || self.connect_timeout_ms == 0
+        {
+            bail!(
+                "vsock git/cache/host_services idle timeouts and connect_timeout_ms must be greater than 0"
+            );
         }
         if self.max_connections_per_service > self.max_guest_connections {
             bail!(

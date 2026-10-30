@@ -243,8 +243,16 @@ max_connections_per_service = 256
 max_host_connections = 192
 # Node-wide cap on concurrent guest-initiated connections across sandboxes.
 max_node_guest_connections = 8192
-# Close guest-initiated connections idle for this many seconds.
-idle_timeout_secs = 300
+# Guest-to-host idle policies (seconds): HTTP git/cache 60, host-services RPC
+# 300. EnvD and shell are long-lived and have no transport idle cutoff.
+git_idle_timeout_secs = 60
+cache_idle_timeout_secs = 60
+host_services_idle_timeout_secs = 300
+envd_idle_timeout_secs = 0
+shell_idle_timeout_secs = 0
+# Optional hostile-guest hard lifetime backstop. Zero leaves long-lived
+# envd/Connect/SSH streams governed by application keepalive/deadlines.
+max_connection_lifetime_secs = 0
 # Maximum time to reach a guest service (connect + Firecracker "OK"), in ms.
 connect_timeout_ms = 5000
 

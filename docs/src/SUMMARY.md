@@ -89,6 +89,7 @@
 
 - [System Architecture](./internals/architecture.md)
 - [Sandbox Network Architecture](./internals/networking.md)
+- [Virtio-vsock Transport](./internals/vsock.md)
 - [Sandbox Internals and Testing](./internals/sandbox-testing.md)
 - [Template Builder and Testing](./internals/template-builder-testing.md)
 - [BuildKit Template Builds](./internals/buildkit-template-builds.md)

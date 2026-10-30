@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 
 use super::registry::{GuestConnection, ServicePort, VsockService, VsockServices, SHELL_PORT};
@@ -61,6 +62,13 @@ pub struct VsockLimits {
     pub max_connections_per_service: usize,
     pub max_host_connections: usize,
     pub idle_timeout: Duration,
+    /// Guest-to-host idle budgets in ServicePort::ALL order (git, cache,
+    /// host-services). EnvD and shell are host-initiated and have no transport
+    /// idle cutoff.
+    pub service_idle_timeouts: [Duration; 3],
+    /// Hard upper bound on a guest-initiated connection, even when it appears
+    /// half-closed because Firecracker does not preserve AF_VSOCK half-close.
+    pub max_connection_lifetime: Duration,
     pub connect_timeout: Duration,
     node_guest_permits: Arc<Semaphore>,
 }
@@ -71,9 +79,15 @@ impl VsockLimits {
     pub fn from_config(config: &VsockConfig) -> Self {
         Self {
             max_guest_connections: config.max_guest_connections,
-            max_connections_per_service: config.max_connections_per_service,
             max_host_connections: config.max_host_connections,
-            idle_timeout: Duration::from_secs(config.idle_timeout_secs),
+            max_connections_per_service: config.max_connections_per_service,
+            idle_timeout: Duration::ZERO,
+            service_idle_timeouts: [
+                Duration::from_secs(config.git_idle_timeout_secs),
+                Duration::from_secs(config.cache_idle_timeout_secs),
+                Duration::from_secs(config.host_services_idle_timeout_secs),
+            ],
+            max_connection_lifetime: Duration::from_secs(config.max_connection_lifetime_secs),
             connect_timeout: Duration::from_millis(config.connect_timeout_ms),
             node_guest_permits: Arc::clone(&NODE_GUEST_PERMITS),
         }
@@ -84,6 +98,14 @@ impl VsockLimits {
     pub fn with_node_cap(mut self, max_node_guest_connections: usize) -> Self {
         self.node_guest_permits = Arc::new(Semaphore::new(max_node_guest_connections));
         self
+    }
+
+    fn idle_timeout_for(&self, port: ServicePort) -> Duration {
+        match port {
+            ServicePort::GitMirror => self.service_idle_timeouts[0],
+            ServicePort::CacheProxy => self.service_idle_timeouts[1],
+            ServicePort::HostServices => self.service_idle_timeouts[2],
+        }
     }
 }
 
@@ -115,9 +137,10 @@ pub(super) struct Activity {
 
 impl Activity {
     fn new() -> Arc<Self> {
+        let epoch = Instant::now();
         Arc::new(Self {
-            epoch: Instant::now(),
-            last_ms: AtomicU64::new(0),
+            epoch,
+            last_ms: AtomicU64::new(epoch.elapsed().as_millis() as u64),
         })
     }
 
@@ -161,6 +184,7 @@ struct Counters {
     guest_shed_sandbox_cap: AtomicU64,
     guest_shed_node_cap: AtomicU64,
     guest_idle_closed: AtomicU64,
+    guest_lifetime_closed: AtomicU64,
     guest_accept_errors: AtomicU64,
     host_connected: AtomicU64,
     host_failed: AtomicU64,
@@ -175,6 +199,7 @@ pub struct VsockStats {
     pub guest_shed_sandbox_cap: u64,
     pub guest_shed_node_cap: u64,
     pub guest_idle_closed: u64,
+    pub guest_lifetime_closed: u64,
     pub guest_accept_errors: u64,
     pub host_connected: u64,
     pub host_failed: u64,
@@ -186,8 +211,23 @@ pub struct VsockStats {
 /// Holds one of the sandbox's host-connection permits until dropped.
 pub struct VsockStream {
     stream: UnixStream,
+    created_at: Instant,
+    max_lifetime: Duration,
     _permit: OwnedSemaphorePermit,
     _gauge: ActiveGuard,
+}
+
+impl VsockStream {
+    fn expired(&self) -> bool {
+        !self.max_lifetime.is_zero() && self.created_at.elapsed() >= self.max_lifetime
+    }
+
+    fn lifetime_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "vsock host connection exceeded its maximum lifetime",
+        )
+    }
 }
 
 impl AsyncRead for VsockStream {
@@ -196,6 +236,9 @@ impl AsyncRead for VsockStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.expired() {
+            return Poll::Ready(Err(Self::lifetime_error()));
+        }
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
@@ -206,14 +249,23 @@ impl AsyncWrite for VsockStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.expired() {
+            return Poll::Ready(Err(Self::lifetime_error()));
+        }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.expired() {
+            return Poll::Ready(Err(Self::lifetime_error()));
+        }
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.expired() {
+            return Poll::Ready(Err(Self::lifetime_error()));
+        }
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -224,6 +276,7 @@ struct Inner {
     uds_path: PathBuf,
     envd_port: u16,
     connect_timeout: Duration,
+    max_connection_lifetime: Duration,
     host_permits: Arc<Semaphore>,
     counters: Arc<Counters>,
     closed: AtomicBool,
@@ -334,7 +387,8 @@ impl VsockEndpoint {
                 service_permits: Arc::new(Semaphore::new(limits.max_connections_per_service)),
                 guest_permits: Arc::clone(&guest_permits),
                 node_permits: Arc::clone(&limits.node_guest_permits),
-                idle_timeout: limits.idle_timeout,
+                idle_timeout: limits.idle_timeout_for(port),
+                max_connection_lifetime: limits.max_connection_lifetime,
                 counters: Arc::clone(&counters),
             };
             tasks.push(tokio::spawn(accept_loop.run(listener)).abort_handle());
@@ -356,6 +410,7 @@ impl VsockEndpoint {
                 uds_path,
                 envd_port,
                 connect_timeout: limits.connect_timeout,
+                max_connection_lifetime: limits.max_connection_lifetime,
                 host_permits: Arc::new(Semaphore::new(limits.max_host_connections)),
                 counters,
                 closed: AtomicBool::new(false),
@@ -396,6 +451,7 @@ impl VsockEndpoint {
             guest_accept_errors: load(&c.guest_accept_errors),
             host_connected: load(&c.host_connected),
             host_failed: load(&c.host_failed),
+            guest_lifetime_closed: load(&c.guest_lifetime_closed),
             host_shed: load(&c.host_shed),
         }
     }
@@ -424,7 +480,18 @@ impl VsockEndpoint {
             HostService::Shell => SHELL_PORT,
         };
         let started = Instant::now();
-        let result = uds::connect_guest(&inner.uds_path, port, inner.connect_timeout).await;
+        let result = match timeout(
+            inner.connect_timeout,
+            uds::connect_guest(&inner.uds_path, port, inner.connect_timeout),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "vsock CONNECT handshake exceeded endpoint deadline",
+            )),
+        };
         let status = if result.is_ok() { "ok" } else { "error" };
         metrics::histogram!("agentenv_vsock_connect_duration_seconds", "service" => service.name(), "status" => status)
             .record(started.elapsed().as_secs_f64());
@@ -435,6 +502,8 @@ impl VsockEndpoint {
                 debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
                 Ok(VsockStream {
                     stream,
+                    created_at: Instant::now(),
+                    max_lifetime: inner.max_connection_lifetime,
                     _permit: permit,
                     _gauge: ActiveGuard::new("host", service.name()),
                 })
@@ -468,14 +537,17 @@ struct AcceptLoop {
     guest_permits: Arc<Semaphore>,
     node_permits: Arc<Semaphore>,
     idle_timeout: Duration,
+    max_connection_lifetime: Duration,
     counters: Arc<Counters>,
 }
 
 impl AcceptLoop {
     async fn run(self, listener: UnixListener) {
         let mut connections: JoinSet<()> = JoinSet::new();
-        let mut live: HashMap<tokio::task::Id, (Arc<Activity>, AbortHandle)> = HashMap::new();
-        let sweep_period = (self.idle_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
+        let mut live: HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)> =
+            HashMap::new();
+        let sweep_period = (self.idle_timeout.min(self.max_connection_lifetime) / 4)
+            .clamp(Duration::from_millis(50), Duration::from_secs(1));
         let mut sweep = tokio::time::interval(sweep_period);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shed_logged = false;
@@ -507,11 +579,17 @@ impl AcceptLoop {
                     }
                 },
                 _ = sweep.tick() => {
-                    for (activity, handle) in live.values() {
-                        if activity.idle_for() >= self.idle_timeout {
+                    for (activity, accepted_at, handle) in live.values() {
+                        if !self.idle_timeout.is_zero() && activity.idle_for() >= self.idle_timeout {
                             handle.abort();
                             self.counters.guest_idle_closed.fetch_add(1, Ordering::Relaxed);
                             metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => "idle_closed").increment(1);
+                        } else if !self.max_connection_lifetime.is_zero()
+                            && accepted_at.elapsed() >= self.max_connection_lifetime
+                        {
+                            handle.abort();
+                            self.counters.guest_lifetime_closed.fetch_add(1, Ordering::Relaxed);
+                            metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => "lifetime_closed").increment(1);
                         }
                     }
                 }
@@ -523,7 +601,7 @@ impl AcceptLoop {
         &self,
         stream: UnixStream,
         connections: &mut JoinSet<()>,
-        live: &mut HashMap<tokio::task::Id, (Arc<Activity>, AbortHandle)>,
+        live: &mut HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)>,
         shed_logged: &mut bool,
     ) {
         let permits = match self.try_permits() {
@@ -549,6 +627,7 @@ impl AcceptLoop {
         metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => "accepted").increment(1);
 
         let activity = Activity::new();
+        activity.touch();
         let connection = GuestConnection::new(
             self.sandbox_id,
             self.port,
@@ -558,7 +637,7 @@ impl AcceptLoop {
         );
         let service = Arc::clone(&self.service);
         let handle = connections.spawn(async move { service.serve(connection).await });
-        live.insert(handle.id(), (activity, handle));
+        live.insert(handle.id(), (activity, Instant::now(), handle));
     }
 
     fn try_permits(&self) -> Result<[OwnedSemaphorePermit; 3], Shed> {
@@ -636,6 +715,8 @@ mod tests {
             max_connections_per_service: 4,
             max_host_connections: 4,
             idle_timeout: Duration::from_secs(30),
+            service_idle_timeouts: [Duration::from_secs(30); 3],
+            max_connection_lifetime: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(2),
             node_guest_permits: Arc::new(Semaphore::new(64)),
         }
@@ -870,6 +951,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fully_closed_guest_connection_is_reclaimed_when_upstream_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut limits = limits();
+        limits.max_guest_connections = 1;
+        limits.max_connections_per_service = 1;
+        limits.idle_timeout = Duration::from_secs(10);
+        limits.max_connection_lifetime = Duration::from_millis(300);
+        // Hold intentionally never observes guest EOF: it models a keep-alive
+        // upstream whose other side remains open after the guest closes.
+        let endpoint = bind(dir.path(), &limits, &services(ServicePort::GitMirror, Hold)).unwrap();
+
+        let first = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+        wait_until(|| endpoint.stats().guest_accepted == 1).await;
+        drop(first);
+
+        // Firecracker 1.15.1 can turn a guest full-close into a half-close at
+        // the host UDS boundary. Lifetime expiry, not EOF observation, must
+        // reclaim the permit and close the handler.
+        wait_until(|| endpoint.stats().guest_lifetime_closed >= 1).await;
+        let second = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+        drop(second);
+        wait_until(|| endpoint.stats().guest_accepted == 2).await;
+    }
+
+    #[tokio::test]
     async fn handler_panics_do_not_stop_the_accept_loop() {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Panics)).unwrap();
@@ -931,6 +1037,8 @@ mod muxer_tests {
             max_connections_per_service: per_service,
             max_host_connections: host,
             idle_timeout: Duration::from_secs(30),
+            service_idle_timeouts: [Duration::from_secs(30); 3],
+            max_connection_lifetime: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(2),
             node_guest_permits: Arc::new(Semaphore::new(100_000)),
         }
@@ -959,28 +1067,27 @@ mod muxer_tests {
     }
 
     #[tokio::test]
-    async fn host_connect_streams_both_ways_and_preserves_half_close() {
+    async fn host_connect_streams_both_ways_without_half_close() {
         let dir = tempfile::tempdir().unwrap();
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let endpoint = broker(dir.path(), &limits(8, 4, 4));
         let listener = muxer.guest_listen(u32::from(ENVD_PORT)).unwrap();
         let guest = tokio::spawn(async move {
             let mut stream = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.unwrap();
-            // The host half-closed; the guest can still answer.
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).await.unwrap();
             stream.write_all(&request.to_ascii_uppercase()).await.unwrap();
         });
 
         let mut stream = endpoint.connect(HostService::Envd).await.unwrap();
         stream.write_all(b"ping").await.unwrap();
-        stream.shutdown().await.unwrap();
-        let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await.unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await.unwrap();
         guest.await.unwrap();
 
-        assert_eq!(reply, b"PING");
+        assert_eq!(&reply, b"PING");
         assert_eq!(endpoint.stats().host_connected, 1);
+
     }
 
     #[tokio::test]

@@ -345,6 +345,35 @@ The managed seed is node-local persistent state and must be included in backups 
 
 Configure `AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED` with the same value on every runtime node in a clustered deployment. Standalone runtime nodes use their managed seed when it is unset.
 
+## `[vsock]`
+
+Opt-in virtio-vsock transport for KVM sandboxes. All traffic remains on TCP
+when `enabled = false` (the default). This feature is not validated on PVM.
+Only newly booted sandboxes whose common config records a vsock device use it;
+existing snapshots and paused states without that field remain TCP-only.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Attach one Firecracker vsock device and start the host broker for newly booted sandboxes. A setup failure fails the launch closed. |
+| `proxy_envd` | boolean | `false` | Use vsock only for reverse-proxy requests whose target is the sandbox control-plane port. Requires `enabled`; all other proxy traffic remains TCP. |
+| `max_guest_connections` | integer | `768` | Per-sandbox cap for guest-initiated connections across all registered services. Leaves headroom below Firecracker's 1023-device limit. |
+| `max_connections_per_service` | integer | `256` | Per-sandbox cap for one guest-to-host service. Excess connections are closed immediately; accept loops never wait. |
+| `max_host_connections` | integer | `192` | Per-sandbox cap for host-initiated envd and shell connections, reserved from guest floods. |
+| `max_node_guest_connections` | integer | `8192` | Node-wide cap for guest-initiated connections. |
+| `git_idle_timeout_secs` | integer | `60` | Inactivity cutoff for smart-HTTP git connections. |
+| `cache_idle_timeout_secs` | integer | `60` | Inactivity cutoff for cache HTTP connections. |
+| `host_services_idle_timeout_secs` | integer | `300` | Inactivity cutoff for host-services RPC connections. |
+| `envd_idle_timeout_secs` | integer | `0` | Reserved for relay-side policy; envd/Connect streams are not transport-idle-cut off by the host broker. |
+| `shell_idle_timeout_secs` | integer | `0` | Reserved for relay-side policy; shell/SSH sessions are not transport-idle-cut off by the host broker. |
+| `max_connection_lifetime_secs` | integer | `0` | Optional hostile-guest backstop. Zero keeps long-lived envd/Connect/SSH streams governed by application deadlines and keepalives. |
+| `connect_timeout_ms` | integer | `5000` | Deadline for a host-to-guest Firecracker CONNECT handshake. |
+
+The guest relay's fixed ports are 5000 (git mirror), 5001 (cache), and 5003
+(host services); 5002 is reserved, 5004 is shell/SSH, and envd uses
+`tools.control_plane_port` (normally 49983). Ports at or above `2^30` are
+never accepted. Guest services are a fixed allowlist; the guest cannot select
+an arbitrary host path or port.
+
 ## `[volume]`
 
 | Key | Type | Default | Description |
