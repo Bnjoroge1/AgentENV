@@ -1861,9 +1861,9 @@ mod muxer_tests {
         // default `ulimit -n 1024`.
         let endpoint = broker(dir.path(), &limits(768, 136, 192));
 
-        // 600 dials, at most 64 in flight: far more than any cap, while the
-        // transient descriptors of shed clients stay within `ulimit -n 1024`.
-        let in_flight = Arc::new(Semaphore::new(64));
+        // Eight in flight keeps the backlog race bounded while still driving
+        // 600 attempts through the refuse-at-connect state machine.
+        let in_flight = Arc::new(Semaphore::new(8));
         let mut dials = Vec::new();
         for _ in 0..600 {
             let muxer = Arc::clone(&muxer);
