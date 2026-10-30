@@ -596,6 +596,7 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.shutdown();
+        metrics::gauge!("agentenv_vsock_endpoints").decrement(1.0);
     }
 }
 
