@@ -1819,20 +1819,22 @@ mod muxer_tests {
 
         // Hostile guest: keep dialing, as many as the device allows, forever.
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let dialed = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
         let mut flood = Vec::new();
         for _ in 0..16 {
-            let (muxer, stop, dialed) =
-                (Arc::clone(&muxer), Arc::clone(&stop), Arc::clone(&dialed));
+            let (muxer, stop, attempts) =
+                (Arc::clone(&muxer), Arc::clone(&stop), Arc::clone(&attempts));
             flood.push(tokio::spawn(async move {
                 let mut held = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
+                    attempts.fetch_add(1, Ordering::Relaxed);
                     let Ok(mut stream) = muxer.guest_dial(ServicePort::GitMirror.port()).await
                     else {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                         continue;
                     };
-                    dialed.fetch_add(1, Ordering::Relaxed);
+                    // `guest_dial` succeeded; the broker may still refuse the
+                    // queued stream after the breaker closes the listener.
                     // A connection the broker sheds is reset by Firecracker and
                     // frees its device slot; only admitted ones stay held.
                     let admitted = stream.write_all(b"x").await.is_ok()
@@ -1871,7 +1873,11 @@ mod muxer_tests {
             task.await.unwrap();
         }
 
-        assert!(dialed.load(Ordering::Relaxed) > 100, "flood did not run");
+        assert!(
+            attempts.load(Ordering::Relaxed) > 1000,
+            "flood did not run: {} attempts",
+            attempts.load(Ordering::Relaxed)
+        );
         assert!(
             worst < Duration::from_secs(1),
             "host connect stalled for {worst:?}"
