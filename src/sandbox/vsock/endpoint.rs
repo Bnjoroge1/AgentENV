@@ -896,3 +896,278 @@ mod tests {
         assert_eq!(stats.guest_shed_service_cap + stats.guest_shed_sandbox_cap, 0);
     }
 }
+
+/// Broker behavior against the fake Firecracker muxer: handshake, caps under
+/// flood, and snapshot resets.
+#[cfg(test)]
+mod muxer_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::sandbox::vsock::fixture::FakeMuxer;
+
+    const ENVD_PORT: u16 = 49983;
+
+    struct Hold;
+
+    #[async_trait]
+    impl VsockService for Hold {
+        async fn serve(&self, mut connection: GuestConnection) {
+            // Echo until the peer goes away so admitted connections are usable.
+            let mut buf = [0u8; 64];
+            while let Ok(n) = connection.read(&mut buf).await {
+                if n == 0 || connection.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn limits(guest: usize, per_service: usize, host: usize) -> VsockLimits {
+        VsockLimits {
+            max_guest_connections: guest,
+            max_connections_per_service: per_service,
+            max_host_connections: host,
+            idle_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(2),
+            node_guest_permits: Arc::new(Semaphore::new(100_000)),
+        }
+    }
+
+    fn broker(dir: &Path, limits: &VsockLimits) -> VsockEndpoint {
+        let services = VsockServices::new();
+        services.register(ServicePort::GitMirror, Arc::new(Hold));
+        VsockEndpoint::bind(SandboxId::new(), dir, ENVD_PORT, limits, &services).unwrap()
+    }
+
+    /// Guest side of envd: accepts host connections and echoes.
+    fn spawn_guest_echo(listener: crate::sandbox::vsock::fixture::GuestListener) {
+        tokio::spawn(async move {
+            while let Ok(mut stream) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn host_connect_streams_both_ways_and_preserves_half_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        let listener = muxer.guest_listen(u32::from(ENVD_PORT)).unwrap();
+        let guest = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            // The host half-closed; the guest can still answer.
+            stream.write_all(&request.to_ascii_uppercase()).await.unwrap();
+        });
+
+        let mut stream = endpoint.connect(HostService::Envd).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        guest.await.unwrap();
+
+        assert_eq!(reply, b"PING");
+        assert_eq!(endpoint.stats().host_connected, 1);
+    }
+
+    #[tokio::test]
+    async fn host_connect_fails_when_nothing_listens_in_the_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let _muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+
+        assert!(endpoint.connect(HostService::Shell).await.is_err());
+        assert_eq!(endpoint.stats().host_failed, 1);
+        // The failed attempt released its permit.
+        for _ in 0..8 {
+            assert!(endpoint.connect(HostService::Shell).await.is_err());
+        }
+        assert_eq!(endpoint.stats().host_shed, 0);
+    }
+
+    #[tokio::test]
+    async fn host_cap_sheds_without_queueing_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 2));
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        let first = endpoint.connect(HostService::Envd).await.unwrap();
+        let second = endpoint.connect(HostService::Envd).await.unwrap();
+        let started = Instant::now();
+        let err = endpoint.connect(HostService::Envd).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_millis(200), "must not wait for a slot");
+        assert_eq!(endpoint.stats().host_shed, 1);
+
+        drop(first);
+        let third = endpoint.connect(HostService::Envd).await.unwrap();
+        drop((second, third));
+    }
+
+    #[tokio::test]
+    async fn malformed_or_oversized_acknowledgement_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        for reply in [
+            b"ERR nope\n".to_vec(),
+            b"OK \n".to_vec(),
+            b"OK 12x\n".to_vec(),
+            vec![b'O'; 4096],
+            b"OK 1073741824\r\nOK 1\n".to_vec(),
+        ] {
+            muxer.set_ack_reply(Some(reply.clone()));
+            assert!(
+                endpoint.connect(HostService::Envd).await.is_err(),
+                "accepted bad ack {reply:?}"
+            );
+        }
+        muxer.set_ack_reply(None);
+        endpoint.connect(HostService::Envd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_acknowledgement_times_out_and_releases_the_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let mut slow = limits(8, 4, 1);
+        slow.connect_timeout = Duration::from_millis(300);
+        let endpoint = broker(dir.path(), &slow);
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        muxer.set_ack_delay(Duration::from_secs(3));
+        let started = Instant::now();
+        assert!(endpoint.connect(HostService::Envd).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        muxer.set_ack_delay(Duration::ZERO);
+        endpoint.connect(HostService::Envd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_reset_drops_streams_and_new_connections_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        let mut before = endpoint.connect(HostService::Envd).await.unwrap();
+        before.write_all(b"a").await.unwrap();
+        before.read_exact(&mut [0u8; 1]).await.unwrap();
+
+        muxer.reset_all();
+
+        let mut buf = [0u8; 1];
+        assert!(matches!(before.read(&mut buf).await, Ok(0) | Err(_)));
+        let mut after = endpoint.connect(HostService::Envd).await.unwrap();
+        after.write_all(b"b").await.unwrap();
+        after.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"b");
+        // Host listeners survive a reset: the guest can dial again.
+        let mut guest = muxer.guest_dial(ServicePort::GitMirror.port()).await.unwrap();
+        guest.write_all(b"c").await.unwrap();
+        guest.read_exact(&mut buf).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn five_hundred_guest_connections_are_capped_and_shed_observably() {
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
+        let endpoint = broker(dir.path(), &limits(768, 256, 192));
+
+        let mut dials = Vec::new();
+        for _ in 0..600 {
+            let muxer = Arc::clone(&muxer);
+            dials.push(tokio::spawn(async move {
+                let mut stream = muxer.guest_dial(ServicePort::GitMirror.port()).await.ok()?;
+                // An admitted connection echoes; a shed one reads EOF.
+                stream.write_all(b"x").await.ok()?;
+                let mut byte = [0u8; 1];
+                match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await {
+                    Ok(Ok(1)) => Some(stream),
+                    _ => None,
+                }
+            }));
+        }
+        let mut admitted = Vec::new();
+        for dial in dials {
+            if let Some(stream) = dial.await.unwrap() {
+                admitted.push(stream);
+            }
+        }
+
+        let stats = endpoint.stats();
+        assert_eq!(admitted.len(), 256, "{stats:?}");
+        assert_eq!(stats.guest_accepted, 256);
+        assert_eq!(stats.guest_shed_service_cap, 600 - 256);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn guest_flood_cannot_starve_or_stall_host_initiated_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
+        let endpoint = broker(dir.path(), &limits(768, 768, 192));
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        // Hostile guest: keep dialing, as many as the device allows, forever.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let mut flood = Vec::new();
+        for _ in 0..16 {
+            let (muxer, stop, dialed) = (Arc::clone(&muxer), Arc::clone(&stop), Arc::clone(&dialed));
+            flood.push(tokio::spawn(async move {
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    match muxer.guest_dial(ServicePort::GitMirror.port()).await {
+                        Ok(stream) => {
+                            dialed.fetch_add(1, Ordering::Relaxed);
+                            held.push(stream);
+                            if held.len() > 100 {
+                                held.remove(0);
+                            }
+                        }
+                        Err(_) => tokio::task::yield_now().await,
+                    }
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Host-initiated connections keep working at full speed meanwhile.
+        let mut worst = Duration::ZERO;
+        for round in 0..200u32 {
+            let started = Instant::now();
+            let mut stream = endpoint.connect(HostService::Envd).await.unwrap();
+            stream.write_all(&round.to_be_bytes()).await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(u32::from_be_bytes(reply), round);
+            worst = worst.max(started.elapsed());
+        }
+        stop.store(true, Ordering::Relaxed);
+        for task in flood {
+            task.await.unwrap();
+        }
+
+        assert!(dialed.load(Ordering::Relaxed) > 100, "flood did not run");
+        assert!(worst < Duration::from_secs(1), "host connect stalled for {worst:?}");
+        assert_eq!(endpoint.stats().host_failed, 0);
+    }
+}
