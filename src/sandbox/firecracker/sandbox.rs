@@ -1331,12 +1331,10 @@ impl FirecrackerSandbox {
         let snapshot_result = self.snapshot_to_dir(snapshot_dir).await;
         match snapshot_result {
             Ok(snapshot) => {
-                if let Some(endpoint) = self.vsock.take() {
-                    self.vsock = Some(
-                        endpoint
-                            .reset_connections()
-                            .context("reset vsock connections after capture")?,
-                    );
+                if let Some(endpoint) = self.vsock.as_ref() {
+                    endpoint
+                        .reset_connections()
+                        .context("reset vsock connections after capture")?;
                 }
                 Ok(snapshot)
             }

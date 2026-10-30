@@ -24,7 +24,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use futures::FutureExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -47,10 +46,11 @@ pub const UDS_FILE_NAME: &str = "vsock.sock";
 
 /// Accept errors that clear on their own (fd or buffer exhaustion).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
-/// The relay/listener backlog is eight; reserve that many table entries per
-/// registered guest-to-host service so accepted plus queued connections stay
-/// within the configured sandbox guest cap.
-const SERVICE_BACKLOG_RESERVE: usize = 8;
+/// The relay/listener backlog is eight, and Linux accepts one connection beyond
+/// the configured backlog (`queue_len > sk_max_ack_backlog`), so reserve nine
+/// table entries per registered guest-to-host service. Accepted plus queued
+/// connections then stay within the configured sandbox guest cap.
+const SERVICE_BACKLOG_RESERVE: usize = 9;
 
 /// Firecracker keeps a connection whose host side closed in its table for up to
 /// `CONN_SHUTDOWN_TIMEOUT_MS` (2000 ms) even if the guest never closes its end.
@@ -502,7 +502,10 @@ struct ResetHandle {
 
 impl ResetHandle {
     fn new(stream: &UnixStream) -> io::Result<Arc<Self>> {
-        let fd = unsafe { libc::dup(stream.as_raw_fd()) };
+        // F_DUPFD_CLOEXEC atomically duplicates without leaking the connected
+        // socket into Firecracker or other long-lived children; plain dup()
+        // would clear FD_CLOEXEC.
+        let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -530,27 +533,16 @@ struct Inner {
     host_permits: Arc<Semaphore>,
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
+    generation: AtomicU64,
     host_streams: Mutex<Vec<std::sync::Weak<ResetHandle>>>,
     handlers: Vec<(ServicePort, Arc<dyn VsockService>)>,
     limits: VsockLimits,
     tasks: Mutex<Vec<AbortHandle>>,
-    bound: Vec<PathBuf>,
+    bound: Mutex<Vec<PathBuf>>,
 }
 
 impl Inner {
-    fn shutdown(&self) {
-        for stream in self
-            .host_streams
-            .lock()
-            .expect("vsock host stream list poisoned")
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-        {
-            stream.reset();
-        }
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    fn stop_listeners(&self) {
         for task in self
             .tasks
             .lock()
@@ -559,13 +551,40 @@ impl Inner {
         {
             task.abort();
         }
-        for path in &self.bound {
-            if let Err(err) = std::fs::remove_file(path) {
-                if err.kind() != io::ErrorKind::NotFound {
-                    warn!(path = %path.display(), error = %err, "failed to unlink vsock socket");
-                }
-            }
+        for path in self
+            .bound
+            .lock()
+            .expect("vsock bound list poisoned")
+            .drain(..)
+        {
+            let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+impl Inner {
+    fn reset_streams(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut streams = self
+            .host_streams
+            .lock()
+            .expect("vsock host stream list poisoned");
+        streams.retain(|weak| {
+            if let Some(stream) = weak.upgrade() {
+                stream.reset();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn shutdown(&self) {
+        self.reset_streams();
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.stop_listeners();
         info!(
             sandbox_id = %self.sandbox_id,
             endpoint = self.id,
@@ -701,11 +720,12 @@ impl VsockEndpoint {
                 host_permits: Arc::new(Semaphore::new(limits.max_host_connections)),
                 counters,
                 closed,
+                generation: AtomicU64::new(0),
                 host_streams: Mutex::new(Vec::new()),
                 handlers: registered,
                 limits: limits.clone(),
                 tasks: Mutex::new(tasks),
-                bound,
+                bound: Mutex::new(bound),
             }),
         })
     }
@@ -770,6 +790,7 @@ impl VsockEndpoint {
                 "vsock host connection cap reached",
             ));
         };
+        let connect_generation = inner.generation.load(Ordering::Acquire);
         let port = match service {
             HostService::Envd => u32::from(inner.envd_port),
             HostService::Shell => SHELL_PORT,
@@ -799,11 +820,20 @@ impl VsockEndpoint {
                 metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "accepted").increment(1);
                 debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
                 let reset = ResetHandle::new(&stream)?;
-                inner
+                let mut host_streams = inner
                     .host_streams
                     .lock()
-                    .expect("vsock host stream list poisoned")
-                    .push(Arc::downgrade(&reset));
+                    .expect("vsock host stream list poisoned");
+                if inner.closed.load(Ordering::Acquire)
+                    || inner.generation.load(Ordering::Acquire) != connect_generation
+                {
+                    reset.reset();
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "vsock connection was reset during capture",
+                    ));
+                }
+                host_streams.push(Arc::downgrade(&reset));
                 Ok(VsockStream {
                     stream,
                     lifetime_sleep: (!inner.max_connection_lifetime.is_zero())
@@ -821,29 +851,54 @@ impl VsockEndpoint {
         }
     }
 
-    /// Cancels all endpoint-owned streams/tasks and rebinds fresh listeners on
-    /// the same Firecracker work-directory path. The Firecracker root socket is
-    /// not owned by the broker.
-    pub fn reset_connections(&self) -> io::Result<Self> {
+    /// Cancels endpoint-owned streams/tasks and rebinds fresh listeners while
+    /// preserving this endpoint's Arc identity for cached proxy routes.
+    pub fn reset_connections(&self) -> io::Result<()> {
         let inner = &self.inner;
+        inner.reset_streams();
+        inner.stop_listeners();
         let parent = inner.uds_path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "vsock endpoint path has no parent",
             )
         })?;
-        inner.shutdown();
         let services = VsockServices::new();
         for (port, handler) in &inner.handlers {
             services.register(*port, Arc::clone(handler));
         }
-        Self::bind(
+        let fresh = Self::bind(
             inner.sandbox_id,
             parent,
             inner.envd_port,
             &inner.limits,
             &services,
-        )
+        )?;
+        inner
+            .tasks
+            .lock()
+            .expect("vsock task list poisoned")
+            .extend(
+                fresh
+                    .inner
+                    .tasks
+                    .lock()
+                    .expect("fresh vsock task list poisoned")
+                    .drain(..),
+            );
+        inner
+            .bound
+            .lock()
+            .expect("vsock bound list poisoned")
+            .extend(
+                fresh
+                    .inner
+                    .bound
+                    .lock()
+                    .expect("fresh vsock bound list poisoned")
+                    .drain(..),
+            );
+        Ok(())
     }
 
     /// Aborts every accept loop and connection task and unlinks the sockets.
@@ -900,27 +955,6 @@ struct AcceptLoop {
 type LiveConnections = HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)>;
 
 impl AcceptLoop {
-    fn account_drained(&self) {
-        self.counters
-            .guest_shed_sandbox_cap
-            .fetch_add(1, Ordering::Relaxed);
-        self.counters
-            .guest_lingering
-            .fetch_add(1, Ordering::Relaxed);
-        let counters = Arc::clone(&self.counters);
-        tokio::spawn(async move {
-            tokio::time::sleep(TABLE_LINGER).await;
-            counters.guest_lingering.fetch_sub(1, Ordering::Relaxed);
-        });
-        metrics::counter!(
-            "agentenv_vsock_connections_total",
-            "direction" => "guest",
-            "service" => self.port.name(),
-            "outcome" => "shed_backlog"
-        )
-        .increment(1);
-    }
-
     async fn run(self, listener: UnixListener) {
         let mut listener = Some(listener);
         let mut refusing_since: Option<Instant> = None;
@@ -945,10 +979,10 @@ impl AcceptLoop {
         macro_rules! start_refusing {
             () => {
                 if let Some(bound) = listener.take() {
-                    while let Some(Ok((queued, _))) = bound.accept().now_or_never() {
-                        self.account_drained();
-                        drop(queued);
-                    }
+                    // Close the listener first: queued connects are reset by the
+                    // kernel and bounded by SERVICE_BACKLOG_RESERVE. Keeping it
+                    // bound while draining would let the guest refill the queue
+                    // and create unaccounted Firecracker table entries.
                     drop(bound);
                     let _ = std::fs::remove_file(uds::service_socket_path(
                         &self.uds_path,
@@ -1432,7 +1466,7 @@ mod tests {
         services.register(ServicePort::HostServices, Arc::new(Hold));
         let mut limits = limits();
         limits.max_guest_connections = 40;
-        limits.max_connections_per_service = 11;
+        limits.max_connections_per_service = 12;
         limits.node_guest_permits = Arc::new(Semaphore::new(5));
         limits.node_guest_total = 5;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
@@ -1496,8 +1530,8 @@ mod tests {
         services.register(ServicePort::GitMirror, Arc::new(Hold));
         services.register(ServicePort::CacheProxy, Arc::new(Hold));
         let mut limits = limits();
-        limits.max_guest_connections = 19;
-        limits.max_connections_per_service = 11;
+        limits.max_guest_connections = 21;
+        limits.max_connections_per_service = 12;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
 
         let mut open = vec![
@@ -1525,7 +1559,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut limits = limits();
         limits.max_guest_connections = 100;
-        limits.max_connections_per_service = 18;
+        limits.max_connections_per_service = 19;
         let endpoint = bind(
             dir.path(),
             &limits,
@@ -1569,7 +1603,7 @@ mod tests {
         services.register(ServicePort::CacheProxy, Arc::new(ReadToEof));
         let mut limits = limits();
         limits.max_guest_connections = 100;
-        limits.max_connections_per_service = 11;
+        limits.max_connections_per_service = 12;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
 
         let mut git = Vec::new();
@@ -1797,6 +1831,38 @@ mod muxer_tests {
     }
 
     #[tokio::test]
+    async fn reset_handle_dup_preserves_cloexec() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let handle = ResetHandle::new(&stream).unwrap();
+        let flags = unsafe { libc::fcntl(handle.fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "fcntl F_GETFD failed: {}",
+            io::Error::last_os_error()
+        );
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    #[tokio::test]
+    async fn reset_rejects_a_connect_that_finishes_after_reset() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
+        muxer.set_ack_delay(Duration::from_millis(300));
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        let connecting = endpoint.clone();
+        let connect = tokio::spawn(async move { connecting.connect(HostService::Envd).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        endpoint.reset_connections().unwrap();
+        let result = connect.await.unwrap();
+        assert!(
+            result.is_err(),
+            "a connect completing after reset must be rejected"
+        );
+    }
+
+    #[tokio::test]
     async fn reset_connections_closes_host_streams_and_rebinds_services() {
         let _light = HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
@@ -1809,19 +1875,19 @@ mod muxer_tests {
         let mut old_reply = [0_u8; 3];
         old.read_exact(&mut old_reply).await.unwrap();
 
-        let fresh = endpoint.reset_connections().unwrap();
+        endpoint.reset_connections().unwrap();
         let mut buf = [0_u8; 1];
         let closed = tokio::time::timeout(Duration::from_secs(1), old.read(&mut buf))
             .await
             .expect("capture reset must wake the old stream");
         assert!(matches!(closed, Ok(0) | Err(_)));
 
-        let mut new_stream = fresh.connect(HostService::Envd).await.unwrap();
+        let mut new_stream = endpoint.connect(HostService::Envd).await.unwrap();
         new_stream.write_all(b"new").await.unwrap();
         let mut new_reply = [0_u8; 3];
         new_stream.read_exact(&mut new_reply).await.unwrap();
         assert_eq!(&new_reply, b"new");
-        assert_eq!(fresh.stats().host_failed, 0);
+        assert_eq!(endpoint.stats().host_failed, 0);
     }
 
     #[tokio::test]
