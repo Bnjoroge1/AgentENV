@@ -16,13 +16,14 @@
 # docker (to build the relay exactly like the tools drive does), gcc, and
 # e2fsprogs (mkfs.ext4).
 set -euo pipefail
-cd "$(dirname "$0")"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
 
 FC="${FC:-/home/bnjoroge/vsock-bench/firecracker}"
 KERNEL="${KERNEL:-/home/bnjoroge/aenv-bake-kernel/vmlinux.bin}"
 GO_IMAGE="${GO_IMAGE:-golang:1.25.9-bookworm}"
 if [ -z "${RELAY_SRC:-}" ]; then
-  RELAY_SRC="$(cd "$(dirname "$0")/../../../tools-image/vsock-relay" && pwd)"
+  RELAY_SRC="$(cd "$SCRIPT_DIR/../../../tools-image/vsock-relay" && pwd)"
 fi
 RELAY_SRC="$(cd "$RELAY_SRC" && pwd)"
 
