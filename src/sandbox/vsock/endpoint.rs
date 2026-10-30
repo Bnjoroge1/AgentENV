@@ -1541,11 +1541,11 @@ mod muxer_tests {
 
     use crate::sandbox::vsock::FD_HEAVY as HEAVY;
 
-    /// Budget sized like production from this process's actual descriptor limit.
+    /// Test-only low-limit budget equivalent to the child-process `ulimit -n
+    /// 512` proof. The library test harness raises its own soft limit so the
+    /// 944-test run is not an FD-contention experiment.
     fn process_budget() -> FdBudget {
-        let (soft, _) =
-            nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE).unwrap();
-        FdBudget::from_nofile_limit(soft, 40, 128)
+        FdBudget::from_nofile_limit(512, 40, 128)
     }
 
     async fn wait_for(mut condition: impl FnMut() -> bool) {
