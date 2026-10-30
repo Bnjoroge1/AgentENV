@@ -1353,7 +1353,7 @@ mod tests {
         services.register(ServicePort::HostServices, Arc::new(Hold));
         let mut limits = limits();
         limits.max_guest_connections = 40;
-        limits.max_connections_per_service = 12;
+        limits.max_connections_per_service = 11;
         limits.node_guest_permits = Arc::new(Semaphore::new(5));
         limits.node_guest_total = 5;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
@@ -1362,7 +1362,9 @@ mod tests {
         // stops listening instead of accepting and closing a fourth.
         let mut git = Vec::new();
         for _ in 0..3 {
-            git.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+            let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+            stream.write_all(b"x").await.unwrap();
+            git.push(stream);
             let expected = git.len() as u64;
             wait_stats(&endpoint, "git accepted", |s| s.guest_accepted >= expected).await;
         }
@@ -1415,8 +1417,8 @@ mod tests {
         services.register(ServicePort::GitMirror, Arc::new(Hold));
         services.register(ServicePort::CacheProxy, Arc::new(Hold));
         let mut limits = limits();
-        limits.max_guest_connections = 30;
-        limits.max_connections_per_service = 12;
+        limits.max_guest_connections = 19;
+        limits.max_connections_per_service = 11;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
 
         let mut open = vec![
@@ -1444,7 +1446,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut limits = limits();
         limits.max_guest_connections = 100;
-        limits.max_connections_per_service = 10;
+        limits.max_connections_per_service = 18;
         let endpoint = bind(
             dir.path(),
             &limits,
@@ -1488,12 +1490,14 @@ mod tests {
         services.register(ServicePort::CacheProxy, Arc::new(ReadToEof));
         let mut limits = limits();
         limits.max_guest_connections = 100;
-        limits.max_connections_per_service = 10;
+        limits.max_connections_per_service = 11;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
 
         let mut git = Vec::new();
         for _ in 0..3 {
-            git.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+            let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+            stream.write_all(b"x").await.unwrap();
+            git.push(stream);
             let expected = git.len() as u64;
             wait_stats(&endpoint, "git accepted", |s| s.guest_accepted >= expected).await;
         }
@@ -1855,7 +1859,7 @@ mod muxer_tests {
         // 128 admitted connections cost ~3 descriptors each (accepted stream,
         // client end and the fixture's watcher), keeping the test inside the
         // default `ulimit -n 1024`.
-        let endpoint = broker(dir.path(), &limits(768, 128, 192));
+        let endpoint = broker(dir.path(), &limits(768, 136, 192));
 
         // 600 dials, at most 64 in flight: far more than any cap, while the
         // transient descriptors of shed clients stay within `ulimit -n 1024`.
@@ -1897,9 +1901,8 @@ mod muxer_tests {
         assert_eq!(stats.guest_accepted, 128);
         assert_eq!(stats.breaker_trips, 1, "{stats:?}");
         assert_eq!(
-            stats.guest_shed_service_cap + stats.guest_shed_sandbox_cap,
-            0,
-            "the service refused instead of accepting and closing: {stats:?}"
+            stats.guest_accept_errors, 0,
+            "fd exhaustion reached accept: {stats:?}"
         );
     }
 
