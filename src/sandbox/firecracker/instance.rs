@@ -13,7 +13,7 @@ use firecracker_client::models::{mmds_config::Version as MmdsVersion, MmdsConfig
 use firecracker_client::models::{
     Balloon, BootSource, DirtyMemoryRanges, Drive, InstanceActionInfo, Logger,
     MachineConfiguration, MemoryBackend, NetworkInterface, NetworkOverride, RateLimiter,
-    SnapshotCreateParams, SnapshotLoadParams, Vm,
+    SnapshotCreateParams, SnapshotLoadParams, Vm, Vsock,
 };
 use hyper::Method;
 use nix::sys::signal::{kill, Signal};
@@ -471,6 +471,21 @@ impl FirecrackerInstance {
             .request_no_content(Method::PUT, &path, Some(&iface))
             .await
             .with_context(|| format!("Failed to add network interface {}", iface_id))
+    }
+
+    /// Configures the virtio-vsock device.
+    /// Pre-boot only.
+    ///
+    /// `uds_path` is deliberately relative: Firecracker runs with the sandbox
+    /// work dir as its working directory, stores the literal string in
+    /// snapshots and re-binds it relative to the restored process's directory.
+    pub async fn set_vsock(&self, guest_cid: u32, uds_path: &str) -> Result<()> {
+        let guest_cid = i32::try_from(guest_cid).context("vsock guest CID does not fit in i32")?;
+        let vsock = Vsock::new(guest_cid, uds_path.to_string());
+        self.client
+            .request_no_content(Method::PUT, "/vsock", Some(&vsock))
+            .await
+            .context("Failed to set vsock device")
     }
 
     /// Configures Firecracker MMDS V2 for a network interface.

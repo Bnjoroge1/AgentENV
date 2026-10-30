@@ -19,12 +19,19 @@ use futures::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
-    rt::TokioExecutor,
+    client::legacy::{
+        connect::{Connected, Connection, HttpConnector},
+        Client,
+    },
+    rt::{TokioExecutor, TokioIo},
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::watch,
+    time::timeout,
+};
 use tokio_tungstenite::{
-    connect_async,
+    client_async, connect_async,
     tungstenite::{
         self,
         client::IntoClientRequest,
@@ -42,6 +49,7 @@ use crate::{
         SandboxState,
     },
     prometheus::HttpRouteSource,
+    sandbox::vsock::{HostService, VsockEndpoint, VsockStream},
     types::SandboxId,
 };
 
@@ -50,12 +58,20 @@ use crate::api::impls::auth::{API_KEY_HEADER, ENVD_ACCESS_TOKEN_HEADER};
 
 /// Shared outbound HTTP client for the client-facing reverse proxy.
 pub(crate) type ProxyClient = Client<HttpConnector, Body>;
-type UpstreamWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Upstream websocket transport: the interaction network, or vsock for envd
+/// when the route carries a vsock endpoint.
+enum UpstreamWebSocket {
+    Tcp(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>),
+    Vsock(WebSocketStream<VsockStream>),
+}
 
 struct ResolvedProxyRequest {
     sandbox_id: SandboxId,
     upstream_uri: Uri,
     original_host: Option<HeaderValue>,
+    /// Set only for envd traffic on a route that carries a vsock endpoint.
+    vsock: Option<VsockEndpoint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +155,89 @@ pub(crate) fn build_proxy_client() -> ProxyClient {
     Client::builder(TokioExecutor::new())
         .pool_max_idle_per_host(0)
         .build(connector)
+}
+
+/// Connector that ignores the request URI and dials envd through one sandbox's
+/// vsock endpoint. The client built around it never pools (`max_idle = 0`), so
+/// every request opens a fresh vsock connection and a stream can never outlive
+/// the endpoint generation it was dialed on. A failed handshake surfaces as a
+/// connect error, which the proxy maps to 502 exactly like a failed TCP
+/// connect; there is deliberately no fallback to TCP.
+#[derive(Clone)]
+struct VsockConnector {
+    endpoint: VsockEndpoint,
+}
+
+impl tower::Service<Uri> for VsockConnector {
+    type Response = TokioIo<VsockStream>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<Box<dyn Future<Output = std::io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _destination: Uri) -> Self::Future {
+        let endpoint = self.endpoint.clone();
+        Box::pin(async move { endpoint.connect(HostService::Envd).await.map(TokioIo::new) })
+    }
+}
+
+impl Connection for VsockStream {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+/// Client for one vsock request. Building it is two `Arc` allocations; with the
+/// pool disabled it spawns nothing.
+fn build_vsock_client(endpoint: VsockEndpoint) -> Client<VsockConnector, Body> {
+    Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .build(VsockConnector { endpoint })
+}
+
+/// Sends one proxied HTTP request: over the sandbox's vsock endpoint when the
+/// route carries one for this port, otherwise over the interaction network.
+async fn send_upstream_request(
+    api_impl: &ApiImpl,
+    vsock: Option<VsockEndpoint>,
+    request: Request,
+) -> Result<Response<Incoming>, hyper_util::client::legacy::Error> {
+    match vsock {
+        Some(endpoint) => {
+            metrics::counter!("agentenv_vsock_proxy_requests_total", "kind" => "http")
+                .increment(1);
+            build_vsock_client(endpoint).request(request).await
+        }
+        None => api_impl.proxy_client().request(request).await,
+    }
+}
+
+/// WebSocket handshake counterpart of [`send_upstream_request`].
+async fn connect_upstream_websocket(
+    vsock: Option<VsockEndpoint>,
+    request: http::Request<()>,
+) -> Result<(UpstreamWebSocket, http::Response<Option<Vec<u8>>>), tungstenite::Error> {
+    match vsock {
+        Some(endpoint) => {
+            metrics::counter!("agentenv_vsock_proxy_requests_total", "kind" => "websocket")
+                .increment(1);
+            let stream = endpoint
+                .connect(HostService::Envd)
+                .await
+                .map_err(tungstenite::Error::Io)?;
+            client_async(request, stream)
+                .await
+                .map(|(socket, response)| (UpstreamWebSocket::Vsock(socket), response))
+        }
+        None => connect_async(request)
+            .await
+            .map(|(socket, response)| (UpstreamWebSocket::Tcp(socket), response)),
+    }
 }
 
 pub(crate) fn router<I>(api_impl: I) -> Router
@@ -429,6 +528,7 @@ async fn proxy_http_request(
         sandbox_id,
         upstream_uri,
         original_host,
+        vsock,
     } = resolved;
 
     sanitize_request_headers(&mut parts.headers);
@@ -469,7 +569,7 @@ async fn proxy_http_request(
     let (body, activity_rx) = track_request_body_activity(body);
     let upstream_request = Request::from_parts(parts, body);
     let upstream_response_result = match wait_for_upstream_response_headers_with_activity_timeout(
-        api_impl.proxy_client().request(upstream_request),
+        send_upstream_request(api_impl, vsock, upstream_request),
         activity_rx,
     )
     .await
@@ -612,6 +712,7 @@ async fn proxy_websocket_request(
         sandbox_id,
         upstream_uri,
         original_host,
+        vsock,
     } = resolved;
 
     sanitize_websocket_request_headers(&mut parts.headers);
@@ -637,7 +738,7 @@ async fn proxy_websocket_request(
 
     let (upstream_websocket, upstream_response) = match timeout(
         PROXY_WEBSOCKET_HANDSHAKE_TIMEOUT,
-        connect_async(upstream_request),
+        connect_upstream_websocket(vsock, upstream_request),
     )
     .await
     {
@@ -784,6 +885,7 @@ async fn resolve_proxy_request(
         sandbox_id,
         upstream_uri,
         original_host: parts.headers.get(header::HOST).cloned(),
+        vsock: target.vsock_for_port(target_port).cloned(),
     })
 }
 
@@ -1103,6 +1205,23 @@ async fn bridge_websocket_streams(
     upstream_socket: UpstreamWebSocket,
     sandbox_id: String,
 ) {
+    match upstream_socket {
+        UpstreamWebSocket::Tcp(upstream) => {
+            bridge_streams(client_socket, upstream, sandbox_id).await
+        }
+        UpstreamWebSocket::Vsock(upstream) => {
+            bridge_streams(client_socket, upstream, sandbox_id).await
+        }
+    }
+}
+
+async fn bridge_streams<S>(
+    client_socket: WebSocket,
+    upstream_socket: WebSocketStream<S>,
+    sandbox_id: String,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let (client_sender, client_receiver) = client_socket.split();
     let (upstream_sender, upstream_receiver) = upstream_socket.split();
 
@@ -1113,11 +1232,13 @@ async fn bridge_websocket_streams(
     tokio::join!(client_to_upstream, upstream_to_client);
 }
 
-async fn forward_client_messages(
+async fn forward_client_messages<S>(
     mut client_receiver: futures::stream::SplitStream<WebSocket>,
-    mut upstream_sender: futures::stream::SplitSink<UpstreamWebSocket, TungsteniteMessage>,
+    mut upstream_sender: futures::stream::SplitSink<WebSocketStream<S>, TungsteniteMessage>,
     sandbox_id: &str,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     while let Some(message) = client_receiver.next().await {
         let message = match message {
             Ok(message) => message,
@@ -1143,11 +1264,13 @@ async fn forward_client_messages(
     let _ = upstream_sender.close().await;
 }
 
-async fn forward_upstream_messages(
-    mut upstream_receiver: futures::stream::SplitStream<UpstreamWebSocket>,
+async fn forward_upstream_messages<S>(
+    mut upstream_receiver: futures::stream::SplitStream<WebSocketStream<S>>,
     mut client_sender: futures::stream::SplitSink<WebSocket, WebSocketMessage>,
     sandbox_id: &str,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     while let Some(message) = upstream_receiver.next().await {
         let message = match message {
             Ok(message) => message,

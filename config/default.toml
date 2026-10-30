@@ -223,6 +223,31 @@ poll_ms = 3
 # clone_reseal = true
 # Hard deadline for one reseal, in seconds.
 # clone_reseal_timeout_secs = 10
+
+[sandbox.vsock]
+# Opt-in virtio-vsock transport. Off by default: no device is attached and no
+# host listener is bound. Only newly created sandboxes gain a device; existing
+# snapshots, templates and paused sandboxes keep using TCP. KVM only (not
+# validated on PVM). If enabled and the per-sandbox setup fails, the launch fails.
+enabled = false
+# Carry reverse-proxy traffic addressed to envd over vsock. Requires `enabled`.
+# Proxy streams are reset when a running sandbox is captured, forked or paused.
+proxy_envd = false
+# Per-sandbox cap on concurrent guest-initiated connections (all services).
+# max_guest_connections + max_host_connections must be <= 1023 (Firecracker's
+# per-device limit).
+max_guest_connections = 768
+# Per-sandbox, per-service cap on concurrent guest-initiated connections.
+max_connections_per_service = 256
+# Per-sandbox cap on concurrent host-initiated connections (proxy, shell).
+max_host_connections = 192
+# Node-wide cap on concurrent guest-initiated connections across sandboxes.
+max_node_guest_connections = 8192
+# Close guest-initiated connections idle for this many seconds.
+idle_timeout_secs = 300
+# Maximum time to reach a guest service (connect + Firecracker "OK"), in ms.
+connect_timeout_ms = 5000
+
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).
 max_size_mb = 262144

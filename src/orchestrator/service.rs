@@ -2915,9 +2915,17 @@ where
     }
 
     fn proxy_target_from_sandbox(sandbox: &dyn SandboxBackend) -> Result<ProxyTarget> {
+        // Only envd proxy traffic rides vsock, and only when the operator opted
+        // in: everything else keeps the interaction-network route.
+        let vsock = crate::cfg::ConfigManager::global_config()
+            .sandbox
+            .vsock
+            .proxy_envd
+            .then(|| sandbox.vsock_endpoint())
+            .flatten();
         sandbox
             .host_interaction_ip()
-            .map(ProxyTarget::new)
+            .map(|ip| ProxyTarget::new(ip).with_vsock(vsock))
             .ok_or_else(|| {
                 warn!("sandbox started without an interaction IP");
                 OrchestratorError::InternalError(

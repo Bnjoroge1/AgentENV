@@ -415,6 +415,94 @@ pub struct EnvdConfig {
     pub poll_ms: u64,
 }
 
+/// Opt-in virtio-vsock transport. Every key defaults to the pre-vsock behavior.
+#[derive(Debug, Config, Clone)]
+pub struct VsockConfig {
+    /// Attach one virtio-vsock device to each newly created sandbox and run the
+    /// host-side broker for it. Existing snapshots and paused sandboxes never
+    /// gain a device. KVM only; not validated on PVM.
+    #[config(default = false)]
+    pub enabled: bool,
+    /// Carry reverse-proxy traffic addressed to envd over vsock instead of the
+    /// interaction network. Requires `enabled`; other proxied ports stay on TCP.
+    #[config(default = false)]
+    pub proxy_envd: bool,
+    /// Per-sandbox cap on concurrent guest-initiated connections, all services
+    /// combined. Firecracker allows 1023 connections per device in total, so this
+    /// plus `max_host_connections` must stay within that budget.
+    #[config(default = 768usize)]
+    pub max_guest_connections: usize,
+    /// Per-sandbox, per-service cap on concurrent guest-initiated connections.
+    #[config(default = 256usize)]
+    pub max_connections_per_service: usize,
+    /// Per-sandbox cap on concurrent host-initiated connections (proxy, shell).
+    #[config(default = 192usize)]
+    pub max_host_connections: usize,
+    /// Node-wide cap on concurrent guest-initiated connections across sandboxes.
+    #[config(default = 8192usize)]
+    pub max_node_guest_connections: usize,
+    /// Close a guest-initiated connection after this many seconds without any
+    /// read or write progress.
+    #[config(default = 300u64)]
+    pub idle_timeout_secs: u64,
+    /// Maximum time to connect to a guest service and receive Firecracker's
+    /// `OK` acknowledgement, in milliseconds.
+    #[config(default = 5000u64)]
+    pub connect_timeout_ms: u64,
+}
+
+impl VsockConfig {
+    /// Firecracker's connection budget for one vsock device.
+    pub const FIRECRACKER_MAX_CONNECTIONS: usize = 1023;
+
+    fn validate(&self, control_plane_port: u16) -> Result<()> {
+        if self.proxy_envd && !self.enabled {
+            bail!("sandbox.vsock.proxy_envd requires sandbox.vsock.enabled = true");
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        let limits = [
+            ("max_guest_connections", self.max_guest_connections),
+            (
+                "max_connections_per_service",
+                self.max_connections_per_service,
+            ),
+            ("max_host_connections", self.max_host_connections),
+            (
+                "max_node_guest_connections",
+                self.max_node_guest_connections,
+            ),
+        ];
+        for (name, value) in limits {
+            if value == 0 {
+                bail!("sandbox.vsock.{name} must be greater than 0");
+            }
+        }
+        if self.idle_timeout_secs == 0 || self.connect_timeout_ms == 0 {
+            bail!("sandbox.vsock.idle_timeout_secs and connect_timeout_ms must be greater than 0");
+        }
+        if self.max_connections_per_service > self.max_guest_connections {
+            bail!(
+                "sandbox.vsock.max_connections_per_service must not exceed max_guest_connections"
+            );
+        }
+        if self.max_guest_connections + self.max_host_connections > Self::FIRECRACKER_MAX_CONNECTIONS
+        {
+            bail!(
+                "sandbox.vsock.max_guest_connections + max_host_connections must not exceed {} (Firecracker's per-device limit)",
+                Self::FIRECRACKER_MAX_CONNECTIONS
+            );
+        }
+        if !crate::sandbox::vsock::envd_port_is_usable(control_plane_port) {
+            bail!(
+                "tools.control_plane_port {control_plane_port} collides with a reserved vsock service port"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Config)]
 pub struct SandboxConfig {
     #[config(
@@ -434,6 +522,8 @@ pub struct SandboxConfig {
     /// at least 1; zero would fail every snapshot start.
     #[config(default = 10, env = "AENV_SANDBOX_CLONE_RESEAL_TIMEOUT_SECS")]
     pub clone_reseal_timeout_secs: u64,
+    #[config(nested)]
+    pub vsock: VsockConfig,
 }
 
 impl std::fmt::Debug for SandboxConfig {
@@ -1286,6 +1376,7 @@ impl AppConfig {
         if self.sandbox.clone_reseal_timeout_secs == 0 {
             bail!("sandbox.clone_reseal_timeout_secs must be greater than 0");
         }
+        self.sandbox.vsock.validate(self.tools.control_plane_port)?;
         Ok(())
     }
 

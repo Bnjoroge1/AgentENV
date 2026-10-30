@@ -1,11 +1,15 @@
 use std::{collections::HashMap, net::Ipv4Addr, time::SystemTime};
 
 use crate::orchestrator::SandboxState;
+use crate::sandbox::vsock::VsockEndpoint;
 use crate::types::SandboxId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyTarget {
     pub ip: Ipv4Addr,
+    /// vsock broker for this sandbox, present only when the node proxies envd
+    /// over vsock (`[sandbox.vsock].proxy_envd`) and the sandbox has one.
+    pub vsock: Option<VsockEndpoint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +37,21 @@ impl ProxyTarget {
     pub fn new(host_interaction_ip: Ipv4Addr) -> Self {
         Self {
             ip: host_interaction_ip,
+            vsock: None,
         }
+    }
+
+    pub fn with_vsock(mut self, vsock: Option<VsockEndpoint>) -> Self {
+        self.vsock = vsock;
+        self
+    }
+
+    /// The endpoint to use for `target_port`: only envd traffic rides vsock;
+    /// every other port stays on the interaction network.
+    pub fn vsock_for_port(&self, target_port: u16) -> Option<&VsockEndpoint> {
+        self.vsock
+            .as_ref()
+            .filter(|endpoint| endpoint.envd_port() == target_port)
     }
 }
 

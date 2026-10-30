@@ -49,6 +49,7 @@ use crate::sandbox::ublk::{
     OverlaybdConfig, OverlaybdRuntimeHandle, PackRecordingWindow, UblkBackend, UblkCreateSpec,
     UblkDeviceManager,
 };
+use crate::sandbox::vsock::{VsockEndpoint, VsockLimits, VsockServices};
 use crate::sandbox::SandboxLaunchConfig;
 use crate::snapshot::RunnableSnapshot;
 use crate::types::{
@@ -208,6 +209,11 @@ pub struct FirecrackerSandbox {
     /// Whether this launch restores a snapshot (a clone) or continues a paused
     /// VM. Clone launches reseal the guest before it becomes reachable.
     reseal_mode: ResealMode,
+    /// Host-side vsock broker, present only while the sandbox has a vsock
+    /// device and the operator enabled the feature. Bound before the VM starts
+    /// or a snapshot loads; shut down (tasks aborted, sockets unlinked) on
+    /// stop and drop.
+    vsock: Option<VsockEndpoint>,
 }
 
 // ── SandboxBackend impl ──────────────────────────────────────────────────────
@@ -632,6 +638,10 @@ impl SandboxBackend for FirecrackerSandbox {
 
     fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr> {
         FirecrackerSandbox::host_interaction_ip(self)
+    }
+
+    fn vsock_endpoint(&self) -> Option<VsockEndpoint> {
+        self.vsock.clone()
     }
 
     fn runtime_info(&self) -> SandboxRuntimeInfo {
@@ -1478,6 +1488,7 @@ impl FirecrackerSandbox {
         manifest.volume_drive_slots = snapshot_common.volume_drive_slots;
         manifest.physical_extra_drive_count = snapshot_common.physical_extra_drive_count;
         manifest.firecracker_runtime = snapshot_common.firecracker_runtime.clone();
+        manifest.vsock = snapshot_common.vsock.clone();
 
         let snapshot = FirecrackerSnapshotConfig {
             common: snapshot_common,
@@ -1557,6 +1568,10 @@ impl FirecrackerSandbox {
             self.resources.stop_startup_prefetch(timeout).await;
             return Err(error);
         }
+        // The VM is gone: nothing can dial the sockets any more.
+        if let Some(vsock) = self.vsock.take() {
+            vsock.shutdown();
+        }
 
         // Clear envd instance
         if let Some(envd) = self.envd_instance.take() {
@@ -1575,6 +1590,38 @@ impl FirecrackerSandbox {
             .network_slot
             .as_ref()
             .map(|slot| slot.host_interaction_ip)
+    }
+
+    /// Binds the host-side vsock broker for a sandbox that has a vsock device.
+    ///
+    /// Runs before the VM starts or a snapshot loads so listeners exist before
+    /// the guest can dial. The operator flag is checked here as well: a device
+    /// that is already baked into a snapshot stays inert (guest dials are
+    /// refused and everything uses TCP) once the feature is turned off. When
+    /// the feature is enabled and the broker cannot be set up, the launch
+    /// fails instead of silently degrading.
+    fn bind_vsock_endpoint(&self, common: &FirecrackerCommonConfig) -> Result<Option<VsockEndpoint>> {
+        let settings = &ConfigManager::global_config().sandbox.vsock;
+        if common.vsock.is_none() || !settings.enabled {
+            return Ok(None);
+        }
+        VsockEndpoint::bind(
+            self.id,
+            self.work_dir.path(),
+            common.control_plane_port,
+            &VsockLimits::from_config(settings),
+            VsockServices::global(),
+        )
+        .map(Some)
+        .context("bind vsock broker for sandbox with vsock enabled")
+    }
+
+    pub(crate) fn firecracker_binary_path(&self) -> &Path {
+        &self.launch.common().firecracker_binary
+    }
+
+    pub(crate) fn tools_drive_version(&self) -> &str {
+        &self.launch.common().tools_drive_version
     }
 
     /// Resolve the Firecracker stdout log path (created only when capture is enabled).
@@ -1796,6 +1843,9 @@ impl Drop for FirecrackerSandbox {
         if let Some(envd) = self.envd_instance.as_ref() {
             envd.invalidate();
         }
+        if let Some(vsock) = self.vsock.take() {
+            vsock.shutdown();
+        }
         // Release before the work directory and Firecracker process drop.
         drop(std::mem::take(&mut self.resources));
     }
@@ -1839,6 +1889,7 @@ impl FirecrackerSandbox {
             captured_extra_drives: 0,
             live_snapshot_root: None,
             reseal_mode,
+            vsock: None,
         })
     }
 
@@ -1853,6 +1904,7 @@ impl FirecrackerSandbox {
         // Symlink work_dir/rootfs.ext4 → tools drive so Firecracker can use a
         // relative path inside the work directory.
         self.link_tools_drive(&config.common, work_dir)?;
+        self.vsock = self.bind_vsock_endpoint(&config.common)?;
 
         // ── User image: overlaybd via ublk, writable, per-sandbox ──
         let rootfs_image_config = config
@@ -1994,6 +2046,8 @@ impl FirecrackerSandbox {
         self.current_rootfs_virtual_size = Some(rootfs_virtual_size);
 
         self.adopt_warm_firecracker(&config.common);
+
+        self.vsock = self.bind_vsock_endpoint(&config.common)?;
 
         let fc_cwd = self.work_dir.path();
         let vm_state_src = fs::canonicalize(&config.vm_state_path)
@@ -2652,6 +2706,12 @@ impl FirecrackerSandbox {
                 .context("Failed to set MMDS network configuration")?;
             let mmds_metadata = self.mmds_metadata(common);
             self.fc_instance.set_mmds(&mmds_metadata).await?;
+        }
+
+        if let Some(device) = config.common.vsock.as_ref() {
+            self.fc_instance
+                .set_vsock(device.guest_cid, &device.uds_path)
+                .await?;
         }
 
         // ── Balloon: enable free page reporting ──

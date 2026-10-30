@@ -1,0 +1,898 @@
+//! Sandbox-scoped broker handle.
+//!
+//! A [`VsockEndpoint`] owns everything the host runs for one sandbox's vsock
+//! device: one listener per registered guest-to-host service and the admission
+//! state for host-to-guest connections. Tasks and sockets live exactly as long
+//! as the endpoint: [`VsockEndpoint::shutdown`] (or dropping the last clone)
+//! aborts every task and unlinks the sockets.
+//!
+//! Firecracker multiplexes all connections of a device on one VMM thread and
+//! dials host listeners with a blocking `connect`, so a listener that stops
+//! accepting can stall the whole VM. Accept loops therefore never wait on
+//! anything but `accept`: excess connections are closed immediately and the
+//! caps are enforced here, host side, because a hostile guest bypasses the
+//! in-guest relay.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::{AbortHandle, JoinSet};
+use tracing::{debug, error, info, warn};
+
+use super::registry::{GuestConnection, ServicePort, VsockService, VsockServices, SHELL_PORT};
+use super::uds;
+use crate::cfg::{ConfigManager, VsockConfig};
+use crate::types::SandboxId;
+
+/// File name of Firecracker's host-side vsock socket inside the work dir.
+///
+/// The path is relative on purpose: Firecracker runs with the sandbox work dir
+/// as its working directory, stores the literal string in snapshots and
+/// re-binds it relative to the restored process's directory, so every restored
+/// or forked child gets its own socket.
+pub const UDS_FILE_NAME: &str = "vsock.sock";
+
+/// Accept errors that clear on their own (fd or buffer exhaustion).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+static NEXT_ENDPOINT_ID: AtomicU64 = AtomicU64::new(1);
+
+static NODE_GUEST_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    Arc::new(Semaphore::new(
+        ConfigManager::global_config()
+            .sandbox
+            .vsock
+            .max_node_guest_connections,
+    ))
+});
+
+/// Connection caps and timeouts applied to one endpoint.
+#[derive(Clone, Debug)]
+pub struct VsockLimits {
+    pub max_guest_connections: usize,
+    pub max_connections_per_service: usize,
+    pub max_host_connections: usize,
+    pub idle_timeout: Duration,
+    pub connect_timeout: Duration,
+    node_guest_permits: Arc<Semaphore>,
+}
+
+impl VsockLimits {
+    /// Limits from the process config; the node-wide cap is shared by every
+    /// endpoint created this way.
+    pub fn from_config(config: &VsockConfig) -> Self {
+        Self {
+            max_guest_connections: config.max_guest_connections,
+            max_connections_per_service: config.max_connections_per_service,
+            max_host_connections: config.max_host_connections,
+            idle_timeout: Duration::from_secs(config.idle_timeout_secs),
+            connect_timeout: Duration::from_millis(config.connect_timeout_ms),
+            node_guest_permits: Arc::clone(&NODE_GUEST_PERMITS),
+        }
+    }
+
+    /// Limits with a private node-wide cap, for tests and embedders that do not
+    /// share the process-wide budget.
+    pub fn with_node_cap(mut self, max_node_guest_connections: usize) -> Self {
+        self.node_guest_permits = Arc::new(Semaphore::new(max_node_guest_connections));
+        self
+    }
+}
+
+/// Host-initiated destinations. The guest ports are fixed by the relay
+/// contract; callers cannot name a port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostService {
+    /// envd in the guest (`[tools].control_plane_port`).
+    Envd,
+    /// Shell/SSH relay to the guest's loopback sshd.
+    Shell,
+}
+
+impl HostService {
+    const fn name(self) -> &'static str {
+        match self {
+            HostService::Envd => "envd",
+            HostService::Shell => "shell",
+        }
+    }
+}
+
+/// Last-activity clock shared between a connection and the idle sweeper.
+#[derive(Debug)]
+pub(super) struct Activity {
+    epoch: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            epoch: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        })
+    }
+
+    pub(super) fn touch(&self) {
+        self.last_ms
+            .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn idle_for(&self) -> Duration {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
+    }
+}
+
+/// Keeps the node-wide active-connection gauge accurate.
+pub(super) struct ActiveGuard {
+    direction: &'static str,
+    service: &'static str,
+}
+
+impl ActiveGuard {
+    pub(super) fn new(direction: &'static str, service: &'static str) -> Self {
+        metrics::gauge!("agentenv_vsock_active_connections", "direction" => direction, "service" => service)
+            .increment(1.0);
+        Self { direction, service }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("agentenv_vsock_active_connections", "direction" => self.direction, "service" => self.service)
+            .decrement(1.0);
+    }
+}
+
+/// Per-endpoint counters, readable without a metrics recorder.
+#[derive(Debug, Default)]
+struct Counters {
+    guest_accepted: AtomicU64,
+    guest_shed_service_cap: AtomicU64,
+    guest_shed_sandbox_cap: AtomicU64,
+    guest_shed_node_cap: AtomicU64,
+    guest_idle_closed: AtomicU64,
+    guest_accept_errors: AtomicU64,
+    host_connected: AtomicU64,
+    host_failed: AtomicU64,
+    host_shed: AtomicU64,
+}
+
+/// Point-in-time copy of an endpoint's counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VsockStats {
+    pub guest_accepted: u64,
+    pub guest_shed_service_cap: u64,
+    pub guest_shed_sandbox_cap: u64,
+    pub guest_shed_node_cap: u64,
+    pub guest_idle_closed: u64,
+    pub guest_accept_errors: u64,
+    pub host_connected: u64,
+    pub host_failed: u64,
+    pub host_shed: u64,
+}
+
+/// A host-initiated connection to a guest service.
+///
+/// Holds one of the sandbox's host-connection permits until dropped.
+pub struct VsockStream {
+    stream: UnixStream,
+    _permit: OwnedSemaphorePermit,
+    _gauge: ActiveGuard,
+}
+
+impl AsyncRead for VsockStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for VsockStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+struct Inner {
+    id: u64,
+    sandbox_id: SandboxId,
+    uds_path: PathBuf,
+    envd_port: u16,
+    connect_timeout: Duration,
+    host_permits: Arc<Semaphore>,
+    counters: Arc<Counters>,
+    closed: AtomicBool,
+    tasks: Mutex<Vec<AbortHandle>>,
+    bound: Vec<PathBuf>,
+}
+
+impl Inner {
+    fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for task in self.tasks.lock().expect("vsock task list poisoned").drain(..) {
+            task.abort();
+        }
+        for path in self.bound.iter().chain([&self.uds_path]) {
+            if let Err(err) = std::fs::remove_file(path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warn!(path = %path.display(), error = %err, "failed to unlink vsock socket");
+                }
+            }
+        }
+        metrics::gauge!("agentenv_vsock_endpoints").decrement(1.0);
+        info!(
+            sandbox_id = %self.sandbox_id,
+            endpoint = self.id,
+            "vsock endpoint shut down"
+        );
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Handle to one sandbox's vsock broker. Clones share the same endpoint.
+#[derive(Clone)]
+pub struct VsockEndpoint {
+    inner: Arc<Inner>,
+}
+
+impl PartialEq for VsockEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for VsockEndpoint {}
+
+impl std::fmt::Debug for VsockEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VsockEndpoint")
+            .field("id", &self.inner.id)
+            .field("sandbox_id", &self.inner.sandbox_id)
+            .field("uds_path", &self.inner.uds_path)
+            .finish()
+    }
+}
+
+impl VsockEndpoint {
+    /// Binds a listener for every registered service under `work_dir` and
+    /// starts the accept loops. Must run inside a Tokio runtime, before the VM
+    /// starts or a snapshot is loaded.
+    ///
+    /// Fails (leaving nothing bound) if any listener cannot be bound.
+    pub fn bind(
+        sandbox_id: SandboxId,
+        work_dir: &Path,
+        envd_port: u16,
+        limits: &VsockLimits,
+        services: &VsockServices,
+    ) -> io::Result<Self> {
+        let uds_path = work_dir.join(UDS_FILE_NAME);
+        let counters = Arc::new(Counters::default());
+        let guest_permits = Arc::new(Semaphore::new(limits.max_guest_connections));
+        let mut bound = Vec::new();
+        let mut pending = Vec::new();
+
+        let cleanup = |bound: &[PathBuf]| {
+            for path in bound {
+                let _ = std::fs::remove_file(path);
+            }
+        };
+        for (port, service) in services.registered() {
+            match uds::bind_service(&uds_path, port.port()) {
+                Ok(listener) => {
+                    bound.push(uds::service_socket_path(&uds_path, port.port()));
+                    pending.push((port, service, listener));
+                }
+                Err(err) => {
+                    cleanup(&bound);
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("bind vsock service {} for {sandbox_id}: {err}", port.name()),
+                    ));
+                }
+            }
+        }
+
+        let mut tasks = Vec::with_capacity(pending.len());
+        for (port, service, listener) in pending {
+            let accept_loop = AcceptLoop {
+                sandbox_id,
+                port,
+                service,
+                service_permits: Arc::new(Semaphore::new(limits.max_connections_per_service)),
+                guest_permits: Arc::clone(&guest_permits),
+                node_permits: Arc::clone(&limits.node_guest_permits),
+                idle_timeout: limits.idle_timeout,
+                counters: Arc::clone(&counters),
+            };
+            tasks.push(tokio::spawn(accept_loop.run(listener)).abort_handle());
+        }
+
+        let id = NEXT_ENDPOINT_ID.fetch_add(1, Ordering::Relaxed);
+        metrics::gauge!("agentenv_vsock_endpoints").increment(1.0);
+        info!(
+            sandbox_id = %sandbox_id,
+            endpoint = id,
+            uds_path = %uds_path.display(),
+            services = bound.len(),
+            "vsock endpoint bound"
+        );
+        Ok(Self {
+            inner: Arc::new(Inner {
+                id,
+                sandbox_id,
+                uds_path,
+                envd_port,
+                connect_timeout: limits.connect_timeout,
+                host_permits: Arc::new(Semaphore::new(limits.max_host_connections)),
+                counters,
+                closed: AtomicBool::new(false),
+                tasks: Mutex::new(tasks),
+                bound,
+            }),
+        })
+    }
+
+    /// Process-unique id; a resumed sandbox gets a new one.
+    pub fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    pub fn sandbox_id(&self) -> SandboxId {
+        self.inner.sandbox_id
+    }
+
+    /// Guest port that carries envd for this sandbox.
+    pub fn envd_port(&self) -> u16 {
+        self.inner.envd_port
+    }
+
+    /// Firecracker's host-side vsock socket (`<work_dir>/vsock.sock`).
+    pub fn uds_path(&self) -> &Path {
+        &self.inner.uds_path
+    }
+
+    pub fn stats(&self) -> VsockStats {
+        let c = &self.inner.counters;
+        let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        VsockStats {
+            guest_accepted: load(&c.guest_accepted),
+            guest_shed_service_cap: load(&c.guest_shed_service_cap),
+            guest_shed_sandbox_cap: load(&c.guest_shed_sandbox_cap),
+            guest_shed_node_cap: load(&c.guest_shed_node_cap),
+            guest_idle_closed: load(&c.guest_idle_closed),
+            guest_accept_errors: load(&c.guest_accept_errors),
+            host_connected: load(&c.host_connected),
+            host_failed: load(&c.host_failed),
+            host_shed: load(&c.host_shed),
+        }
+    }
+
+    /// Dials a guest service through Firecracker. Fails immediately when the
+    /// sandbox's host-connection budget is exhausted so guest floods cannot
+    /// queue host work.
+    pub async fn connect(&self, service: HostService) -> io::Result<VsockStream> {
+        let inner = &self.inner;
+        if inner.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "vsock endpoint is shut down",
+            ));
+        }
+        let Ok(permit) = Arc::clone(&inner.host_permits).try_acquire_owned() else {
+            inner.counters.host_shed.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "shed_sandbox_cap").increment(1);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "vsock host connection cap reached",
+            ));
+        };
+        let port = match service {
+            HostService::Envd => u32::from(inner.envd_port),
+            HostService::Shell => SHELL_PORT,
+        };
+        let started = Instant::now();
+        let result = uds::connect_guest(&inner.uds_path, port, inner.connect_timeout).await;
+        let status = if result.is_ok() { "ok" } else { "error" };
+        metrics::histogram!("agentenv_vsock_connect_duration_seconds", "service" => service.name(), "status" => status)
+            .record(started.elapsed().as_secs_f64());
+        match result {
+            Ok(stream) => {
+                inner.counters.host_connected.fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "accepted").increment(1);
+                debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
+                Ok(VsockStream {
+                    stream,
+                    _permit: permit,
+                    _gauge: ActiveGuard::new("host", service.name()),
+                })
+            }
+            Err(err) => {
+                inner.counters.host_failed.fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "connect_error").increment(1);
+                Err(err)
+            }
+        }
+    }
+
+    /// Aborts every accept loop and connection task and unlinks the sockets.
+    /// Idempotent; later [`connect`](Self::connect) calls fail.
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+}
+
+enum Shed {
+    Service,
+    Sandbox,
+    Node,
+}
+
+struct AcceptLoop {
+    sandbox_id: SandboxId,
+    port: ServicePort,
+    service: Arc<dyn VsockService>,
+    service_permits: Arc<Semaphore>,
+    guest_permits: Arc<Semaphore>,
+    node_permits: Arc<Semaphore>,
+    idle_timeout: Duration,
+    counters: Arc<Counters>,
+}
+
+impl AcceptLoop {
+    async fn run(self, listener: UnixListener) {
+        let mut connections: JoinSet<()> = JoinSet::new();
+        let mut live: HashMap<tokio::task::Id, (Arc<Activity>, AbortHandle)> = HashMap::new();
+        let sweep_period = (self.idle_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
+        let mut sweep = tokio::time::interval(sweep_period);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut shed_logged = false;
+
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        self.admit(stream, &mut connections, &mut live, &mut shed_logged);
+                    }
+                    Err(err) if is_transient_accept_error(&err) => {
+                        self.counters.guest_accept_errors.fetch_add(1, Ordering::Relaxed);
+                        metrics::counter!("agentenv_vsock_accept_errors_total", "service" => self.port.name()).increment(1);
+                        warn!(sandbox_id = %self.sandbox_id, service = self.port.name(), error = %err, "vsock accept failed; backing off");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
+                    Err(err) => {
+                        error!(sandbox_id = %self.sandbox_id, service = self.port.name(), error = %err, "vsock listener failed; service unavailable for this sandbox");
+                        break;
+                    }
+                },
+                Some(done) = connections.join_next_with_id() => match done {
+                    Ok((id, ())) => { live.remove(&id); }
+                    Err(err) => {
+                        live.remove(&err.id());
+                        if err.is_panic() {
+                            error!(sandbox_id = %self.sandbox_id, service = self.port.name(), "vsock service handler panicked");
+                        }
+                    }
+                },
+                _ = sweep.tick() => {
+                    for (activity, handle) in live.values() {
+                        if activity.idle_for() >= self.idle_timeout {
+                            handle.abort();
+                            self.counters.guest_idle_closed.fetch_add(1, Ordering::Relaxed);
+                            metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => "idle_closed").increment(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn admit(
+        &self,
+        stream: UnixStream,
+        connections: &mut JoinSet<()>,
+        live: &mut HashMap<tokio::task::Id, (Arc<Activity>, AbortHandle)>,
+        shed_logged: &mut bool,
+    ) {
+        let permits = match self.try_permits() {
+            Ok(permits) => permits,
+            Err(reason) => {
+                let (counter, outcome) = match reason {
+                    Shed::Service => (&self.counters.guest_shed_service_cap, "shed_service_cap"),
+                    Shed::Sandbox => (&self.counters.guest_shed_sandbox_cap, "shed_sandbox_cap"),
+                    Shed::Node => (&self.counters.guest_shed_node_cap, "shed_node_cap"),
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => outcome).increment(1);
+                if !std::mem::replace(shed_logged, true) {
+                    warn!(sandbox_id = %self.sandbox_id, service = self.port.name(), outcome, "shedding guest vsock connections at capacity");
+                }
+                // Dropping the stream closes it right away; Firecracker then
+                // resets the guest connection.
+                drop(stream);
+                return;
+            }
+        };
+        self.counters.guest_accepted.fetch_add(1, Ordering::Relaxed);
+        metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => "accepted").increment(1);
+
+        let activity = Activity::new();
+        let connection = GuestConnection::new(
+            self.sandbox_id,
+            self.port,
+            stream,
+            Arc::clone(&activity),
+            permits,
+        );
+        let service = Arc::clone(&self.service);
+        let handle = connections.spawn(async move { service.serve(connection).await });
+        live.insert(handle.id(), (activity, handle));
+    }
+
+    fn try_permits(&self) -> Result<[OwnedSemaphorePermit; 3], Shed> {
+        let service = Arc::clone(&self.service_permits)
+            .try_acquire_owned()
+            .map_err(|_| Shed::Service)?;
+        let sandbox = Arc::clone(&self.guest_permits)
+            .try_acquire_owned()
+            .map_err(|_| Shed::Sandbox)?;
+        let node = Arc::clone(&self.node_permits)
+            .try_acquire_owned()
+            .map_err(|_| Shed::Node)?;
+        Ok([service, sandbox, node])
+    }
+}
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// Echoes every byte back until the peer closes.
+    struct Echo;
+
+    #[async_trait]
+    impl VsockService for Echo {
+        async fn serve(&self, mut connection: GuestConnection) {
+            let mut buf = [0u8; 1024];
+            loop {
+                match connection.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if connection.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Holds every connection open without reading or writing.
+    struct Hold;
+
+    #[async_trait]
+    impl VsockService for Hold {
+        async fn serve(&self, _connection: GuestConnection) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    struct Panics;
+
+    #[async_trait]
+    impl VsockService for Panics {
+        async fn serve(&self, _connection: GuestConnection) {
+            panic!("handler bug");
+        }
+    }
+
+    fn limits() -> VsockLimits {
+        VsockLimits {
+            max_guest_connections: 8,
+            max_connections_per_service: 4,
+            max_host_connections: 4,
+            idle_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(2),
+            node_guest_permits: Arc::new(Semaphore::new(64)),
+        }
+    }
+
+    fn services(port: ServicePort, service: impl VsockService) -> VsockServices {
+        let services = VsockServices::new();
+        services.register(port, Arc::new(service));
+        services
+    }
+
+    fn bind(
+        dir: &Path,
+        limits: &VsockLimits,
+        services: &VsockServices,
+    ) -> io::Result<VsockEndpoint> {
+        VsockEndpoint::bind(SandboxId::new(), dir, 49983, limits, services)
+    }
+
+    /// What Firecracker does for a guest-initiated connection.
+    async fn dial(endpoint: &VsockEndpoint, port: ServicePort) -> io::Result<UnixStream> {
+        UnixStream::connect(uds::service_socket_path(endpoint.uds_path(), port.port())).await
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    async fn is_closed(stream: &mut UnixStream) -> bool {
+        let mut byte = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn binds_only_registered_ports_with_private_mode_and_serves_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+
+        let git = uds::service_socket_path(endpoint.uds_path(), 5000);
+        let mode = std::fs::metadata(&git).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "service socket must not be group/world accessible: {mode:o}");
+        for unregistered in [5001u32, 5003, 5004, 49983] {
+            assert!(!uds::service_socket_path(endpoint.uds_path(), unregistered).exists());
+        }
+
+        let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        let mut reply = [0u8; 5];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"hello");
+        assert!(dial(&endpoint, ServicePort::CacheProxy).await.is_err());
+        assert_eq!(endpoint.stats().guest_accepted, 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_connections_and_unlinks_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let path = uds::service_socket_path(endpoint.uds_path(), 5000);
+        let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+        stream.write_all(b"x").await.unwrap();
+        stream.read_exact(&mut [0u8; 1]).await.unwrap();
+
+        endpoint.shutdown();
+        endpoint.shutdown();
+
+        assert!(!path.exists());
+        assert!(is_closed(&mut stream).await, "live connection must be reset");
+        let err = endpoint.connect(HostService::Envd).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_clone_unlinks_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let path = uds::service_socket_path(endpoint.uds_path(), 5000);
+        let clone = endpoint.clone();
+        drop(endpoint);
+        assert!(path.exists());
+        drop(clone);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn failed_bind_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = VsockServices::new();
+        services.register(ServicePort::GitMirror, Arc::new(Echo));
+        services.register(ServicePort::CacheProxy, Arc::new(Echo));
+        // A regular file squats on the second port's socket path.
+        let squatter = uds::service_socket_path(&dir.path().join(UDS_FILE_NAME), 5001);
+        std::fs::write(&squatter, b"not a socket").unwrap();
+
+        assert!(bind(dir.path(), &limits(), &services).is_err());
+
+        assert!(!uds::service_socket_path(&dir.path().join(UDS_FILE_NAME), 5000).exists());
+        assert_eq!(std::fs::read(&squatter).unwrap(), b"not a socket");
+    }
+
+    #[tokio::test]
+    async fn symlink_at_a_socket_path_is_refused_and_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = uds::service_socket_path(&dir.path().join(UDS_FILE_NAME), 5000);
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).is_err());
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
+    #[tokio::test]
+    async fn live_socket_is_not_stolen_and_stale_socket_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let err = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        // The first endpoint is untouched.
+        let mut stream = dial(&first, ServicePort::GitMirror).await.unwrap();
+        stream.write_all(b"a").await.unwrap();
+        stream.read_exact(&mut [0u8; 1]).await.unwrap();
+
+        // A crashed predecessor leaves a socket file nobody listens on.
+        let stale_dir = tempfile::tempdir().unwrap();
+        let stale_path = uds::service_socket_path(&stale_dir.path().join(UDS_FILE_NAME), 5000);
+        drop(std::os::unix::net::UnixListener::bind(&stale_path).unwrap());
+        assert!(stale_path.exists());
+        let second = bind(stale_dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let mut stream = dial(&second, ServicePort::GitMirror).await.unwrap();
+        stream.write_all(b"b").await.unwrap();
+        stream.read_exact(&mut [0u8; 1]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_service_sandbox_and_node_caps_shed_by_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = VsockServices::new();
+        services.register(ServicePort::GitMirror, Arc::new(Hold));
+        services.register(ServicePort::CacheProxy, Arc::new(Hold));
+        services.register(ServicePort::HostServices, Arc::new(Hold));
+        let mut limits = limits();
+        limits.max_guest_connections = 6;
+        limits.max_connections_per_service = 3;
+        limits.node_guest_permits = Arc::new(Semaphore::new(5));
+        let endpoint = bind(dir.path(), &limits, &services).unwrap();
+
+        // Service cap: the fourth git connection is shed, its peers are fine.
+        let mut git = Vec::new();
+        for _ in 0..3 {
+            git.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+        }
+        wait_until(|| endpoint.stats().guest_accepted == 3).await;
+        let mut shed = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+        assert!(is_closed(&mut shed).await);
+        assert_eq!(endpoint.stats().guest_shed_service_cap, 1);
+
+        // Node cap (5): two cache connections fit, the third is shed.
+        let mut cache = vec![
+            dial(&endpoint, ServicePort::CacheProxy).await.unwrap(),
+            dial(&endpoint, ServicePort::CacheProxy).await.unwrap(),
+        ];
+        wait_until(|| endpoint.stats().guest_accepted == 5).await;
+        let mut shed = dial(&endpoint, ServicePort::CacheProxy).await.unwrap();
+        assert!(is_closed(&mut shed).await);
+        assert_eq!(endpoint.stats().guest_shed_node_cap, 1);
+
+        // Releasing a connection frees its permits for the next one.
+        drop(git.pop());
+        wait_until(|| endpoint.stats().guest_accepted == 5).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cache.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
+        wait_until(|| endpoint.stats().guest_accepted == 6).await;
+        assert_eq!(endpoint.stats().guest_shed_service_cap, 1);
+    }
+
+    #[tokio::test]
+    async fn sandbox_cap_counts_all_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = VsockServices::new();
+        services.register(ServicePort::GitMirror, Arc::new(Hold));
+        services.register(ServicePort::CacheProxy, Arc::new(Hold));
+        let mut limits = limits();
+        limits.max_guest_connections = 3;
+        limits.max_connections_per_service = 3;
+        let endpoint = bind(dir.path(), &limits, &services).unwrap();
+
+        let mut open = vec![
+            dial(&endpoint, ServicePort::GitMirror).await.unwrap(),
+            dial(&endpoint, ServicePort::GitMirror).await.unwrap(),
+            dial(&endpoint, ServicePort::CacheProxy).await.unwrap(),
+        ];
+        wait_until(|| endpoint.stats().guest_accepted == 3).await;
+        let mut shed = dial(&endpoint, ServicePort::CacheProxy).await.unwrap();
+        assert!(is_closed(&mut shed).await);
+        assert_eq!(endpoint.stats().guest_shed_sandbox_cap, 1);
+        open.clear();
+    }
+
+    #[tokio::test]
+    async fn idle_guest_connections_are_closed_but_active_ones_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut limits = limits();
+        limits.idle_timeout = Duration::from_millis(300);
+        let endpoint = bind(dir.path(), &limits, &services(ServicePort::GitMirror, Echo)).unwrap();
+
+        let mut idle = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+        let mut busy = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+        for _ in 0..8 {
+            busy.write_all(b"k").await.unwrap();
+            busy.read_exact(&mut [0u8; 1]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        assert!(is_closed(&mut idle).await, "slow-loris connection must be reaped");
+        assert!(endpoint.stats().guest_idle_closed >= 1);
+        busy.write_all(b"k").await.unwrap();
+        busy.read_exact(&mut [0u8; 1]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handler_panics_do_not_stop_the_accept_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Panics)).unwrap();
+        for _ in 0..3 {
+            let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+            assert!(is_closed(&mut stream).await);
+        }
+        assert_eq!(endpoint.stats().guest_accepted, 3);
+    }
+
+    #[tokio::test]
+    async fn reaped_connections_release_every_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        // Far more sequential connections than any cap: only leaks would shed.
+        for _ in 0..64 {
+            let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
+            stream.write_all(b"x").await.unwrap();
+            stream.read_exact(&mut [0u8; 1]).await.unwrap();
+        }
+        wait_until(|| endpoint.stats().guest_accepted == 64).await;
+        let stats = endpoint.stats();
+        assert_eq!(stats.guest_shed_service_cap + stats.guest_shed_sandbox_cap, 0);
+    }
+}

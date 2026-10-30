@@ -175,6 +175,13 @@ pub struct FirecrackerCommonConfig {
     /// the process-global config.
     #[serde(default)]
     pub disk_rate_limit: crate::cfg::DiskRateLimitConfig,
+    /// The vsock device this sandbox boots with, if any. Firecracker devices
+    /// are fixed before boot, so this is decided when the sandbox is first
+    /// created and carried unchanged through snapshots, forks and pause/resume.
+    /// `None` (also what records written before vsock deserialize to) means
+    /// the sandbox never had a device and uses TCP only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock: Option<crate::sandbox::vsock::VsockDevice>,
     /// Runtime-only envd credential. It is re-derived from sandbox metadata on
     /// resume and is intentionally excluded from persisted snapshot configs.
     #[serde(skip)]
@@ -215,6 +222,7 @@ impl FirecrackerCommonConfig {
             network_policy: None,
             custom_extension_params: None,
             disk_rate_limit: crate::cfg::DiskRateLimitConfig::default(),
+            vsock: None,
             envd_access_token: None,
         }
     }
@@ -230,6 +238,10 @@ impl FirecrackerCommonConfig {
         common.track_dirty_pages = config.memory_snapshot.track_dirty_pages;
         common.rootfs_allow_shrink = config.ublk.overlaybd.allow_shrink;
         common.control_plane_port = config.tools.control_plane_port;
+        // PVM is not validated with vsock: the flag never changes PVM behavior.
+        common.vsock = (config.sandbox.vsock.enabled
+            && config.virtualization_mode == crate::virtualization::VirtualizationMode::Kvm)
+            .then(crate::sandbox::vsock::VsockDevice::standard);
         common.firecracker_work_base_dir = config.firecracker.work_dir.clone();
         common.serial_output_base_dir =
             Self::resolve_serial_output_dir(config.firecracker.serial_dir.clone())?;
@@ -545,6 +557,7 @@ impl FirecrackerSnapshotConfig {
             extra_drives,
             physical_extra_drive_count,
             volume_drive_slots: manifest.volume_drive_slots,
+            vsock: manifest.vsock.clone(),
             ..base_common
         };
 

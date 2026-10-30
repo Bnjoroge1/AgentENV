@@ -311,6 +311,12 @@ pub trait SandboxBackend: Send + 'static {
     /// Obtain the IP address that the sandbox can use to interact with the host.
     fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr>;
 
+    /// vsock broker handle for this sandbox. `None` unless the sandbox booted
+    /// with a vsock device and the host runs the broker for it.
+    fn vsock_endpoint(&self) -> Option<crate::sandbox::vsock::VsockEndpoint> {
+        None
+    }
+
     /// Return runtime facts that are only known after the backend has started.
     fn runtime_info(&self) -> SandboxRuntimeInfo;
 
