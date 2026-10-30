@@ -340,6 +340,41 @@ static int echo_mode(const char *path, int connections) {
     return accepted == connections ? 0 : 2;
 }
 
+// Accepts N guest-initiated connections, echoes one byte on each, and keeps
+// every accepted fd open forever. Models a keepalive upstream that never
+// observes the guest's close, which is what Firecracker does today.
+static int hold_mode(const char *path, int connections) {
+    if (connections <= 0 || connections > 64) {
+        say("ERROR hold connections\n");
+        return 2;
+    }
+    int listener = unix_listen(path);
+    if (listener < 0) {
+        say("ERROR listen %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    say("READY\n");
+    int accepted = 0;
+    for (int index = 0; index < connections; index++) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0) {
+            break;
+        }
+        set_timeout(fd, 30);
+        char byte;
+        if (recv(fd, &byte, 1, 0) == 1) {
+            write_all(fd, &byte, 1);
+        }
+        accepted++;
+        // Deliberately not closed: keep the connection open until SIGTERM.
+    }
+    close(listener);
+    say("HOLD conns=%d\n", accepted);
+    for (;;) {
+        pause();
+    }
+}
+
 // Moves `bytes` over an established connection, optionally waits for the
 // guest's length-delimited reply, and reports the write-elapsed throughput.
 static int ingress_on_fd(int fd, uint64_t bytes, const char *prefix, int expect_response) {
@@ -542,6 +577,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "echo") == 0 && argc == 4) {
         return echo_mode(argv[2], atoi(argv[3]));
+    }
+    if (strcmp(argv[1], "hold") == 0 && argc == 4) {
+        return hold_mode(argv[2], atoi(argv[3]));
     }
     if (strcmp(argv[1], "ingress") == 0 && argc >= 5) {
         return ingress_mode(argv[2], (unsigned)atoi(argv[3]),

@@ -76,6 +76,14 @@ The relay propagates half-closes at its own socket boundaries, but Firecracker
 half-close the guest cannot send a reply. Protocols carried over the relay must
 be length-delimited or full-duplex; do not depend on EOF-then-reply.
 
+On the first EOF in either direction the relay frees its connection slot
+immediately and gives the opposite direction a 250 ms drain grace
+(`--drain-grace`) before closing both sockets; `--idle-timeout` remains the
+backstop for peers that never close. Supported: HTTP/1.1 and HTTP/2,
+Connect/gRPC, SSH sessions, and other length-prefixed or full-duplex protocols.
+Not supported: raw `git://` and any protocol that half-closes and then waits
+for the peer to reply.
+
 ## Versioning
 
 `TOOLS_VERSION` is the SemVer release of the complete drive, including envd,

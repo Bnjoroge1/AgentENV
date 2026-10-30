@@ -32,13 +32,15 @@ func debugf(format string, arguments ...any) {
 type server struct {
 	maxConns    int
 	idleTimeout time.Duration
+	drainGrace  time.Duration
 	sem         chan struct{}
 }
 
-func newServer(maxConns int, idleTimeout time.Duration) *server {
+func newServer(maxConns int, idleTimeout, drainGrace time.Duration) *server {
 	return &server{
 		maxConns:    maxConns,
 		idleTimeout: idleTimeout,
+		drainGrace:  drainGrace,
 		sem:         make(chan struct{}, maxConns),
 	}
 }
@@ -79,48 +81,74 @@ func (s *server) serve(listener net.Listener, dial func() (net.Conn, error)) err
 			continue
 		}
 		go func() {
-			defer s.release()
 			upstream, err := dial()
 			if err != nil {
 				debugf("upstream dial for %s failed: %v", client.RemoteAddr(), err)
 				_ = client.Close()
+				s.release()
 				return
 			}
-			s.relay(client, upstream)
+			// The slot is released as soon as either direction ends; see relay.
+			s.relay(client, upstream, s.release)
 		}()
 	}
 }
 
-// relay copies both directions independently and propagates half-closes. The
-// connection pair lives until both directions end or the idle timeout fires.
-func (s *server) relay(a, b net.Conn) {
-	defer a.Close()
-	defer b.Close()
-
+// relay copies both directions independently. Firecracker never forwards a
+// one-sided shutdown to the other peer, so waiting for both directions can
+// block forever and leak a connection slot. The first direction to end frees
+// the slot immediately; the opposite direction then gets drainGrace to finish
+// before both connections are closed. The idle timeout remains a backstop for
+// peers that never close either direction.
+func (s *server) relay(a, b net.Conn, onFirstClose func()) {
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
-	done := make(chan struct{})
+	stopWatchdog := make(chan struct{})
 	if s.idleTimeout > 0 {
-		go closeWhenIdle(a, b, s.idleTimeout, &lastActivity, done)
+		go closeWhenIdle(a, b, s.idleTimeout, &lastActivity, stopWatchdog)
 	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	firstClosed := make(chan struct{})
+	var first sync.Once
+	finished := func() {
+		wg.Done()
+		first.Do(func() { close(firstClosed) })
+	}
 	go func() {
-		defer wg.Done()
+		defer finished()
 		copyHalf(b, a, &lastActivity)
 	}()
 	go func() {
-		defer wg.Done()
+		defer finished()
 		copyHalf(a, b, &lastActivity)
 	}()
+
+	<-firstClosed
+	if onFirstClose != nil {
+		onFirstClose()
+	}
+	if s.drainGrace > 0 {
+		drained := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+		case <-time.After(s.drainGrace):
+		}
+	}
+	_ = a.Close()
+	_ = b.Close()
 	wg.Wait()
-	close(done)
+	close(stopWatchdog)
 }
 
-// copyHalf forwards bytes from src to dst. When src reaches EOF (or fails),
-// dst's write side is shut down so protocols that depend on EOF (HTTP bodies,
-// git packfiles, shells) terminate instead of hanging.
+// copyHalf forwards bytes from src to dst until the source ends. It does not
+// half-close the destination: vsock shutdown is not propagated by Firecracker,
+// and relay closes the whole pair on the first EOF instead.
 func copyHalf(dst, src net.Conn, lastActivity *atomic.Int64) {
 	buffer := make([]byte, copyBufferBytes)
 	for {
@@ -128,21 +156,15 @@ func copyHalf(dst, src net.Conn, lastActivity *atomic.Int64) {
 		if read > 0 {
 			if _, writeErr := dst.Write(buffer[:read]); writeErr != nil {
 				debugf("copy %s -> %s write ended: %v", src.RemoteAddr(), dst.RemoteAddr(), writeErr)
-				break
+				return
 			}
 			lastActivity.Store(time.Now().UnixNano())
 		}
 		if readErr != nil {
 			debugf("copy %s -> %s read ended: %v", src.RemoteAddr(), dst.RemoteAddr(), readErr)
-			break
+			return
 		}
 	}
-	debugf("copy %s -> %s half-closing destination", src.RemoteAddr(), dst.RemoteAddr())
-	if closeWriter, ok := dst.(interface{ CloseWrite() error }); ok {
-		_ = closeWriter.CloseWrite()
-		return
-	}
-	_ = dst.Close()
 }
 
 func closeWhenIdle(a, b net.Conn, idle time.Duration, lastActivity *atomic.Int64, done <-chan struct{}) {

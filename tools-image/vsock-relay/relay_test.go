@@ -55,14 +55,60 @@ func closeWrite(t *testing.T, connection net.Conn) {
 	}
 }
 
-func TestRelayPropagatesHalfCloseBothWays(t *testing.T) {
+func eventually(t *testing.T, condition func() bool, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition not reached in time")
+}
+
+// The first direction to end must free the connection budget immediately even
+// when the opposite direction never ends (Firecracker never signals it), and
+// the pair must be closed once the drain grace expires.
+func TestRelayFreesSlotOnFirstEOFAndClosesAfterGrace(t *testing.T) {
+	client, relayClient := tcpPair(t)
+	relayUpstream, upstream := tcpPair(t)
+	defer upstream.Close()
+
+	relayed := newServer(1, 0, 200*time.Millisecond)
+	released := make(chan time.Time, 1)
+	started := time.Now()
+	go relayed.relay(relayClient, relayUpstream, func() { released <- time.Now() })
+
+	client.Close()
+	select {
+	case at := <-released:
+		if elapsed := at.Sub(started); elapsed > 150*time.Millisecond {
+			t.Fatalf("slot released after %s, want promptly on first EOF", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slot was never released")
+	}
+
+	// The upstream stayed open, so only the grace can close it.
+	if err := upstream.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	if _, err := upstream.Read(make([]byte, 1)); err == nil {
+		t.Fatal("upstream still open after the drain grace")
+	}
+}
+
+// While one direction has ended, the opposite direction still gets the grace to
+// finish (e.g. a response written just before the peer half-closes).
+func TestRelayDrainsOppositeDirectionDuringGrace(t *testing.T) {
 	client, relayClient := tcpPair(t)
 	relayUpstream, upstream := tcpPair(t)
 
-	relayed := newServer(4, 0)
+	relayed := newServer(4, 0, 2*time.Second)
 	done := make(chan struct{})
 	go func() {
-		relayed.relay(relayClient, relayUpstream)
+		relayed.relay(relayClient, relayUpstream, func() {})
 		close(done)
 	}()
 
@@ -71,8 +117,8 @@ func TestRelayPropagatesHalfCloseBothWays(t *testing.T) {
 	}
 	closeWrite(t, client)
 
-	request, err := io.ReadAll(upstream)
-	if err != nil {
+	request := make([]byte, 5)
+	if _, err := io.ReadFull(upstream, request); err != nil {
 		t.Fatalf("upstream read: %v", err)
 	}
 	if string(request) != "hello" {
@@ -84,8 +130,8 @@ func TestRelayPropagatesHalfCloseBothWays(t *testing.T) {
 	}
 	closeWrite(t, upstream)
 
-	response, err := io.ReadAll(client)
-	if err != nil {
+	response := make([]byte, 5)
+	if _, err := io.ReadFull(client, response); err != nil {
 		t.Fatalf("client read: %v", err)
 	}
 	if string(response) != "world" {
@@ -94,13 +140,98 @@ func TestRelayPropagatesHalfCloseBothWays(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("relay did not finish after both half-closes")
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not finish after both directions ended")
 	}
 }
 
+func testServeListener(t *testing.T, relayed *server, dial func() (net.Conn, error)) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = relayed.serve(listener, dial) }()
+	return listener
+}
+
+// max-conns=2 and three sequential clients that fully close must all be
+// admitted: each closed client frees its slot on first EOF.
+func TestServeReusesSlotsForSequentialClosedClients(t *testing.T) {
+	relayed := newServer(2, 0, 100*time.Millisecond)
+	var dials atomic.Int32
+	dial := func() (net.Conn, error) {
+		dials.Add(1)
+		relaySide, peer := net.Pipe()
+		// Drain the upstream so the relay never blocks writing the client's
+		// byte before it observes the client's EOF.
+		go func() {
+			_, _ = io.Copy(io.Discard, peer)
+			_ = peer.Close()
+		}()
+		return relaySide, nil
+	}
+	listener := testServeListener(t, relayed, dial)
+	defer listener.Close()
+
+	for index := 1; index <= 3; index++ {
+		connection, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial %d: %v", index, err)
+		}
+		if _, err := connection.Write([]byte("x")); err != nil {
+			t.Fatalf("write %d: %v", index, err)
+		}
+		_ = connection.Close()
+		eventually(t, func() bool {
+			return int(dials.Load()) >= index && len(relayed.sem) == 0
+		}, 2*time.Second)
+	}
+	if got := dials.Load(); got != 3 {
+		t.Fatalf("upstream dials = %d, want 3 (a slot leaked)", got)
+	}
+}
+
+// C=2 concurrent, one closes, C+1 is admitted without waiting for the grace.
+func TestServeAdmitsNextClientAfterOneConcurrentClose(t *testing.T) {
+	relayed := newServer(2, 0, 1*time.Second)
+	var dials atomic.Int32
+	dial := func() (net.Conn, error) {
+		dials.Add(1)
+		relaySide, peer := net.Pipe()
+		go func() {
+			_, _ = io.Copy(io.Discard, peer)
+			_ = peer.Close()
+		}()
+		return relaySide, nil
+	}
+	listener := testServeListener(t, relayed, dial)
+	defer listener.Close()
+
+	first, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial first: %v", err)
+	}
+	second, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial second: %v", err)
+	}
+	eventually(t, func() bool { return dials.Load() == 2 }, 2*time.Second)
+	first.Close()
+
+	// Wait only for the slot to be freed; the grace for the first pair is 1s.
+	eventually(t, func() bool { return len(relayed.sem) == 1 }, 2*time.Second)
+	third, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial third: %v", err)
+	}
+	defer third.Close()
+	eventually(t, func() bool { return dials.Load() == 3 }, 2*time.Second)
+	second.Close()
+}
+
 func TestServeShedsConnectionsBeyondCap(t *testing.T) {
-	relayed := newServer(1, 0)
+	relayed := newServer(1, 0, 0)
 	upstreams := make(chan net.Conn, 4)
 	var dials atomic.Int32
 	dial := func() (net.Conn, error) {
@@ -110,12 +241,8 @@ func TestServeShedsConnectionsBeyondCap(t *testing.T) {
 		return relaySide, nil
 	}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := testServeListener(t, relayed, dial)
 	defer listener.Close()
-	go relayed.serve(listener, dial)
 
 	first, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
@@ -147,7 +274,7 @@ func TestServeShedsConnectionsBeyondCap(t *testing.T) {
 }
 
 func TestIdleTimeoutClosesConnections(t *testing.T) {
-	relayed := newServer(2, 100*time.Millisecond)
+	relayed := newServer(2, 100*time.Millisecond, 0)
 	upstreams := make(chan net.Conn, 1)
 	dial := func() (net.Conn, error) {
 		relaySide, peer := net.Pipe()
@@ -155,12 +282,8 @@ func TestIdleTimeoutClosesConnections(t *testing.T) {
 		return relaySide, nil
 	}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := testServeListener(t, relayed, dial)
 	defer listener.Close()
-	go relayed.serve(listener, dial)
 
 	client, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {

@@ -24,20 +24,63 @@ func (a vsockAddr) Network() string { return "vsock" }
 
 func (a vsockAddr) String() string { return fmt.Sprintf("%d:%d", a.cid, a.port) }
 
-// vsockConn is a blocking AF_VSOCK stream. Deadlines map to SO_RCVTIMEO and
-// SO_SNDTIMEO; Close shuts the socket down before closing so a concurrent Read
-// or Write is released.
+// vsockConn is a blocking AF_VSOCK stream with an explicit lifecycle.
+//
+// The descriptor is closed only after every in-flight syscall has observed the
+// closed state and returned, so a descriptor number that the kernel recycles
+// after close can never be touched by this connection again. Close is
+// idempotent and unblocks concurrent Read/Write with shutdown(2) before
+// closing the descriptor.
+//
+// There is deliberately no CloseWrite: Firecracker does not propagate a
+// one-sided shutdown to the peer, and calling shutdown after the peer closed is
+// the path that could race a recycled descriptor.
 type vsockConn struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
 	fd        int
+	closed    bool
+	inflight  int
+	closeErr  error
+	closeDone chan struct{}
 	local     vsockAddr
 	remote    vsockAddr
-	closeOnce sync.Once
-	closeErr  error
+}
+
+func newVsockConn(fd int, local, remote vsockAddr) *vsockConn {
+	connection := &vsockConn{fd: fd, local: local, remote: remote}
+	connection.cond = sync.NewCond(&connection.mu)
+	return connection
+}
+
+// begin pins the descriptor for one syscall. It must be paired with end.
+func (c *vsockConn) begin(op string) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return -1, &net.OpError{Op: op, Net: "vsock", Err: net.ErrClosed}
+	}
+	c.inflight++
+	return c.fd, nil
+}
+
+func (c *vsockConn) end() {
+	c.mu.Lock()
+	c.inflight--
+	if c.inflight == 0 {
+		c.cond.Broadcast()
+	}
+	c.mu.Unlock()
 }
 
 func (c *vsockConn) Read(buffer []byte) (int, error) {
+	fd, err := c.begin("read")
+	if err != nil {
+		return 0, err
+	}
+	defer c.end()
 	for {
-		read, err := unix.Read(c.fd, buffer)
+		read, err := unix.Read(fd, buffer)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -45,8 +88,8 @@ func (c *vsockConn) Read(buffer []byte) (int, error) {
 			return 0, wrapDeadline("read", err)
 		}
 		if read == 0 {
-			// The raw syscall returns (0, nil) at EOF; net.Conn implementations
-			// must translate that to io.EOF or copy loops spin forever.
+			// The raw syscall reports EOF as (0, nil); net.Conn must say io.EOF
+			// or copy loops spin forever.
 			return 0, io.EOF
 		}
 		return read, nil
@@ -54,9 +97,14 @@ func (c *vsockConn) Read(buffer []byte) (int, error) {
 }
 
 func (c *vsockConn) Write(buffer []byte) (int, error) {
+	fd, err := c.begin("write")
+	if err != nil {
+		return 0, err
+	}
+	defer c.end()
 	written := 0
 	for written < len(buffer) {
-		count, err := unix.Write(c.fd, buffer[written:])
+		count, err := unix.Write(fd, buffer[written:])
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -71,24 +119,35 @@ func (c *vsockConn) Write(buffer []byte) (int, error) {
 	return written, nil
 }
 
-func wrapDeadline(op string, err error) error {
-	if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-		return os.ErrDeadlineExceeded
-	}
-	return &net.OpError{Op: op, Net: "vsock", Err: err}
-}
-
 func (c *vsockConn) Close() error {
-	c.closeOnce.Do(func() {
-		_ = unix.Shutdown(c.fd, unix.SHUT_RDWR)
-		c.closeErr = unix.Close(c.fd)
-	})
-	return c.closeErr
-}
+	c.mu.Lock()
+	if c.closed {
+		done := c.closeDone
+		c.mu.Unlock()
+		<-done
+		c.mu.Lock()
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	}
+	c.closed = true
+	c.closeDone = make(chan struct{})
+	done := c.closeDone
+	fd := c.fd
+	c.mu.Unlock()
 
-// CloseWrite propagates a half-close to the guest.
-func (c *vsockConn) CloseWrite() error {
-	return unix.Shutdown(c.fd, unix.SHUT_WR)
+	// Unblock in-flight calls; the descriptor stays open until they return.
+	_ = unix.Shutdown(fd, unix.SHUT_RDWR)
+
+	c.mu.Lock()
+	for c.inflight > 0 {
+		c.cond.Wait()
+	}
+	c.closeErr = unix.Close(fd)
+	err := c.closeErr
+	c.mu.Unlock()
+	close(done)
+	return err
 }
 
 func (c *vsockConn) LocalAddr() net.Addr  { return c.local }
@@ -99,14 +158,19 @@ func (c *vsockConn) SetDeadline(deadline time.Time) error {
 }
 
 func (c *vsockConn) SetReadDeadline(deadline time.Time) error {
-	return setSockTimeout(c.fd, unix.SO_RCVTIMEO, deadline)
+	return c.setSockTimeout("set-read-deadline", unix.SO_RCVTIMEO, deadline)
 }
 
 func (c *vsockConn) SetWriteDeadline(deadline time.Time) error {
-	return setSockTimeout(c.fd, unix.SO_SNDTIMEO, deadline)
+	return c.setSockTimeout("set-write-deadline", unix.SO_SNDTIMEO, deadline)
 }
 
-func setSockTimeout(fd, option int, deadline time.Time) error {
+func (c *vsockConn) setSockTimeout(op string, option int, deadline time.Time) error {
+	fd, err := c.begin(op)
+	if err != nil {
+		return err
+	}
+	defer c.end()
 	timeout := unix.NsecToTimeval(0)
 	if !deadline.IsZero() {
 		remaining := time.Until(deadline)
@@ -116,6 +180,13 @@ func setSockTimeout(fd, option int, deadline time.Time) error {
 		timeout = unix.NsecToTimeval(remaining.Nanoseconds())
 	}
 	return unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, option, &timeout)
+}
+
+func wrapDeadline(op string, err error) error {
+	if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+		return os.ErrDeadlineExceeded
+	}
+	return &net.OpError{Op: op, Net: "vsock", Err: err}
 }
 
 // vsockListener accepts host-initiated connections on one guest AF_VSOCK port.
@@ -157,11 +228,11 @@ func (l *vsockListener) Accept() (net.Conn, error) {
 			_ = unix.Close(fd)
 			continue
 		}
-		return &vsockConn{
-			fd:     fd,
-			local:  vsockAddr{cid: unix.VMADDR_CID_ANY, port: l.port},
-			remote: vsockAddr{cid: remote.CID, port: remote.Port},
-		}, nil
+		return newVsockConn(
+			fd,
+			vsockAddr{cid: unix.VMADDR_CID_ANY, port: l.port},
+			vsockAddr{cid: remote.CID, port: remote.Port},
+		), nil
 	}
 }
 
@@ -181,11 +252,11 @@ func dialVsock(cid, port uint32) (net.Conn, error) {
 		_ = unix.Close(fd)
 		return nil, &net.OpError{Op: "dial", Net: "vsock", Err: err}
 	}
-	return &vsockConn{
-		fd:     fd,
-		local:  vsockAddr{cid: unix.VMADDR_CID_ANY, port: 0},
-		remote: vsockAddr{cid: cid, port: port},
-	}, nil
+	return newVsockConn(
+		fd,
+		vsockAddr{cid: unix.VMADDR_CID_ANY, port: 0},
+		vsockAddr{cid: cid, port: port},
+	), nil
 }
 
 // probeVsock checks that the kernel exposes AF_VSOCK at all.

@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -67,6 +68,8 @@ func main() {
 	hostCID := flags.Uint("host-cid", defaultHostCID, "host CID for published sockets")
 	maxConns := flags.Int("max-conns", defaultMaxConns, "maximum concurrent relayed connections")
 	idleTimeout := flags.Duration("idle-timeout", 0, "close connections idle for longer than this (0 disables)")
+	drainGrace := flags.Duration("drain-grace", 250*time.Millisecond,
+		"after either direction ends, how long the opposite direction may finish before both close")
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
 	}
@@ -75,6 +78,9 @@ func main() {
 	}
 	if *idleTimeout < 0 {
 		log.Fatalf("--idle-timeout must not be negative, got %s", *idleTimeout)
+	}
+	if *drainGrace < 0 {
+		log.Fatalf("--drain-grace must not be negative, got %s", *drainGrace)
 	}
 
 	serveList, err := parseServes(serves)
@@ -102,7 +108,7 @@ func main() {
 		log.Fatalf("probing AF_VSOCK: %v", err)
 	}
 
-	server := newServer(*maxConns, *idleTimeout)
+	server := newServer(*maxConns, *idleTimeout, *drainGrace)
 	listeners, err := start(serveList, publishList, uint32(*hostCID), server)
 	if err != nil {
 		closeAll(listeners)
@@ -113,8 +119,8 @@ func main() {
 		}
 		log.Fatalf("startup: %v", err)
 	}
-	log.Printf("ready: %d serve, %d publish mappings, max-conns=%d idle-timeout=%s",
-		len(serveList), len(publishList), *maxConns, *idleTimeout)
+	log.Printf("ready: %d serve, %d publish mappings, max-conns=%d idle-timeout=%s drain-grace=%s",
+		len(serveList), len(publishList), *maxConns, *idleTimeout, *drainGrace)
 
 	waitForSignal()
 	log.Printf("shutting down")

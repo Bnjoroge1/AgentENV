@@ -50,6 +50,7 @@ MEM_MIB = int(os.environ.get("MEM_MIB", "1024"))
 GIT_SOCKET = "/run/aenv/host/git.sock"
 SHED_SOCKET = "/run/aenv/host/shed.sock"
 IDLE_SOCKET = "/run/aenv/host/idle.sock"
+SLOT_SOCKET = "/run/aenv/host/slot.sock"
 
 CHECKS = []
 
@@ -570,6 +571,54 @@ def main():
         summary["idle_timeout"] = {"line": line, "ms": elapsed_ms}
         check("relay publish: idle timeout closes after ~2s",
               1500 <= elapsed_ms <= 6000, line)
+
+        # --- slot accounting: --serve with well-behaved closes -------------
+        # Relay D has --max-conns 2. Three full request/reply/close cycles plus
+        # a fourth connection must all be admitted: this is the normal envd path
+        # where the guest honors EOF and closes.
+        serve_cycles = 0
+        serve_errors = []
+        for _ in range(3):
+            try:
+                stream = fc_connect(uds1, 5006)
+                stream.sendall(b"ping\n")
+                if read_line(stream) == b"pong":
+                    serve_cycles += 1
+                stream.close()
+            except Exception as error:
+                serve_errors.append(repr(error))
+            time.sleep(0.05)
+        final_reply = b""
+        try:
+            stream = fc_connect(uds1, 5006)
+            stream.sendall(b"ping\n")
+            final_reply = read_line(stream)
+            stream.close()
+        except Exception as error:
+            serve_errors.append(repr(error))
+        summary["slot_serve"] = {
+            "cycles": serve_cycles,
+            "final": final_reply.decode(errors="replace"),
+            "errors": serve_errors,
+        }
+        check("relay serve: max-conns slots freed after well-behaved closes",
+              serve_cycles == 3 and final_reply == b"pong", str(summary["slot_serve"]))
+
+        # --- slot accounting: --publish with keepalive host peers ----------
+        # The host peers never observe the guest's close (Firecracker does not
+        # forward it). Each guest client still frees its slot on first EOF.
+        holder = HostService(["hold", uds1 + "_5005", "3"])
+        services.append(holder)
+        holder.wait_for("READY")
+        line = guest_command(uds1, f"slot-case {SLOT_SOCKET} 3", timeout=60)
+        hold_line = holder.wait_for("HOLD ", timeout=60)
+        holder.stop()
+        services.remove(holder)
+        values = dict(re.findall(r"(\w+)=(\d+)", line))
+        summary["slot_publish"] = {"guest": line, "host": hold_line}
+        check("relay publish: max-conns slots freed with keepalive host peers",
+              int(values.get("ok", 0)) == 3 and int(values.get("fail", 0)) == 0,
+              f"{line} / {hold_line}")
 
         # --- snapshot / restore into a new work dir ------------------------
         old_connection = fc_connect(uds1, 5004)

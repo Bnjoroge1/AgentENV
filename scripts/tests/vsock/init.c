@@ -37,12 +37,13 @@
 #define GIT_SOCKET "/run/aenv/host/git.sock"
 #define SHED_SOCKET "/run/aenv/host/shed.sock"
 #define IDLE_SOCKET "/run/aenv/host/idle.sock"
+#define SLOT_SOCKET "/run/aenv/host/slot.sock"
 #define CHUNK (1u << 20)
 #define LINE_MAX 256
 
 static int out_fd = 1;
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
-static pid_t relay_pids[3];
+static pid_t relay_pids[4];
 
 static void spawn_detached(void *(*function)(void *), void *argument);
 
@@ -481,6 +482,39 @@ static void connect_many(int control, const char *path, int count) {
     write_all(control, line, (size_t)length);
 }
 
+// Opens, uses, and fully closes `count` connections one at a time against a
+// publish socket. The relay must admit every one even with --max-conns smaller
+// than count: each closed guest client frees its slot on first EOF.
+static void slot_case(int control, const char *path, int count) {
+    if (count <= 0 || count > 64) {
+        write_all(control, "slot-case err\n", 14);
+        return;
+    }
+    int ok = 0;
+    int fail = 0;
+    for (int index = 0; index < count; index++) {
+        int fd = unix_connect(path);
+        if (fd < 0) {
+            fail++;
+            usleep(50000);
+            continue;
+        }
+        struct timeval timeout = {.tv_sec = 3, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+        char marker = 's';
+        if (write_all(fd, &marker, 1) == 0 && recv(fd, &marker, 1, 0) == 1) {
+            ok++;
+        } else {
+            fail++;
+        }
+        close(fd);
+        usleep(50000);
+    }
+    char line[96];
+    int length = snprintf(line, sizeof line, "slot-case ok=%d fail=%d\n", ok, fail);
+    write_all(control, line, (size_t)length);
+}
+
 static void idle_check(int control, const char *path) {
     int fd = unix_connect(path);
     if (fd < 0) {
@@ -618,6 +652,9 @@ static void *control_connection(void *argument) {
             break;
         } else if (sscanf(line, "connect-many %255s %d", path, &count) == 2) {
             connect_many(fd, path, count);
+            break;
+        } else if (sscanf(line, "slot-case %255s %d", path, &count) == 2) {
+            slot_case(fd, path, count);
             break;
         } else if (sscanf(line, "idle-check %255s", path) == 1) {
             idle_check(fd, path);
@@ -767,16 +804,26 @@ int main(void) {
         (char *)"--idle-timeout", (char *)"2s",
         NULL,
     };
+    char *relay_d[] = {
+        (char *)RELAY_PATH,
+        (char *)"--serve", (char *)"5006:127.0.0.1:22",
+        (char *)"--publish", (char *)SLOT_SOCKET "=5005",
+        (char *)"--max-conns", (char *)"2",
+        (char *)"--drain-grace", (char *)"250ms",
+        NULL,
+    };
     relay_pids[0] = spawn_relay(relay_a);
     relay_pids[1] = spawn_relay(relay_b);
     relay_pids[2] = spawn_relay(relay_c);
+    relay_pids[3] = spawn_relay(relay_d);
 
     if (wait_for_path(GIT_SOCKET) != 0 || wait_for_path(SHED_SOCKET) != 0 ||
-        wait_for_path(IDLE_SOCKET) != 0) {
-        say("AGENT_ERROR relay sockets missing (relays=%d,%d,%d)\n", relay_pids[0],
-            relay_pids[1], relay_pids[2]);
+        wait_for_path(IDLE_SOCKET) != 0 || wait_for_path(SLOT_SOCKET) != 0) {
+        say("AGENT_ERROR relay sockets missing (relays=%d,%d,%d,%d)\n", relay_pids[0],
+            relay_pids[1], relay_pids[2], relay_pids[3]);
     } else {
-        say("AGENT_READY relays=%d,%d,%d\n", relay_pids[0], relay_pids[1], relay_pids[2]);
+        say("AGENT_READY relays=%d,%d,%d,%d\n", relay_pids[0], relay_pids[1], relay_pids[2],
+            relay_pids[3]);
     }
 
     for (;;) {
