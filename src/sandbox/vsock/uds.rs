@@ -228,7 +228,9 @@ fn connect_guest_blocking(
     port: u32,
     timeout: Duration,
 ) -> io::Result<std::os::unix::net::UnixStream> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid_input("vsock connect timeout is too large"))?;
     let mut stream = connect_unix_nonblocking(vsock_uds, deadline)?;
     let request = format!("CONNECT {port}\n");
     write_all_deadline(&mut stream, request.as_bytes(), deadline)?;
