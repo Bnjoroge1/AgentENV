@@ -1335,7 +1335,9 @@ impl FirecrackerSandbox {
                     match endpoint.reset_connections() {
                         Ok(fresh) => self.vsock = Some(fresh),
                         Err(err) => {
-                            self.vsock = Some(endpoint);
+                            // The old endpoint is already shut down; do not keep
+                            // a dead broker behind the cached proxy route.
+                            self.vsock = None;
                             return Err(err).context("reset vsock connections after capture");
                         }
                     }

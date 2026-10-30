@@ -2124,6 +2124,21 @@ where
         let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,
             Err(error) => {
+                // A failed capture can leave the endpoint unchanged or shut
+                // down; publish whatever target the sandbox now has so the
+                // cached route never points at a dead broker.
+                let proxy_target = {
+                    let sandbox = handle.lock().await;
+                    Self::proxy_target_from_sandbox(sandbox.as_ref())
+                };
+                if let Ok(proxy_target) = proxy_target {
+                    if !self
+                        .upsert_proxy_route_if_current_handle(sandbox_id, &handle, proxy_target)
+                        .await
+                    {
+                        debug!("skipping failed-capture route publication because sandbox handle is stale");
+                    }
+                }
                 return self
                     .fail_snapshot_operation(sandbox_id, &handle, error, SandboxOperation::Snapshot)
                     .await;
