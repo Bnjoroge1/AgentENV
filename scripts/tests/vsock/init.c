@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <linux/vm_sockets.h>
 #include <net/if.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -234,6 +235,61 @@ static void *raw_eof_connection(void *argument) {
     return NULL;
 }
 
+// Opens AF_VSOCK connections to the host port as fast as the kernel allows,
+// never closing them until the hold period ends. Models a hostile guest
+// flooding a host service; the host-side policy decides how to shed.
+static void flood(int control, unsigned port, uint64_t duration_ms) {
+    enum { FLOOD_MAX = 40000 };
+    int *fds = calloc(FLOOD_MAX, sizeof *fds);
+    if (!fds) {
+        write_all(control, "flood err\n", 10);
+        return;
+    }
+    int opened = 0;
+    int failed = 0;
+    uint64_t deadline = now_ns() + duration_ms * 1000000ULL;
+    while (now_ns() < deadline && opened < FLOOD_MAX) {
+        int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) {
+            failed++;
+            break;
+        }
+        struct sockaddr_vm address;
+        memset(&address, 0, sizeof address);
+        address.svm_family = AF_VSOCK;
+        address.svm_cid = VMADDR_CID_HOST;
+        address.svm_port = port;
+        int rc = connect(fd, (struct sockaddr *)&address, sizeof address);
+        if (rc != 0 && errno == EINPROGRESS) {
+            struct pollfd descriptor = {.fd = fd, .events = POLLOUT};
+            int ready = poll(&descriptor, 1, 200);
+            int error = 0;
+            socklen_t length = sizeof error;
+            if (ready <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0) {
+                error = ready == 0 ? ETIMEDOUT : errno;
+            }
+            rc = error == 0 ? 0 : -1;
+        }
+        if (rc != 0) {
+            close(fd);
+            failed++;
+            usleep(2000);
+            continue;
+        }
+        fds[opened++] = fd;
+    }
+    uint64_t hold_started = now_ns();
+    usleep(1000000);
+    for (int index = 0; index < opened; index++) {
+        close(fds[index]);
+    }
+    free(fds);
+    char line[128];
+    int length = snprintf(line, sizeof line, "flood opened=%d failed=%d hold_ms=%llu\n", opened,
+                          failed, (unsigned long long)((now_ns() - hold_started) / 1000000ULL));
+    write_all(control, line, (size_t)length);
+}
+
 static void *raw_eof_accept_loop(void *argument) {
     (void)argument;
     int listener = vsock_listen_any(5101);
@@ -252,6 +308,43 @@ static void *raw_eof_accept_loop(void *argument) {
             continue;
         }
         spawn_detached(raw_eof_connection, (void *)(intptr_t)fd);
+    }
+}
+
+static void *raw_echo_connection(void *argument) {
+    int fd = (int)(intptr_t)argument;
+    char buffer[65536];
+    for (;;) {
+        ssize_t read = recv(fd, buffer, sizeof buffer, 0);
+        if (read <= 0) {
+            break;
+        }
+        if (write_all(fd, buffer, (size_t)read) != 0) {
+            break;
+        }
+    }
+    close(fd);
+    return NULL;
+}
+
+static void *raw_echo_accept_loop(void *argument) {
+    (void)argument;
+    int listener = vsock_listen_any(5102);
+    if (listener < 0) {
+        say("RAW_ECHO_LISTEN_FAILED errno=%d\n", errno);
+        return NULL;
+    }
+    say("RAW_ECHO_READY port=5102\n");
+    for (;;) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            usleep(10000);
+            continue;
+        }
+        spawn_detached(raw_echo_connection, (void *)(intptr_t)fd);
     }
 }
 
@@ -647,6 +740,9 @@ static void *control_connection(void *argument) {
         } else if (sscanf(line, "raw-send %u %llu", &port, &bytes) == 2) {
             raw_send(fd, port, (uint64_t)bytes);
             break;
+        } else if (sscanf(line, "flood %u %llu", &port, &bytes) == 2) {
+            flood(fd, port, (uint64_t)bytes);
+            break;
         } else if (sscanf(line, "tcp-send %63s %u %llu", path, &port, &bytes) == 3) {
             tcp_send(fd, path, port, (uint64_t)bytes);
             break;
@@ -783,6 +879,8 @@ int main(void) {
     pthread_create(&raw_thread, NULL, raw_accept_loop, NULL);
     pthread_t raw_eof_thread;
     pthread_create(&raw_eof_thread, NULL, raw_eof_accept_loop, NULL);
+    pthread_t raw_echo_thread;
+    pthread_create(&raw_echo_thread, NULL, raw_echo_accept_loop, NULL);
 
     char *relay_a[] = {
         (char *)RELAY_PATH,
