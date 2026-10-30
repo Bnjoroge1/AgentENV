@@ -826,13 +826,9 @@ mod tests {
     #[tokio::test]
     async fn connect_guest_rejects_an_expired_deadline() {
         let _guard = crate::sandbox::vsock::FD_HEAVY.write().await;
-        let err = connect_guest(
-            Path::new("/nonexistent/vsock.sock"),
-            5000,
-            Duration::ZERO,
-        )
-        .await
-        .unwrap_err();
+        let err = connect_guest(Path::new("/nonexistent/vsock.sock"), 5000, Duration::ZERO)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
