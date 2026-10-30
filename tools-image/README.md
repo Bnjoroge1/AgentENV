@@ -12,9 +12,11 @@ release from `config/deps_manifest.toml` when it is missing locally, unless
 The build is intentionally self-contained:
 
 1. Clone and compile `envd` from `e2b-dev/infra` at `ENVD_REF`.
-2. Assemble the guest tools rootfs with BusyBox, `/init`, `/agentenv/pivot-init`,
-   and `/agentenv/envd`.
-3. Export the tools rootfs as an OCI image with the
+2. Compile the guest vsock relay (`vsock-relay/`, static Go) that exposes
+   guest AF_VSOCK ports to guest loopback and guest Unix sockets to the host.
+3. Assemble the guest tools rootfs with BusyBox, `/init`, `/agentenv/pivot-init`,
+   `/agentenv/envd`, and `/agentenv/aenv-vsock-relay`.
+4. Export the tools rootfs as an OCI image with the
    `io.agentenv.tools-drive.format=oci-rootfs-v1` label.
 
 Requirements:
@@ -38,11 +40,37 @@ From the repository root:
 make -C tools-image
 ```
 
+Without the Buildx plugin, `make build-docker` builds the same artifact with
+`DOCKER_BUILDKIT=1 docker build` and copies `/tools.ext4` out of the resulting
+image. Relay unit tests run with `make relay-test` (requires Docker only).
+
 The image is loaded into the local Docker image store as:
 
 ```text
 agentenv-tools:<TOOLS_VERSION>
 ```
+
+## vsock relay
+
+`/agentenv/aenv-vsock-relay` is supervised by BusyBox `runsv` from
+`pivot-init`, exactly like envd. Its baked mappings are:
+
+|Direction|Guest endpoint|Purpose|
+|---|---|---|
+|host -> guest|AF_VSOCK 49983 -> 127.0.0.1:49983|envd|
+|host -> guest|AF_VSOCK 5004 -> 127.0.0.1:22|shell/SSH relay|
+|guest -> host|`/run/aenv/host/git.sock` -> CID 2:5000|git mirror|
+|guest -> host|`/run/aenv/host/cache.sock` -> CID 2:5001|cache proxy|
+|guest -> host|`/run/aenv/host/services.sock` -> CID 2:5003|host services RPC|
+
+Published guest sockets are mode 0666: guest uids are not a security boundary,
+and the host-side broker authenticates every connection. The relay caps
+concurrent connections (`--max-conns`, default 768) to stay below
+Firecracker's 1023-connection device limit, closes excess connections
+immediately, and supports an optional `--idle-timeout`. If the guest kernel
+lacks AF_VSOCK, the relay logs once and parks instead of crash-looping under
+runsv. Drives built before vsock support contain no relay; `pivot-init` skips
+supervision and the guest continues to use TCP.
 
 ## Versioning
 
@@ -94,6 +122,7 @@ The build accepts these Make variables:
 | `PUBLISH_PLATFORMS` | `linux/amd64,linux/arm64` | Platforms included in the published OCI image |
 | `IMAGE` | `agentenv-tools:${TOOLS_VERSION}` | Local or remote image tag |
 | `DOCKER` | `docker` | Docker CLI command |
+| `RELAY_GO_IMAGE` | `golang:1.25.9-bookworm` | Toolchain image for `make relay-test`; must match the Dockerfile's `GO_VERSION` |
 
 Examples:
 
