@@ -28,7 +28,7 @@ DOCKER ?= docker
 # Must match the Dockerfile's default GO_VERSION (relay and envd stages).
 RELAY_GO_IMAGE ?= golang:1.25.9-bookworm
 
-.PHONY: build publish push check-buildx check-tools-version check-publish-image relay-test build-docker
+.PHONY: build publish push check-buildx check-tools-version check-publish-image relay-test
 
 check-buildx:
 	@"$(DOCKER)" buildx version >/dev/null 2>&1 || { \
@@ -96,24 +96,6 @@ relay-test:
 		-w /src \
 		"$(RELAY_GO_IMAGE)" \
 		sh -c 'go vet ./... && go test ./...'
-
-# Build the drive without Buildx. Classic `docker build` cannot export a local
-# directory, so build the artifact stage and copy /tools.ext4 out of it.
-build-docker: check-tools-version
-	mkdir -p "$(OUTPUT_DIR)"
-	DOCKER_BUILDKIT=1 "$(DOCKER)" build \
-		--platform "$(PLATFORM)" \
-		--target artifact \
-		--build-arg "TOOLS_VERSION=$(TOOLS_VERSION)" \
-		--build-arg "ENVD_REF=$(ENVD_REF)" \
-		--build-arg "ENVD_UPSTREAM_REPO=$(ENVD_UPSTREAM_REPO)" \
-		-t "$(IMAGE)-artifact" \
-		.
-	@cid="$$($(DOCKER) create "$(IMAGE)-artifact")"; \
-	trap '$(DOCKER) rm -f "$$cid" >/dev/null 2>&1 || true' EXIT; \
-	$(DOCKER) cp "$$cid:/tools.ext4" "$(OUTPUT_PATH)"; \
-	$(DOCKER) rm -f "$$cid" >/dev/null
-	@echo "Wrote $(OUTPUT_PATH)"
 push:
 	@echo "'make push' is no longer supported; use 'make publish' for a multi-platform release." >&2
 	@exit 1

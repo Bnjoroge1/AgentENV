@@ -40,9 +40,7 @@ From the repository root:
 make -C tools-image
 ```
 
-Without the Buildx plugin, `make build-docker` builds the same artifact with
-`DOCKER_BUILDKIT=1 docker build` and copies `/tools.ext4` out of the resulting
-image. Relay unit tests run with `make relay-test` (requires Docker only).
+Relay unit tests run with `make relay-test` (requires Docker only).
 
 The image is loaded into the local Docker image store as:
 
