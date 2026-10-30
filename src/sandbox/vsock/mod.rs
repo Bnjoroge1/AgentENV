@@ -16,6 +16,12 @@ pub(crate) mod uds;
 #[allow(dead_code)] // The fixture API is intentionally wider than any one test.
 pub(crate) mod fixture;
 
+/// Descriptor-heavy tests take the write side, tests that merely dial a few
+/// sockets take the read side, so a flood never starves its neighbours of
+/// descriptors and the suite stays within the default `ulimit -n 1024`.
+#[cfg(test)]
+pub(crate) static FD_HEAVY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 use serde::{Deserialize, Serialize};
 
 pub use endpoint::{

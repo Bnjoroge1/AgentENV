@@ -83,11 +83,73 @@ by both directions. Defaults reserve this budget as follows:
   backstop is disabled by default (`max_connection_lifetime_secs = 0`).
 
 The caps are enforced on the host because a hostile guest can bypass the
-relay and dial Firecracker directly. A service, sandbox, or node cap is shed
-by closing the accepted stream immediately. Host connections have a separate
-permit pool, leaving headroom for exec/connect/shell even while a guest floods
-its own ports. Every admitted guest connection owns all three permits; task
-abort drops the stream and releases them.
+relay and dial Firecracker directly. Host connections have a separate permit
+pool, leaving headroom for exec/connect/shell even while a guest floods its own
+ports. Every admitted guest connection owns service, sandbox and node permits
+and two units of the process descriptor budget; task abort drops the stream and
+releases them.
+
+### Refuse at connect, not accept-and-close
+
+Firecracker dials a host service socket with a blocking `connect`, creates a
+connection-table entry only if that succeeds, and keeps a connection whose host
+side closed in its 1023-entry table for up to 2 s (`CONN_SHUTDOWN_TIMEOUT_MS`)
+unless the guest closes first. Accepting and closing excess connections would
+therefore make the host do accept/close work at the guest's dial rate and, for a
+guest that never closes, fill the table with lingering entries.
+
+Each guest-to-host service of each sandbox is a small state machine instead:
+
+- **Listening:** the socket is bound and accepts promptly.
+- **Refusing:** entered as soon as any cap is exhausted (service, sandbox, node
+  or process descriptor budget), or when a race sheds a connection. The
+  broker drains the queued backlog, closes the listener and unlinks the socket
+  path, so Firecracker's `connect` fails at once and creates no table entry. A
+  saturated sandbox total or node/descriptor budget signals the sandbox's sibling
+  services so they stop too.
+- **Reopen:** after a 2.5 s cool-down, and only once every cap is at or below
+  80% used, the service rebinds through the same `bind_service` path. The gap
+  between 100% (close) and 80% (reopen) prevents flapping.
+
+A listener never stays bound with a full backlog, so Firecracker's VMM thread
+cannot block on it. The sandbox permit of a finished guest connection is held
+for 2.5 s after it ends (the table linger), so even a guest that opens and
+drops connections at a high rate cannot push the sandbox's table share past its
+cap. Counters and metrics: `agentenv_vsock_breaker_transitions_total{service,to}`,
+`agentenv_vsock_breaker_refusing{service}`,
+`agentenv_vsock_refusing_duration_seconds{service}`,
+`agentenv_vsock_connections_total{outcome="shed_*"}` (only for the race path).
+
+Measured on Firecracker 1.15.1-patch-v1 with a stock Linux guest kernel, a cap of
+64 and the guest holding every descriptor, probing a host-initiated CONNECT every
+50 ms: accept-and-close at ~14k connections/s (40k connections in 2.9 s) kept all
+72 probes succeeding with p50 568 µs and p99 32.8 ms; refuse-at-connect over an
+11 s flood kept all 234 probes succeeding with p50 574 µs, p99 1.09 ms and max
+1.38 ms (4504 guest attempts refused, 64 accepted, drain 0.05 s). A stock guest
+kernel answers a full shutdown with an immediate RST, so Firecracker's 2 s linger
+does not pile up there; accept-and-close was already safe for host connects on a
+stock guest. Refuse-at-connect is still used because it (1) cuts the control-path
+tail ~30×, (2) removes the accept/close work a hostile guest could force on the
+server process every sandbox shares, and (3) defends the worst case of a guest
+that runs a vsock stack which never RSTs. The unit tests model that worst case
+(`hostile_guest_that_never_closes_cannot_starve_host_connects`: the guest never
+closes anything for 10 s while host connects must succeed with p99 < 250 ms and
+the device table must drain within 5 s afterwards).
+
+### Process descriptor budget and `LimitNOFILE`
+
+Per-sandbox caps multiply with the number of sandboxes. The broker therefore
+charges two descriptors per admitted guest connection (the accepted stream and
+the handler's upstream) against one process-wide budget of
+`process_fd_budget_percent` (default 40%) of the soft `RLIMIT_NOFILE`, minus
+`process_fd_reserve` (default 128). When it is exhausted the affected services
+refuse; host-initiated connections are not charged (they are capped per sandbox
+and covered by the reserve). Metrics: `agentenv_vsock_fd_budget_total` and
+`agentenv_vsock_fd_budget_in_use`. Server startup raises the soft limit to 65536
+when the hard limit allows; run the service unit with `LimitNOFILE=65536` or
+higher and size it for the expected sandbox count: at the default 40% a 65536
+limit leaves a budget of 26,086 descriptors, i.e. about 13,000 concurrent guest
+connections node-wide before refusal.
 
 The per-service idle timer is reset by progress in either direction. The
 optional hard lifetime backstop is not dependent on observing EOF. This matters

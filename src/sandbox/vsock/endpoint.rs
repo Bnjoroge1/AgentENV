@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use futures::FutureExt;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -44,6 +45,18 @@ pub const UDS_FILE_NAME: &str = "vsock.sock";
 
 /// Accept errors that clear on their own (fd or buffer exhaustion).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Firecracker keeps a connection whose host side closed in its table for up to
+/// `CONN_SHUTDOWN_TIMEOUT_MS` (2000 ms) even if the guest never closes its end.
+/// Accounting and refusal windows are padded beyond that.
+const TABLE_LINGER: Duration = Duration::from_millis(2500);
+
+/// Minimum time a saturated service stays unbound (see [`AcceptLoop`]).
+const REFUSE_COOLDOWN: Duration = Duration::from_millis(2500);
+
+/// A refused service reopens once usage is at or below this percentage of
+/// every cap, so it cannot flap at the boundary.
+const REOPEN_PERCENT: usize = 80;
 
 static NEXT_ENDPOINT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -85,7 +98,7 @@ impl FdBudget {
     /// `percent` of the soft `RLIMIT_NOFILE` value, minus `reserve`.
     pub fn from_nofile_limit(soft_limit: u64, percent: usize, reserve: usize) -> Self {
         let soft = usize::try_from(soft_limit.min(1 << 24)).unwrap_or(1 << 24);
-        Self::new((soft / 100 * percent.min(100)).saturating_sub(reserve))
+        Self::new((soft * percent.min(100) / 100).saturating_sub(reserve))
     }
 
     /// Budget derived from this process's current soft descriptor limit.
@@ -137,10 +150,41 @@ impl Drop for FdPermit {
     }
 }
 
-/// Everything an admitted guest connection holds; dropping releases it all.
+/// Everything an admitted guest connection holds; dropping releases it.
+///
+/// The per-sandbox permit models a slot of Firecracker's 1023-entry connection
+/// table, which keeps closed connections for [`TABLE_LINGER`]: it is returned
+/// only that long after the connection ends, so a guest that opens and closes
+/// connections quickly (or never closes shed ones) cannot push the table past
+/// the sandbox cap and starve host-initiated connects.
 pub(super) struct AdmissionPermits {
-    _caps: [OwnedSemaphorePermit; 3],
+    _service: OwnedSemaphorePermit,
+    sandbox: Option<OwnedSemaphorePermit>,
+    _node: OwnedSemaphorePermit,
     _fds: FdPermit,
+    linger: Duration,
+    counters: Arc<Counters>,
+}
+
+impl Drop for AdmissionPermits {
+    fn drop(&mut self) {
+        let Some(permit) = self.sandbox.take() else {
+            return;
+        };
+        if self.linger.is_zero() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (linger, counters) = (self.linger, Arc::clone(&self.counters));
+        counters.guest_lingering.fetch_add(1, Ordering::Relaxed);
+        runtime.spawn(async move {
+            tokio::time::sleep(linger).await;
+            drop(permit);
+            counters.guest_lingering.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
 }
 
 static PROCESS_FD_BUDGET: LazyLock<FdBudget> =
@@ -161,6 +205,12 @@ pub struct VsockLimits {
     /// half-closed because Firecracker does not preserve AF_VSOCK half-close.
     pub max_connection_lifetime: Duration,
     pub connect_timeout: Duration,
+    /// Node-wide cap size, used for reopen headroom.
+    node_guest_total: usize,
+    /// Minimum time a saturated service stays unbound.
+    pub refuse_cooldown: Duration,
+    /// How long a closed guest connection keeps occupying a sandbox slot.
+    pub table_linger: Duration,
     fd_budget: FdBudget,
     node_guest_permits: Arc<Semaphore>,
 }
@@ -183,6 +233,9 @@ impl VsockLimits {
             connect_timeout: Duration::from_millis(config.connect_timeout_ms),
             node_guest_permits: Arc::clone(&NODE_GUEST_PERMITS),
             fd_budget: PROCESS_FD_BUDGET.clone(),
+            node_guest_total: config.max_node_guest_connections,
+            refuse_cooldown: REFUSE_COOLDOWN,
+            table_linger: TABLE_LINGER,
         }
     }
 
@@ -190,6 +243,7 @@ impl VsockLimits {
     /// share the process-wide budget.
     pub fn with_node_cap(mut self, max_node_guest_connections: usize) -> Self {
         self.node_guest_permits = Arc::new(Semaphore::new(max_node_guest_connections));
+        self.node_guest_total = max_node_guest_connections;
         self
     }
 
@@ -285,6 +339,10 @@ struct Counters {
     guest_shed_fd_budget: AtomicU64,
     guest_idle_closed: AtomicU64,
     guest_lifetime_closed: AtomicU64,
+    breaker_trips: AtomicU64,
+    breaker_reopens: AtomicU64,
+    breaker_refusing: AtomicU64,
+    guest_lingering: AtomicU64,
     guest_accept_errors: AtomicU64,
     host_connected: AtomicU64,
     host_failed: AtomicU64,
@@ -301,6 +359,12 @@ pub struct VsockStats {
     pub guest_shed_fd_budget: u64,
     pub guest_idle_closed: u64,
     pub guest_lifetime_closed: u64,
+    pub breaker_trips: u64,
+    pub breaker_reopens: u64,
+    /// Services currently unbound because they are saturated.
+    pub breaker_refusing: u64,
+    /// Closed guest connections still charged to the sandbox's table budget.
+    pub guest_lingering: u64,
     pub guest_accept_errors: u64,
     pub host_connected: u64,
     pub host_failed: u64,
@@ -380,7 +444,7 @@ struct Inner {
     max_connection_lifetime: Duration,
     host_permits: Arc<Semaphore>,
     counters: Arc<Counters>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     tasks: Mutex<Vec<AbortHandle>>,
     bound: Vec<PathBuf>,
 }
@@ -480,6 +544,8 @@ impl VsockEndpoint {
         }
 
         let mut tasks = Vec::with_capacity(pending.len());
+        let closed = Arc::new(AtomicBool::new(false));
+        let trip = Arc::new(watch::channel(()).0);
         for (port, service, listener) in pending {
             let accept_loop = AcceptLoop {
                 sandbox_id,
@@ -492,6 +558,14 @@ impl VsockEndpoint {
                 idle_timeout: limits.idle_timeout_for(port),
                 max_connection_lifetime: limits.max_connection_lifetime,
                 counters: Arc::clone(&counters),
+                uds_path: uds_path.clone(),
+                closed: Arc::clone(&closed),
+                service_cap: limits.max_connections_per_service,
+                sandbox_cap: limits.max_guest_connections,
+                node_total: limits.node_guest_total,
+                trip: Arc::clone(&trip),
+                refuse_cooldown: limits.refuse_cooldown,
+                table_linger: limits.table_linger,
             };
             tasks.push(tokio::spawn(accept_loop.run(listener)).abort_handle());
         }
@@ -515,7 +589,7 @@ impl VsockEndpoint {
                 max_connection_lifetime: limits.max_connection_lifetime,
                 host_permits: Arc::new(Semaphore::new(limits.max_host_connections)),
                 counters,
-                closed: AtomicBool::new(false),
+                closed,
                 tasks: Mutex::new(tasks),
                 bound,
             }),
@@ -555,6 +629,10 @@ impl VsockEndpoint {
             host_connected: load(&c.host_connected),
             host_failed: load(&c.host_failed),
             guest_lifetime_closed: load(&c.guest_lifetime_closed),
+            breaker_trips: load(&c.breaker_trips),
+            breaker_reopens: load(&c.breaker_reopens),
+            breaker_refusing: load(&c.breaker_refusing),
+            guest_lingering: load(&c.guest_lingering),
             host_shed: load(&c.host_shed),
         }
     }
@@ -633,6 +711,21 @@ enum Shed {
     FdBudget,
 }
 
+/// One guest-to-host service of one sandbox.
+///
+/// Firecracker dials the host listener with a blocking `connect`, creates a
+/// connection-table entry only if that succeeds, and keeps a closed connection
+/// in its 1023-entry table for [`TABLE_LINGER`] unless the guest closes first,
+/// which a hostile guest never does. Accepting and closing excess connections
+/// therefore does not protect host-initiated exec/shell connects: the lingering
+/// entries themselves fill the table.
+///
+/// The accept loop is a small state machine instead. It listens while every
+/// cap has headroom. When any cap is exhausted (or a race sheds a connection)
+/// it stops listening and unlinks the socket path, so Firecracker's `connect`
+/// fails immediately and creates no table entry. It rebinds only after the
+/// cool-down has elapsed and usage is at or below [`REOPEN_PERCENT`] of every
+/// cap. A listener never stays bound with a full backlog.
 struct AcceptLoop {
     sandbox_id: SandboxId,
     port: ServicePort,
@@ -644,13 +737,25 @@ struct AcceptLoop {
     idle_timeout: Duration,
     max_connection_lifetime: Duration,
     counters: Arc<Counters>,
+    uds_path: PathBuf,
+    closed: Arc<AtomicBool>,
+    service_cap: usize,
+    sandbox_cap: usize,
+    node_total: usize,
+    refuse_cooldown: Duration,
+    table_linger: Duration,
+    /// Wakes sibling services of the same sandbox when shared capacity runs out.
+    trip: Arc<watch::Sender<()>>,
 }
+
+type LiveConnections = HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)>;
 
 impl AcceptLoop {
     async fn run(self, listener: UnixListener) {
+        let mut listener = Some(listener);
+        let mut refusing_since: Option<Instant> = None;
         let mut connections: JoinSet<()> = JoinSet::new();
-        let mut live: HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)> =
-            HashMap::new();
+        let mut live: LiveConnections = HashMap::new();
         let sweep_period = [self.idle_timeout, self.max_connection_lifetime]
             .into_iter()
             .filter(|period| !period.is_zero())
@@ -659,13 +764,49 @@ impl AcceptLoop {
             .clamp(Duration::from_millis(50), Duration::from_secs(1));
         let mut sweep = tokio::time::interval(sweep_period);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut reopen = tokio::time::interval(Duration::from_millis(50));
+        reopen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut trip_rx = self.trip.subscribe();
         let mut shed_logged = false;
+
+        // Starts the cool-down and closes the listener: queued, not yet
+        // accepted connections are closed so no table entry outlives the
+        // transition by more than the backlog that existed at that instant.
+        macro_rules! start_refusing {
+            () => {
+                if let Some(bound) = listener.take() {
+                    while let Some(Ok((queued, _))) = bound.accept().now_or_never() {
+                        drop(queued);
+                    }
+                    drop(bound);
+                    let _ = std::fs::remove_file(uds::service_socket_path(
+                        &self.uds_path,
+                        self.port.port(),
+                    ));
+                    refusing_since = Some(Instant::now());
+                    self.trip.send_replace(());
+                    self.counters.breaker_trips.fetch_add(1, Ordering::Relaxed);
+                    self.counters.breaker_refusing.fetch_add(1, Ordering::Relaxed);
+                    metrics::counter!("agentenv_vsock_breaker_transitions_total", "service" => self.port.name(), "to" => "refusing").increment(1);
+                    metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name()).increment(1.0);
+                    info!(sandbox_id = %self.sandbox_id, service = self.port.name(), "vsock service saturated; refusing connects");
+                }
+            };
+        }
 
         loop {
             tokio::select! {
-                accepted = listener.accept() => match accepted {
+                accepted = async {
+                    match listener.as_ref() {
+                        Some(bound) => bound.accept().await,
+                        None => std::future::pending().await,
+                    }
+                }, if listener.is_some() => match accepted {
                     Ok((stream, _)) => {
                         self.admit(stream, &mut connections, &mut live, &mut shed_logged);
+                        if self.at_capacity() || shed_logged {
+                            start_refusing!();
+                        }
                     }
                     Err(err) if is_transient_accept_error(&err) => {
                         self.counters.guest_accept_errors.fetch_add(1, Ordering::Relaxed);
@@ -687,6 +828,35 @@ impl AcceptLoop {
                         }
                     }
                 },
+                Ok(()) = trip_rx.changed(), if listener.is_some() => {
+                    if self.at_capacity() {
+                        start_refusing!();
+                    }
+                },
+                _ = reopen.tick(), if listener.is_none() => {
+                    let since = refusing_since.expect("refusing implies a start time");
+                    if since.elapsed() >= self.refuse_cooldown
+                        && !self.closed.load(Ordering::Acquire)
+                        && self.has_headroom()
+                    {
+                        match uds::bind_service(&self.uds_path, self.port.port()) {
+                            Ok(bound) => {
+                                listener = Some(bound);
+                                refusing_since = None;
+                                shed_logged = false;
+                                self.counters.breaker_reopens.fetch_add(1, Ordering::Relaxed);
+                                self.counters.breaker_refusing.fetch_sub(1, Ordering::Relaxed);
+                                metrics::counter!("agentenv_vsock_breaker_transitions_total", "service" => self.port.name(), "to" => "listening").increment(1);
+                                metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name()).decrement(1.0);
+                                metrics::histogram!("agentenv_vsock_refusing_duration_seconds", "service" => self.port.name()).record(since.elapsed().as_secs_f64());
+                                info!(sandbox_id = %self.sandbox_id, service = self.port.name(), "vsock service reopened");
+                            }
+                            Err(err) => {
+                                warn!(sandbox_id = %self.sandbox_id, service = self.port.name(), error = %err, "failed to rebind vsock service; staying closed");
+                            }
+                        }
+                    }
+                },
                 _ = sweep.tick() => {
                     for (activity, accepted_at, handle) in live.values() {
                         if !self.idle_timeout.is_zero() && activity.idle_for() >= self.idle_timeout {
@@ -704,13 +874,36 @@ impl AcceptLoop {
                 }
             }
         }
+        if refusing_since.is_some() {
+            self.counters.breaker_refusing.fetch_sub(1, Ordering::Relaxed);
+            metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name()).decrement(1.0);
+        }
+    }
+
+    /// True when the next connection could not be admitted.
+    fn at_capacity(&self) -> bool {
+        self.service_permits.available_permits() == 0
+            || self.guest_permits.available_permits() == 0
+            || self.node_permits.available_permits() == 0
+            || self.fd_budget.available() < FDS_PER_GUEST_CONNECTION as usize
+    }
+
+    /// True when every cap is at or below [`REOPEN_PERCENT`] of its size.
+    fn has_headroom(&self) -> bool {
+        let free_enough = |available: usize, total: usize| {
+            total == 0 || (total - available.min(total)) * 100 <= total * REOPEN_PERCENT
+        };
+        free_enough(self.service_permits.available_permits(), self.service_cap)
+            && free_enough(self.guest_permits.available_permits(), self.sandbox_cap)
+            && free_enough(self.node_permits.available_permits(), self.node_total)
+            && free_enough(self.fd_budget.available(), self.fd_budget.total())
     }
 
     fn admit(
         &self,
         stream: UnixStream,
         connections: &mut JoinSet<()>,
-        live: &mut HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)>,
+        live: &mut LiveConnections,
         shed_logged: &mut bool,
     ) {
         let permits = match self.try_permits() {
@@ -724,11 +917,11 @@ impl AcceptLoop {
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
                 metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => outcome).increment(1);
-                if !std::mem::replace(shed_logged, true) {
-                    warn!(sandbox_id = %self.sandbox_id, service = self.port.name(), outcome, "shedding guest vsock connections at capacity");
-                }
-                // Dropping the stream closes it right away; Firecracker then
-                // resets the guest connection.
+                warn!(sandbox_id = %self.sandbox_id, service = self.port.name(), outcome, "shed a guest vsock connection after a capacity race");
+                // Only reached when another service or sandbox consumed the
+                // shared headroom since the last check; `run` then starts
+                // refusing so the race cannot repeat.
+                *shed_logged = true;
                 drop(stream);
                 return;
             }
@@ -762,8 +955,12 @@ impl AcceptLoop {
             .map_err(|_| Shed::Node)?;
         let fds = self.fd_budget.try_take().ok_or(Shed::FdBudget)?;
         Ok(AdmissionPermits {
-            _caps: [service, sandbox, node],
+            _service: service,
+            sandbox: Some(sandbox),
+            _node: node,
             _fds: fds,
+            linger: self.table_linger,
+            counters: Arc::clone(&self.counters),
         })
     }
 }
@@ -834,6 +1031,9 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             node_guest_permits: Arc::new(Semaphore::new(64)),
             fd_budget: FdBudget::new(1_000_000),
+            node_guest_total: 64,
+            refuse_cooldown: Duration::from_millis(100),
+            table_linger: Duration::ZERO,
         }
     }
 
@@ -898,6 +1098,7 @@ mod tests {
 
     #[tokio::test]
     async fn binds_only_registered_ports_with_private_mode_and_serves_them() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
 
@@ -919,6 +1120,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_aborts_connections_and_unlinks_sockets() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
         let path = uds::service_socket_path(endpoint.uds_path(), 5000);
@@ -937,6 +1139,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_last_clone_unlinks_sockets() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
         let path = uds::service_socket_path(endpoint.uds_path(), 5000);
@@ -979,6 +1182,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_socket_is_not_stolen_and_stale_socket_is_replaced() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let first = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
         let err = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo))
@@ -1012,6 +1216,7 @@ mod tests {
     }
 
     async fn caps_scenario() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let services = VsockServices::new();
         services.register(ServicePort::GitMirror, Arc::new(ReadToEof));
@@ -1021,48 +1226,58 @@ mod tests {
         limits.max_guest_connections = 6;
         limits.max_connections_per_service = 3;
         limits.node_guest_permits = Arc::new(Semaphore::new(5));
+        limits.node_guest_total = 5;
         let endpoint = bind(dir.path(), &limits, &services).unwrap();
 
-        // Service cap: the fourth git connection is shed, its peers are fine.
+        // Service cap: the third git connection exhausts it, so the service
+        // stops listening instead of accepting and closing a fourth.
         let mut git = Vec::new();
         for _ in 0..3 {
             git.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
             let expected = git.len() as u64;
             wait_stats(&endpoint, "git accepted", |s| s.guest_accepted >= expected).await;
         }
-        let mut shed = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
-        assert!(is_closed(&mut shed).await);
-        assert_eq!(endpoint.stats().guest_shed_service_cap, 1);
+        wait_stats(&endpoint, "git refusing", |s| s.breaker_refusing == 1).await;
+        assert!(dial(&endpoint, ServicePort::GitMirror).await.is_err());
+        // Cache is independent of git's per-service cap.
+        let mut cache = vec![dial(&endpoint, ServicePort::CacheProxy).await.unwrap()];
+        wait_stats(&endpoint, "cache accepted", |s| s.guest_accepted >= 4).await;
 
-        // Node cap (5): two cache connections fit, the third is shed.
-        let mut cache = Vec::new();
-        for _ in 0..2 {
-            cache.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
-            wait_stats(&endpoint, "cache accepted", |s| {
-                s.guest_accepted >= 3 + cache.len() as u64
-            })
-            .await;
-        }
-        let mut shed = dial(&endpoint, ServicePort::CacheProxy).await.unwrap();
-        assert!(is_closed(&mut shed).await);
-        assert_eq!(endpoint.stats().guest_shed_node_cap, 1);
-
-        // Releasing a connection the handler observes frees its permits.
+        // Node cap (5): the second cache connection exhausts it, so every
+        // service of the sandbox refuses (git already did, cache and host-services
+        // follow through the trip signal).
+        cache.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
+        wait_stats(&endpoint, "all refusing", |s| s.breaker_refusing == 3).await;
+        assert!(dial(&endpoint, ServicePort::CacheProxy).await.is_err());
+        assert!(dial(&endpoint, ServicePort::HostServices).await.is_err());
+        let stats = endpoint.stats();
+        assert_eq!(stats.guest_accepted, 5);
+        assert_eq!(
+            stats.guest_shed_service_cap + stats.guest_shed_sandbox_cap + stats.guest_shed_node_cap,
+            0,
+            "refusing replaces accept-then-close: {stats:?}"
+        );
         assert_eq!(limits.node_guest_permits.available_permits(), 0);
+
+        // Closing a git connection the handler observes frees its permits; once
+        // usage is at or below the reopen watermark the services bind again.
         drop(git.pop());
         wait_until(|| limits.node_guest_permits.available_permits() == 1).await;
-        // Closing a git connection that the handler observes frees its permits
-        // (service, sandbox and node) for the next dial, with no sleeps: retry
-        // until the freed permit is admitted.
-        cache.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
-        wait_stats(&endpoint, "freed permit admitted", |s| s.guest_accepted == 6).await;
-        assert_eq!(endpoint.stats().guest_shed_service_cap, 1);
-        assert_eq!(endpoint.stats().guest_shed_node_cap, 1);
+        wait_stats(&endpoint, "reopened", |s| s.breaker_reopens >= 1 && s.breaker_refusing < 3).await;
+        let reopened = loop {
+            if let Ok(stream) = dial(&endpoint, ServicePort::CacheProxy).await {
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        cache.push(reopened);
+        wait_stats(&endpoint, "sixth accepted", |s| s.guest_accepted == 6).await;
         assert_eq!(limits.node_guest_permits.available_permits(), 0);
     }
 
     #[tokio::test]
     async fn sandbox_cap_counts_all_services() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let services = VsockServices::new();
         services.register(ServicePort::GitMirror, Arc::new(Hold));
@@ -1075,17 +1290,84 @@ mod tests {
         let mut open = vec![
             dial(&endpoint, ServicePort::GitMirror).await.unwrap(),
             dial(&endpoint, ServicePort::GitMirror).await.unwrap(),
-            dial(&endpoint, ServicePort::CacheProxy).await.unwrap(),
         ];
-        wait_until(|| endpoint.stats().guest_accepted == 3).await;
-        let mut shed = dial(&endpoint, ServicePort::CacheProxy).await.unwrap();
-        assert!(is_closed(&mut shed).await);
-        assert_eq!(endpoint.stats().guest_shed_sandbox_cap, 1);
+        wait_until(|| endpoint.stats().guest_accepted == 2).await;
+        open.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
+        wait_stats(&endpoint, "both services refuse", |s| s.breaker_refusing == 2).await;
+        // The sandbox total is shared: neither service accepts a fourth.
+        assert!(dial(&endpoint, ServicePort::CacheProxy).await.is_err());
+        assert!(dial(&endpoint, ServicePort::GitMirror).await.is_err());
+        assert_eq!(endpoint.stats().guest_shed_sandbox_cap, 0);
         open.clear();
+    }
+
+    /// A saturated service stops listening and only comes back once usage is at
+    /// or below 80% of its cap, so it cannot flap at the boundary.
+    #[tokio::test]
+    async fn refusing_service_reopens_only_below_the_watermark() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut limits = limits();
+        limits.max_guest_connections = 100;
+        limits.max_connections_per_service = 10;
+        let endpoint = bind(dir.path(), &limits, &services(ServicePort::GitMirror, ReadToEof)).unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..10 {
+            held.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+            let expected = held.len() as u64;
+            wait_stats(&endpoint, "accepted", |s| s.guest_accepted >= expected).await;
+        }
+        wait_stats(&endpoint, "tripped", |s| s.breaker_trips == 1).await;
+        assert!(dial(&endpoint, ServicePort::GitMirror).await.is_err());
+
+        // 9/10 in use is above the 80% watermark: still refusing after the
+        // cool-down has long elapsed.
+        drop(held.pop());
+        tokio::time::sleep(limits.refuse_cooldown * 4).await;
+        assert_eq!(endpoint.stats().breaker_reopens, 0);
+        assert!(dial(&endpoint, ServicePort::GitMirror).await.is_err());
+
+        // 8/10 is at the watermark: the service reopens, exactly once.
+        drop(held.pop());
+        wait_stats(&endpoint, "reopened", |s| s.breaker_reopens == 1).await;
+        held.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+        held.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+        wait_stats(&endpoint, "tripped again", |s| s.breaker_trips == 2).await;
+        assert_eq!(endpoint.stats().breaker_reopens, 1);
+    }
+
+    /// Saturating one service refuses only that service; the others keep
+    /// listening until the shared per-sandbox total is reached.
+    #[tokio::test]
+    async fn saturating_one_service_does_not_refuse_the_others() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let services = VsockServices::new();
+        services.register(ServicePort::GitMirror, Arc::new(ReadToEof));
+        services.register(ServicePort::CacheProxy, Arc::new(ReadToEof));
+        let mut limits = limits();
+        limits.max_guest_connections = 50;
+        limits.max_connections_per_service = 3;
+        let endpoint = bind(dir.path(), &limits, &services).unwrap();
+
+        let mut git = Vec::new();
+        for _ in 0..3 {
+            git.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
+            let expected = git.len() as u64;
+            wait_stats(&endpoint, "git accepted", |s| s.guest_accepted >= expected).await;
+        }
+        wait_stats(&endpoint, "git refusing", |s| s.breaker_refusing == 1).await;
+        assert!(dial(&endpoint, ServicePort::GitMirror).await.is_err());
+        let cache = dial(&endpoint, ServicePort::CacheProxy).await.unwrap();
+        wait_stats(&endpoint, "cache accepted", |s| s.guest_accepted == 4).await;
+        assert_eq!(endpoint.stats().breaker_refusing, 1);
+        drop(cache);
     }
 
     #[tokio::test]
     async fn idle_guest_connections_are_closed_but_active_ones_survive() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let mut limits = limits();
         limits.service_idle_timeouts[0] = Duration::from_millis(300);
@@ -1107,6 +1389,7 @@ mod tests {
 
     #[tokio::test]
     async fn fully_closed_guest_connection_is_reclaimed_when_upstream_stays_open() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let mut limits = limits();
         limits.max_guest_connections = 1;
@@ -1125,6 +1408,7 @@ mod tests {
         // the host UDS boundary. Lifetime expiry, not EOF observation, must
         // reclaim the permit and close the handler.
         wait_until(|| endpoint.stats().guest_lifetime_closed >= 1).await;
+        wait_stats(&endpoint, "reopened", |s| s.breaker_reopens >= 1).await;
         let second = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
         drop(second);
         wait_until(|| endpoint.stats().guest_accepted == 2).await;
@@ -1132,6 +1416,7 @@ mod tests {
 
     #[tokio::test]
     async fn handler_panics_do_not_stop_the_accept_loop() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Panics)).unwrap();
         for _ in 0..3 {
@@ -1143,6 +1428,7 @@ mod tests {
 
     #[tokio::test]
     async fn reaped_connections_release_every_permit() {
+        let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
         // Far more sequential connections than any cap: only leaks would shed.
@@ -1171,7 +1457,7 @@ mod muxer_tests {
 
     const ENVD_PORT: u16 = 49983;
 
-    static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::sandbox::vsock::FD_HEAVY as HEAVY;
 
     /// Budget sized like production from this process's actual descriptor limit.
     fn process_budget() -> FdBudget {
@@ -1216,6 +1502,9 @@ mod muxer_tests {
             connect_timeout: Duration::from_secs(2),
             node_guest_permits: Arc::new(Semaphore::new(100_000)),
             fd_budget: FdBudget::new(1_000_000),
+            node_guest_total: 100_000,
+            refuse_cooldown: Duration::from_millis(100),
+            table_linger: Duration::ZERO,
         }
     }
 
@@ -1243,6 +1532,7 @@ mod muxer_tests {
 
     #[tokio::test]
     async fn host_connect_streams_both_ways_without_half_close() {
+        let _light = HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let endpoint = broker(dir.path(), &limits(8, 4, 4));
@@ -1267,6 +1557,7 @@ mod muxer_tests {
 
     #[tokio::test]
     async fn host_connect_fails_when_nothing_listens_in_the_guest() {
+        let _light = HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let _muxer = FakeMuxer::new(dir.path()).unwrap();
         let endpoint = broker(dir.path(), &limits(8, 4, 4));
@@ -1282,6 +1573,7 @@ mod muxer_tests {
 
     #[tokio::test]
     async fn host_cap_sheds_without_queueing_and_recovers() {
+        let _light = HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let endpoint = broker(dir.path(), &limits(8, 4, 2));
@@ -1302,6 +1594,7 @@ mod muxer_tests {
 
     #[tokio::test]
     async fn malformed_or_oversized_acknowledgement_is_rejected() {
+        let _light = HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let endpoint = broker(dir.path(), &limits(8, 4, 4));
@@ -1326,6 +1619,7 @@ mod muxer_tests {
 
     #[tokio::test]
     async fn slow_acknowledgement_times_out_and_releases_the_permit() {
+        let _light = HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let mut slow = limits(8, 4, 1);
@@ -1344,6 +1638,7 @@ mod muxer_tests {
 
     #[tokio::test]
     async fn snapshot_reset_drops_streams_and_new_connections_work() {
+        let _light = HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
         let muxer = FakeMuxer::new(dir.path()).unwrap();
         let endpoint = broker(dir.path(), &limits(8, 4, 4));
@@ -1369,23 +1664,40 @@ mod muxer_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn five_hundred_guest_connections_are_capped_and_shed_observably() {
-        let _heavy = HEAVY.lock().await;
+        let _heavy = HEAVY.write().await;
         let dir = tempfile::tempdir().unwrap();
         let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
-        let endpoint = broker(dir.path(), &limits(768, 256, 192));
+        // 128 admitted connections cost ~3 descriptors each (accepted stream,
+        // client end and the fixture's watcher), keeping the test inside the
+        // default `ulimit -n 1024`.
+        let endpoint = broker(dir.path(), &limits(768, 128, 192));
 
+        // 600 dials, at most 64 in flight: far more than any cap, while the
+        // transient descriptors of shed clients stay within `ulimit -n 1024`.
+        let in_flight = Arc::new(Semaphore::new(64));
         let mut dials = Vec::new();
         for _ in 0..600 {
             let muxer = Arc::clone(&muxer);
+            let slot = Arc::clone(&in_flight).acquire_owned().await.unwrap();
             dials.push(tokio::spawn(async move {
-                let mut stream = muxer.guest_dial(ServicePort::GitMirror.port()).await.ok()?;
-                // An admitted connection echoes; a shed one reads EOF.
-                stream.write_all(b"x").await.ok()?;
-                let mut byte = [0u8; 1];
-                match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await {
-                    Ok(Ok(1)) => Some(stream),
-                    _ => None,
+                let Ok(mut stream) = muxer.guest_dial(ServicePort::GitMirror.port()).await else {
+                    // Refused at connect: the service stopped listening.
+                    drop(slot);
+                    return None;
+                };
+                // An admitted connection echoes; one still queued when the
+                // service stopped listening is closed with the drained backlog.
+                if stream.write_all(b"x").await.is_err() {
+                    drop(slot);
+                    return None;
                 }
+                let mut byte = [0u8; 1];
+                let admitted = matches!(
+                    tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
+                    Ok(Ok(1))
+                );
+                drop(slot);
+                admitted.then_some(stream)
             }));
         }
         let mut admitted = Vec::new();
@@ -1396,16 +1708,21 @@ mod muxer_tests {
         }
 
         let stats = endpoint.stats();
-        assert_eq!(admitted.len(), 256, "{stats:?}");
-        assert_eq!(stats.guest_accepted, 256);
-        assert_eq!(stats.guest_shed_service_cap, 600 - 256);
+        assert_eq!(admitted.len(), 128, "{stats:?}");
+        assert_eq!(stats.guest_accepted, 128);
+        assert_eq!(stats.breaker_trips, 1, "{stats:?}");
+        assert_eq!(
+            stats.guest_shed_service_cap + stats.guest_shed_sandbox_cap,
+            0,
+            "the service refused instead of accepting and closing: {stats:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn guest_flood_cannot_starve_or_stall_host_initiated_connections() {
         let dir = tempfile::tempdir().unwrap();
         let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
-        let _heavy = HEAVY.lock().await;
+        let _heavy = HEAVY.write().await;
         let limits = limits(768, 768, 192).with_fd_budget(process_budget());
         let endpoint = broker(dir.path(), &limits);
         spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
@@ -1421,7 +1738,7 @@ mod muxer_tests {
                 while !stop.load(Ordering::Relaxed) {
                     let Ok(mut stream) = muxer.guest_dial(ServicePort::GitMirror.port()).await
                     else {
-                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                         continue;
                     };
                     dialed.fetch_add(1, Ordering::Relaxed);
@@ -1472,9 +1789,13 @@ mod muxer_tests {
         wait_for(|| muxer.active_connections() == 0).await;
         wait_for(|| limits.node_guest_permits.available_permits() == 100_000).await;
         let stats = endpoint.stats();
-        let shed = stats.guest_shed_sandbox_cap + stats.guest_shed_service_cap + stats.guest_shed_fd_budget;
+        let shed = stats.guest_shed_sandbox_cap
+            + stats.guest_shed_service_cap
+            + stats.guest_shed_fd_budget
+            + stats.breaker_trips;
         assert!(shed > 0, "caps never engaged: {stats:?}");
         assert_eq!(stats.guest_accept_errors, 0, "fd exhaustion reached accept: {stats:?}");
+        wait_for(|| endpoint.stats().breaker_refusing == 0).await;
         let mut again = muxer.guest_dial(ServicePort::GitMirror.port()).await.unwrap();
         again.write_all(b"y").await.unwrap();
         again.read_exact(&mut [0u8; 1]).await.unwrap();
@@ -1482,8 +1803,8 @@ mod muxer_tests {
 
     #[test]
     fn fd_budget_is_a_percentage_of_the_soft_limit_minus_the_reserve() {
-        assert_eq!(FdBudget::from_nofile_limit(1024, 40, 128).total(), 282);
-        assert_eq!(FdBudget::from_nofile_limit(512, 40, 128).total(), 77);
+        assert_eq!(FdBudget::from_nofile_limit(1024, 40, 128).total(), 281);
+        assert_eq!(FdBudget::from_nofile_limit(512, 40, 128).total(), 76);
         assert_eq!(FdBudget::from_nofile_limit(100, 40, 128).total(), 0);
     }
 
@@ -1493,7 +1814,7 @@ mod muxer_tests {
     /// host-initiated connects on every sandbox keep working.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn process_fd_budget_sheds_a_multi_sandbox_flood_before_fd_exhaustion() {
-        let _heavy = HEAVY.lock().await;
+        let _heavy = HEAVY.write().await;
         let budget = process_budget();
         let mut sandboxes = Vec::new();
         for _ in 0..4 {
@@ -1549,7 +1870,13 @@ mod muxer_tests {
         );
         let shed: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().guest_shed_fd_budget).sum();
         let errors: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().guest_accept_errors).sum();
-        assert!(shed > 0, "the budget never engaged ({} held of {})", held.len(), budget.total());
+        let trips: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().breaker_trips).sum();
+        assert!(
+            shed + trips > 0,
+            "the budget never engaged ({} held of {})",
+            held.len(),
+            budget.total()
+        );
         assert_eq!(errors, 0, "a listener hit descriptor exhaustion");
 
         // With the guest flood still held open, every sandbox's host-initiated
@@ -1564,5 +1891,102 @@ mod muxer_tests {
 
         drop(held);
         wait_for(|| budget.available() == budget.total()).await;
+    }
+
+    /// The hostile model from Firecracker's source: a guest that never closes
+    /// anything. A connection whose host side closed still occupies the 1023-entry
+    /// device table for ~2 s, so accept-then-close shedding would let the guest
+    /// fill the table at its dial rate. The broker must stop listening instead,
+    /// keeping host-initiated connects (exec/shell) fast for the whole flood, and
+    /// the table must drain once the guest lets go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hostile_guest_that_never_closes_cannot_starve_host_connects() {
+        let _heavy = HEAVY.write().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = Arc::new(
+            FakeMuxer::with_kill_timeout(
+                dir.path(),
+                1023,
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let mut limits = limits(768, 768, 192).with_fd_budget(process_budget());
+        limits.refuse_cooldown = Duration::from_millis(2500);
+        limits.table_linger = Duration::from_millis(2500);
+        let endpoint = broker(dir.path(), &limits);
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut flood = Vec::new();
+        for _ in 0..8 {
+            let (muxer, stop, attempts) =
+                (Arc::clone(&muxer), Arc::clone(&stop), Arc::clone(&attempts));
+            flood.push(tokio::spawn(async move {
+                let mut never_closed = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    match muxer.guest_dial(ServicePort::GitMirror.port()).await {
+                        Ok(stream) => never_closed.push(stream),
+                        Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    }
+                }
+                never_closed
+            }));
+        }
+
+        let flood_started = Instant::now();
+        let mut latencies = Vec::new();
+        let mut peak_table = 0;
+        while flood_started.elapsed() < Duration::from_secs(10) {
+            let started = Instant::now();
+            let mut stream = endpoint
+                .connect(HostService::Envd)
+                .await
+                .expect("host-initiated connect must survive the flood");
+            stream.write_all(b"ping").await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            latencies.push(started.elapsed());
+            peak_table = peak_table.max(muxer.table_len());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        let mut kept = Vec::new();
+        for task in flood {
+            kept.extend(task.await.unwrap());
+        }
+
+        latencies.sort();
+        let p99 = latencies[latencies.len() * 99 / 100];
+        let attempts = attempts.load(Ordering::Relaxed);
+        let stats = endpoint.stats();
+        assert!(attempts >= 20_000, "flood too slow to be meaningful: {attempts} dials in 10 s");
+        assert!(stats.breaker_trips >= 1, "the service never stopped listening: {stats:?}");
+        assert_eq!(stats.host_failed, 0, "{stats:?}");
+        assert!(
+            p99 < Duration::from_millis(250),
+            "host connect p99 {p99:?} over {} samples (table peak {peak_table}, {stats:?})",
+            latencies.len()
+        );
+        assert!(peak_table < 1023, "device table filled: {peak_table}");
+
+        // The guest lets go; Firecracker's kill queue and the broker's linger
+        // return the table to baseline within a few seconds.
+        drop(kept);
+        let drained = Instant::now();
+        while muxer.table_len() > 0 {
+            assert!(
+                drained.elapsed() < Duration::from_secs(5),
+                "table still holds {} entries",
+                muxer.table_len()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        wait_for(|| limits.node_guest_permits.available_permits() == 100_000).await;
+        wait_for(|| endpoint.stats().breaker_refusing == 0).await;
+        wait_for(|| endpoint.stats().guest_lingering == 0).await;
     }
 }
