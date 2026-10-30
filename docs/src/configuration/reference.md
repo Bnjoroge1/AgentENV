@@ -367,6 +367,8 @@ existing snapshots and paused states without that field remain TCP-only.
 | `shell_idle_timeout_secs` | integer | `0` | Reserved for relay-side policy; shell/SSH sessions are not transport-idle-cut off by the host broker. |
 | `max_connection_lifetime_secs` | integer | `0` | Optional hostile-guest backstop. Zero keeps long-lived envd/Connect/SSH streams governed by application deadlines and keepalives. |
 | `connect_timeout_ms` | integer | `5000` | Deadline for a host-to-guest Firecracker CONNECT handshake. |
+| `process_fd_budget_percent` | integer | `40` | Percent (1-90) of the process soft `RLIMIT_NOFILE` available to guest-initiated broker connections, two descriptors each. Exhaustion sheds by closing; host-initiated connections are not charged. |
+| `process_fd_reserve` | integer | `128` | Descriptors subtracted from the budget for the API, Firecracker, logs and other node work. |
 
 The guest relay's fixed ports are 5000 (git mirror), 5001 (cache), and 5003
 (host services); 5002 is reserved, 5004 is shell/SSH, and envd uses

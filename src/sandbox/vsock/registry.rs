@@ -14,9 +14,8 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
-use tokio::sync::OwnedSemaphorePermit;
 
-use super::endpoint::Activity;
+use super::endpoint::{Activity, AdmissionPermits};
 use crate::types::SandboxId;
 
 /// Guest CID used by every sandbox. Isolation comes from the per-sandbox host
@@ -78,7 +77,7 @@ pub struct GuestConnection {
     pub port: ServicePort,
     stream: UnixStream,
     activity: Arc<Activity>,
-    _permits: [OwnedSemaphorePermit; 3],
+    _permits: AdmissionPermits,
     _gauge: super::endpoint::ActiveGuard,
 }
 
@@ -88,7 +87,7 @@ impl GuestConnection {
         port: ServicePort,
         stream: UnixStream,
         activity: Arc<Activity>,
-        permits: [OwnedSemaphorePermit; 3],
+        permits: AdmissionPermits,
     ) -> Self {
         Self {
             sandbox_id,

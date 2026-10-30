@@ -255,6 +255,12 @@ shell_idle_timeout_secs = 0
 max_connection_lifetime_secs = 0
 # Maximum time to reach a guest service (connect + Firecracker "OK"), in ms.
 connect_timeout_ms = 5000
+# Process-wide descriptor budget for guest-initiated connections: this percent
+# of the soft RLIMIT_NOFILE, minus the reserve, at two descriptors per
+# connection. Exhaustion sheds by closing. Size the service's LimitNOFILE for
+# the expected sandbox count (see docs/src/internals/vsock.md).
+process_fd_budget_percent = 40
+process_fd_reserve = 128
 
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).

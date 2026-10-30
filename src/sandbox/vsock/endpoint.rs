@@ -55,6 +55,97 @@ static NODE_GUEST_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     ))
 });
 
+/// Descriptors one admitted guest connection holds: the accepted stream plus
+/// the handler's upstream (for example a TCP or UNIX connection).
+const FDS_PER_GUEST_CONNECTION: u32 = 2;
+
+/// Process-wide descriptor budget for guest-initiated connections.
+///
+/// Per-sandbox caps alone do not protect the server: many sandboxes, or one
+/// hostile guest per sandbox, can multiply them past `RLIMIT_NOFILE` and starve
+/// the API and every other sandbox. The budget is a fraction of the soft limit
+/// minus a reserve for everything else; admission sheds by closing when it is
+/// exhausted. Host-initiated connections are bounded per sandbox and covered by
+/// the reserve, so they keep working while guests flood.
+#[derive(Clone, Debug)]
+pub struct FdBudget {
+    permits: Arc<Semaphore>,
+    total: usize,
+}
+
+impl FdBudget {
+    /// A budget of exactly `units` descriptors.
+    pub fn new(units: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(units)),
+            total: units,
+        }
+    }
+
+    /// `percent` of the soft `RLIMIT_NOFILE` value, minus `reserve`.
+    pub fn from_nofile_limit(soft_limit: u64, percent: usize, reserve: usize) -> Self {
+        let soft = usize::try_from(soft_limit.min(1 << 24)).unwrap_or(1 << 24);
+        Self::new((soft / 100 * percent.min(100)).saturating_sub(reserve))
+    }
+
+    /// Budget derived from this process's current soft descriptor limit.
+    pub fn for_process(config: &VsockConfig) -> Self {
+        let soft = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)
+            .map(|(soft, _)| soft)
+            .unwrap_or(1024);
+        let budget = Self::from_nofile_limit(
+            soft,
+            config.process_fd_budget_percent,
+            config.process_fd_reserve,
+        );
+        metrics::gauge!("agentenv_vsock_fd_budget_total").set(budget.total as f64);
+        info!(
+            rlimit_nofile = soft,
+            budget = budget.total,
+            "vsock process descriptor budget"
+        );
+        budget
+    }
+
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
+    }
+
+    fn try_take(&self) -> Option<FdPermit> {
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_many_owned(FDS_PER_GUEST_CONNECTION)
+            .ok()?;
+        metrics::gauge!("agentenv_vsock_fd_budget_in_use")
+            .increment(f64::from(FDS_PER_GUEST_CONNECTION));
+        Some(FdPermit { _permit: permit })
+    }
+}
+
+/// Held by an admitted guest connection; returns its descriptors on drop.
+pub(super) struct FdPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for FdPermit {
+    fn drop(&mut self) {
+        metrics::gauge!("agentenv_vsock_fd_budget_in_use")
+            .decrement(f64::from(FDS_PER_GUEST_CONNECTION));
+    }
+}
+
+/// Everything an admitted guest connection holds; dropping releases it all.
+pub(super) struct AdmissionPermits {
+    _caps: [OwnedSemaphorePermit; 3],
+    _fds: FdPermit,
+}
+
+static PROCESS_FD_BUDGET: LazyLock<FdBudget> =
+    LazyLock::new(|| FdBudget::for_process(&ConfigManager::global_config().vsock));
+
 /// Connection caps and timeouts applied to one endpoint.
 #[derive(Clone, Debug)]
 pub struct VsockLimits {
@@ -70,6 +161,7 @@ pub struct VsockLimits {
     /// half-closed because Firecracker does not preserve AF_VSOCK half-close.
     pub max_connection_lifetime: Duration,
     pub connect_timeout: Duration,
+    fd_budget: FdBudget,
     node_guest_permits: Arc<Semaphore>,
 }
 
@@ -90,6 +182,7 @@ impl VsockLimits {
             max_connection_lifetime: Duration::from_secs(config.max_connection_lifetime_secs),
             connect_timeout: Duration::from_millis(config.connect_timeout_ms),
             node_guest_permits: Arc::clone(&NODE_GUEST_PERMITS),
+            fd_budget: PROCESS_FD_BUDGET.clone(),
         }
     }
 
@@ -97,6 +190,12 @@ impl VsockLimits {
     /// share the process-wide budget.
     pub fn with_node_cap(mut self, max_node_guest_connections: usize) -> Self {
         self.node_guest_permits = Arc::new(Semaphore::new(max_node_guest_connections));
+        self
+    }
+
+    /// Replaces the process-wide descriptor budget, for tests and embedders.
+    pub fn with_fd_budget(mut self, budget: FdBudget) -> Self {
+        self.fd_budget = budget;
         self
     }
 
@@ -183,6 +282,7 @@ struct Counters {
     guest_shed_service_cap: AtomicU64,
     guest_shed_sandbox_cap: AtomicU64,
     guest_shed_node_cap: AtomicU64,
+    guest_shed_fd_budget: AtomicU64,
     guest_idle_closed: AtomicU64,
     guest_lifetime_closed: AtomicU64,
     guest_accept_errors: AtomicU64,
@@ -198,6 +298,7 @@ pub struct VsockStats {
     pub guest_shed_service_cap: u64,
     pub guest_shed_sandbox_cap: u64,
     pub guest_shed_node_cap: u64,
+    pub guest_shed_fd_budget: u64,
     pub guest_idle_closed: u64,
     pub guest_lifetime_closed: u64,
     pub guest_accept_errors: u64,
@@ -387,6 +488,7 @@ impl VsockEndpoint {
                 service_permits: Arc::new(Semaphore::new(limits.max_connections_per_service)),
                 guest_permits: Arc::clone(&guest_permits),
                 node_permits: Arc::clone(&limits.node_guest_permits),
+                fd_budget: limits.fd_budget.clone(),
                 idle_timeout: limits.idle_timeout_for(port),
                 max_connection_lifetime: limits.max_connection_lifetime,
                 counters: Arc::clone(&counters),
@@ -447,6 +549,7 @@ impl VsockEndpoint {
             guest_shed_service_cap: load(&c.guest_shed_service_cap),
             guest_shed_sandbox_cap: load(&c.guest_shed_sandbox_cap),
             guest_shed_node_cap: load(&c.guest_shed_node_cap),
+            guest_shed_fd_budget: load(&c.guest_shed_fd_budget),
             guest_idle_closed: load(&c.guest_idle_closed),
             guest_accept_errors: load(&c.guest_accept_errors),
             host_connected: load(&c.host_connected),
@@ -527,6 +630,7 @@ enum Shed {
     Service,
     Sandbox,
     Node,
+    FdBudget,
 }
 
 struct AcceptLoop {
@@ -536,6 +640,7 @@ struct AcceptLoop {
     service_permits: Arc<Semaphore>,
     guest_permits: Arc<Semaphore>,
     node_permits: Arc<Semaphore>,
+    fd_budget: FdBudget,
     idle_timeout: Duration,
     max_connection_lifetime: Duration,
     counters: Arc<Counters>,
@@ -546,7 +651,11 @@ impl AcceptLoop {
         let mut connections: JoinSet<()> = JoinSet::new();
         let mut live: HashMap<tokio::task::Id, (Arc<Activity>, Instant, AbortHandle)> =
             HashMap::new();
-        let sweep_period = (self.idle_timeout.min(self.max_connection_lifetime) / 4)
+        let sweep_period = [self.idle_timeout, self.max_connection_lifetime]
+            .into_iter()
+            .filter(|period| !period.is_zero())
+            .min()
+            .map_or(Duration::from_secs(1), |period| period / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(1));
         let mut sweep = tokio::time::interval(sweep_period);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -611,6 +720,7 @@ impl AcceptLoop {
                     Shed::Service => (&self.counters.guest_shed_service_cap, "shed_service_cap"),
                     Shed::Sandbox => (&self.counters.guest_shed_sandbox_cap, "shed_sandbox_cap"),
                     Shed::Node => (&self.counters.guest_shed_node_cap, "shed_node_cap"),
+                    Shed::FdBudget => (&self.counters.guest_shed_fd_budget, "shed_fd_budget"),
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
                 metrics::counter!("agentenv_vsock_connections_total", "direction" => "guest", "service" => self.port.name(), "outcome" => outcome).increment(1);
@@ -640,7 +750,7 @@ impl AcceptLoop {
         live.insert(handle.id(), (activity, Instant::now(), handle));
     }
 
-    fn try_permits(&self) -> Result<[OwnedSemaphorePermit; 3], Shed> {
+    fn try_permits(&self) -> Result<AdmissionPermits, Shed> {
         let service = Arc::clone(&self.service_permits)
             .try_acquire_owned()
             .map_err(|_| Shed::Service)?;
@@ -650,7 +760,11 @@ impl AcceptLoop {
         let node = Arc::clone(&self.node_permits)
             .try_acquire_owned()
             .map_err(|_| Shed::Node)?;
-        Ok([service, sandbox, node])
+        let fds = self.fd_budget.try_take().ok_or(Shed::FdBudget)?;
+        Ok(AdmissionPermits {
+            _caps: [service, sandbox, node],
+            _fds: fds,
+        })
     }
 }
 
@@ -719,6 +833,7 @@ mod tests {
             max_connection_lifetime: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(2),
             node_guest_permits: Arc::new(Semaphore::new(64)),
+            fd_budget: FdBudget::new(1_000_000),
         }
     }
 
@@ -749,6 +864,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("condition not reached");
+    }
+
+    /// Reads until the peer closes: unlike `Hold`, it observes EOF, so closing
+    /// the client releases the connection's permits.
+    struct ReadToEof;
+
+    #[async_trait]
+    impl VsockService for ReadToEof {
+        async fn serve(&self, mut connection: GuestConnection) {
+            let mut buf = [0u8; 64];
+            while matches!(connection.read(&mut buf).await, Ok(n) if n > 0) {}
+        }
+    }
+
+    async fn wait_stats(endpoint: &VsockEndpoint, what: &str, pred: impl Fn(&VsockStats) -> bool) {
+        for _ in 0..300 {
+            if pred(&endpoint.stats()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: not reached; stats = {:?}", endpoint.stats());
     }
 
     async fn is_closed(stream: &mut UnixStream) -> bool {
@@ -865,10 +1002,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_service_sandbox_and_node_caps_shed_by_closing() {
+    async fn per_service_sandbox_and_node_caps_shed_current_thread() {
+        caps_scenario().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_service_sandbox_and_node_caps_shed_multi_thread() {
+        caps_scenario().await;
+    }
+
+    async fn caps_scenario() {
         let dir = tempfile::tempdir().unwrap();
         let services = VsockServices::new();
-        services.register(ServicePort::GitMirror, Arc::new(Hold));
+        services.register(ServicePort::GitMirror, Arc::new(ReadToEof));
         services.register(ServicePort::CacheProxy, Arc::new(Hold));
         services.register(ServicePort::HostServices, Arc::new(Hold));
         let mut limits = limits();
@@ -882,7 +1028,7 @@ mod tests {
         for _ in 0..3 {
             git.push(dial(&endpoint, ServicePort::GitMirror).await.unwrap());
             let expected = git.len() as u64;
-            wait_until(|| endpoint.stats().guest_accepted >= expected).await;
+            wait_stats(&endpoint, "git accepted", |s| s.guest_accepted >= expected).await;
         }
         let mut shed = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
         assert!(is_closed(&mut shed).await);
@@ -892,19 +1038,27 @@ mod tests {
         let mut cache = Vec::new();
         for _ in 0..2 {
             cache.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
-            wait_until(|| endpoint.stats().guest_accepted >= 3 + cache.len() as u64).await;
+            wait_stats(&endpoint, "cache accepted", |s| {
+                s.guest_accepted >= 3 + cache.len() as u64
+            })
+            .await;
         }
         let mut shed = dial(&endpoint, ServicePort::CacheProxy).await.unwrap();
         assert!(is_closed(&mut shed).await);
         assert_eq!(endpoint.stats().guest_shed_node_cap, 1);
 
-        // Releasing a connection frees its permits for the next one.
+        // Releasing a connection the handler observes frees its permits.
+        assert_eq!(limits.node_guest_permits.available_permits(), 0);
         drop(git.pop());
-        wait_until(|| endpoint.stats().guest_accepted == 5).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_until(|| limits.node_guest_permits.available_permits() == 1).await;
+        // Closing a git connection that the handler observes frees its permits
+        // (service, sandbox and node) for the next dial, with no sleeps: retry
+        // until the freed permit is admitted.
         cache.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
-        wait_until(|| endpoint.stats().guest_accepted == 6).await;
+        wait_stats(&endpoint, "freed permit admitted", |s| s.guest_accepted == 6).await;
         assert_eq!(endpoint.stats().guest_shed_service_cap, 1);
+        assert_eq!(endpoint.stats().guest_shed_node_cap, 1);
+        assert_eq!(limits.node_guest_permits.available_permits(), 0);
     }
 
     #[tokio::test]
@@ -1017,6 +1171,25 @@ mod muxer_tests {
 
     const ENVD_PORT: u16 = 49983;
 
+    static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Budget sized like production from this process's actual descriptor limit.
+    fn process_budget() -> FdBudget {
+        let (soft, _) =
+            nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE).unwrap();
+        FdBudget::from_nofile_limit(soft, 40, 128)
+    }
+
+    async fn wait_for(mut condition: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not reached");
+    }
+
     struct Hold;
 
     #[async_trait]
@@ -1042,6 +1215,7 @@ mod muxer_tests {
             max_connection_lifetime: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(2),
             node_guest_permits: Arc::new(Semaphore::new(100_000)),
+            fd_budget: FdBudget::new(1_000_000),
         }
     }
 
@@ -1195,6 +1369,7 @@ mod muxer_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn five_hundred_guest_connections_are_capped_and_shed_observably() {
+        let _heavy = HEAVY.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
         let endpoint = broker(dir.path(), &limits(768, 256, 192));
@@ -1230,7 +1405,9 @@ mod muxer_tests {
     async fn guest_flood_cannot_starve_or_stall_host_initiated_connections() {
         let dir = tempfile::tempdir().unwrap();
         let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
-        let endpoint = broker(dir.path(), &limits(768, 768, 192));
+        let _heavy = HEAVY.lock().await;
+        let limits = limits(768, 768, 192).with_fd_budget(process_budget());
+        let endpoint = broker(dir.path(), &limits);
         spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
 
         // Hostile guest: keep dialing, as many as the device allows, forever.
@@ -1242,15 +1419,28 @@ mod muxer_tests {
             flood.push(tokio::spawn(async move {
                 let mut held = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
-                    match muxer.guest_dial(ServicePort::GitMirror.port()).await {
-                        Ok(stream) => {
-                            dialed.fetch_add(1, Ordering::Relaxed);
-                            held.push(stream);
-                            if held.len() > 100 {
-                                held.remove(0);
-                            }
+                    let Ok(mut stream) = muxer.guest_dial(ServicePort::GitMirror.port()).await
+                    else {
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    dialed.fetch_add(1, Ordering::Relaxed);
+                    // A connection the broker sheds is reset by Firecracker and
+                    // frees its device slot; only admitted ones stay held.
+                    let admitted = stream.write_all(b"x").await.is_ok()
+                        && matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                stream.read(&mut [0u8; 1])
+                            )
+                            .await,
+                            Ok(Ok(1))
+                        );
+                    if admitted {
+                        held.push(stream);
+                        if held.len() > 100 {
+                            held.remove(0);
                         }
-                        Err(_) => tokio::task::yield_now().await,
                     }
                 }
             }));
@@ -1276,5 +1466,103 @@ mod muxer_tests {
         assert!(dialed.load(Ordering::Relaxed) > 100, "flood did not run");
         assert!(worst < Duration::from_secs(1), "host connect stalled for {worst:?}");
         assert_eq!(endpoint.stats().host_failed, 0);
+
+        // The flood is over and its connections are closed: every permit and
+        // device slot returns to baseline.
+        wait_for(|| muxer.active_connections() == 0).await;
+        wait_for(|| limits.node_guest_permits.available_permits() == 100_000).await;
+        let stats = endpoint.stats();
+        let shed = stats.guest_shed_sandbox_cap + stats.guest_shed_service_cap + stats.guest_shed_fd_budget;
+        assert!(shed > 0, "caps never engaged: {stats:?}");
+        assert_eq!(stats.guest_accept_errors, 0, "fd exhaustion reached accept: {stats:?}");
+        let mut again = muxer.guest_dial(ServicePort::GitMirror.port()).await.unwrap();
+        again.write_all(b"y").await.unwrap();
+        again.read_exact(&mut [0u8; 1]).await.unwrap();
+    }
+
+    #[test]
+    fn fd_budget_is_a_percentage_of_the_soft_limit_minus_the_reserve() {
+        assert_eq!(FdBudget::from_nofile_limit(1024, 40, 128).total(), 282);
+        assert_eq!(FdBudget::from_nofile_limit(512, 40, 128).total(), 77);
+        assert_eq!(FdBudget::from_nofile_limit(100, 40, 128).total(), 0);
+    }
+
+    /// Several sandboxes flood at once under whatever `ulimit -n` the test runs
+    /// with (run it at 512 and 1024): the process budget sheds before the
+    /// descriptor table is exhausted, no accept loop ever sees EMFILE, and
+    /// host-initiated connects on every sandbox keep working.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn process_fd_budget_sheds_a_multi_sandbox_flood_before_fd_exhaustion() {
+        let _heavy = HEAVY.lock().await;
+        let budget = process_budget();
+        let mut sandboxes = Vec::new();
+        for _ in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
+            let endpoint = broker(
+                dir.path(),
+                &limits(768, 768, 192).with_fd_budget(budget.clone()),
+            );
+            spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+            sandboxes.push((dir, muxer, endpoint));
+        }
+
+        let mut flood = Vec::new();
+        for (_, muxer, _) in &sandboxes {
+            for _ in 0..4 {
+                let muxer = Arc::clone(muxer);
+                flood.push(tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    for _ in 0..80 {
+                        let Ok(mut stream) = muxer.guest_dial(ServicePort::GitMirror.port()).await
+                        else {
+                            continue;
+                        };
+                        let admitted = stream.write_all(b"x").await.is_ok()
+                            && matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    stream.read(&mut [0u8; 1])
+                                )
+                                .await,
+                                Ok(Ok(1))
+                            );
+                        if admitted {
+                            held.push(stream);
+                        }
+                    }
+                    held
+                }));
+            }
+        }
+        let mut held = Vec::new();
+        for task in flood {
+            held.extend(task.await.unwrap());
+        }
+
+        // Admission never exceeded the budget (two descriptors per connection).
+        assert!(
+            held.len() * 2 <= budget.total(),
+            "{} held vs budget {}",
+            held.len(),
+            budget.total()
+        );
+        let shed: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().guest_shed_fd_budget).sum();
+        let errors: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().guest_accept_errors).sum();
+        assert!(shed > 0, "the budget never engaged ({} held of {})", held.len(), budget.total());
+        assert_eq!(errors, 0, "a listener hit descriptor exhaustion");
+
+        // With the guest flood still held open, every sandbox's host-initiated
+        // connect (the exec/shell path) works.
+        for (_, _, endpoint) in &sandboxes {
+            let mut stream = endpoint.connect(HostService::Envd).await.unwrap();
+            stream.write_all(b"ok").await.unwrap();
+            let mut reply = [0u8; 2];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ok");
+        }
+
+        drop(held);
+        wait_for(|| budget.available() == budget.total()).await;
     }
 }

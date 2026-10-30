@@ -19,7 +19,7 @@ pub(crate) mod fixture;
 use serde::{Deserialize, Serialize};
 
 pub use endpoint::{
-    HostService, VsockEndpoint, VsockLimits, VsockStats, VsockStream, UDS_FILE_NAME,
+    FdBudget, HostService, VsockEndpoint, VsockLimits, VsockStats, VsockStream, UDS_FILE_NAME,
 };
 pub use registry::{
     envd_port_is_usable, GuestConnection, ServicePort, VsockService, VsockServices, GUEST_CID,
