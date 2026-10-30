@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -428,6 +429,7 @@ pub struct VsockStats {
 pub struct VsockStream {
     stream: UnixStream,
     lifetime_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    _reset: Arc<ResetHandle>,
     _permit: OwnedSemaphorePermit,
     _gauge: ActiveGuard,
 }
@@ -488,6 +490,30 @@ impl AsyncWrite for VsockStream {
     }
 }
 
+struct ResetHandle {
+    fd: OwnedFd,
+}
+
+impl ResetHandle {
+    fn new(stream: &UnixStream) -> io::Result<Arc<Self>> {
+        let fd = unsafe { libc::dup(stream.as_raw_fd()) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Arc::new(Self {
+            // SAFETY: fd is a fresh descriptor owned by this handle.
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        }))
+    }
+
+    fn reset(&self) {
+        // SAFETY: fd remains valid until this handle is dropped.
+        unsafe {
+            libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR);
+        }
+    }
+}
+
 struct Inner {
     id: u64,
     sandbox_id: SandboxId,
@@ -498,12 +524,24 @@ struct Inner {
     host_permits: Arc<Semaphore>,
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
+    host_streams: Mutex<Vec<std::sync::Weak<ResetHandle>>>,
+    handlers: Vec<(ServicePort, Arc<dyn VsockService>)>,
+    limits: VsockLimits,
     tasks: Mutex<Vec<AbortHandle>>,
     bound: Vec<PathBuf>,
 }
 
 impl Inner {
     fn shutdown(&self) {
+        for stream in self
+            .host_streams
+            .lock()
+            .expect("vsock host stream list poisoned")
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+        {
+            stream.reset();
+        }
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -515,14 +553,13 @@ impl Inner {
         {
             task.abort();
         }
-        for path in self.bound.iter().chain([&self.uds_path]) {
+        for path in &self.bound {
             if let Err(err) = std::fs::remove_file(path) {
                 if err.kind() != io::ErrorKind::NotFound {
                     warn!(path = %path.display(), error = %err, "failed to unlink vsock socket");
                 }
             }
         }
-        metrics::gauge!("agentenv_vsock_endpoints").decrement(1.0);
         info!(
             sandbox_id = %self.sandbox_id,
             endpoint = self.id,
@@ -595,7 +632,7 @@ impl VsockEndpoint {
                 let _ = std::fs::remove_file(path);
             }
         };
-        for (port, service) in registered {
+        for (port, service) in registered.iter().cloned() {
             match uds::bind_service(&uds_path, port.port()) {
                 Ok(listener) => {
                     bound.push(uds::service_socket_path(&uds_path, port.port()));
@@ -658,6 +695,9 @@ impl VsockEndpoint {
                 host_permits: Arc::new(Semaphore::new(limits.max_host_connections)),
                 counters,
                 closed,
+                host_streams: Mutex::new(Vec::new()),
+                handlers: registered,
+                limits: limits.clone(),
                 tasks: Mutex::new(tasks),
                 bound,
             }),
@@ -752,10 +792,17 @@ impl VsockEndpoint {
                     .fetch_add(1, Ordering::Relaxed);
                 metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "accepted").increment(1);
                 debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
+                let reset = ResetHandle::new(&stream)?;
+                inner
+                    .host_streams
+                    .lock()
+                    .expect("vsock host stream list poisoned")
+                    .push(Arc::downgrade(&reset));
                 Ok(VsockStream {
                     stream,
                     lifetime_sleep: (!inner.max_connection_lifetime.is_zero())
                         .then(|| Box::pin(tokio::time::sleep(inner.max_connection_lifetime))),
+                    _reset: reset,
                     _permit: permit,
                     _gauge: ActiveGuard::new("host", service.name()),
                 })
@@ -766,6 +813,31 @@ impl VsockEndpoint {
                 Err(err)
             }
         }
+    }
+
+    /// Cancels all endpoint-owned streams/tasks and rebinds fresh listeners on
+    /// the same Firecracker work-directory path. The Firecracker root socket is
+    /// not owned by the broker.
+    pub fn reset_connections(&self) -> io::Result<Self> {
+        let inner = &self.inner;
+        let parent = inner.uds_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vsock endpoint path has no parent",
+            )
+        })?;
+        inner.shutdown();
+        let services = VsockServices::new();
+        for (port, handler) in &inner.handlers {
+            services.register(*port, Arc::clone(handler));
+        }
+        Self::bind(
+            inner.sandbox_id,
+            parent,
+            inner.envd_port,
+            &inner.limits,
+            &services,
+        )
     }
 
     /// Aborts every accept loop and connection task and unlinks the sockets.
@@ -1715,6 +1787,34 @@ mod muxer_tests {
 
         assert_eq!(&reply, b"PING");
         assert_eq!(endpoint.stats().host_connected, 1);
+    }
+
+    #[tokio::test]
+    async fn reset_connections_closes_host_streams_and_rebinds_services() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        let mut old = endpoint.connect(HostService::Envd).await.unwrap();
+        old.write_all(b"old").await.unwrap();
+        let mut old_reply = [0_u8; 3];
+        old.read_exact(&mut old_reply).await.unwrap();
+
+        let fresh = endpoint.reset_connections().unwrap();
+        let mut buf = [0_u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(1), old.read(&mut buf))
+            .await
+            .expect("capture reset must wake the old stream");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+
+        let mut new_stream = fresh.connect(HostService::Envd).await.unwrap();
+        new_stream.write_all(b"new").await.unwrap();
+        let mut new_reply = [0_u8; 3];
+        new_stream.read_exact(&mut new_reply).await.unwrap();
+        assert_eq!(&new_reply, b"new");
+        assert_eq!(fresh.stats().host_failed, 0);
     }
 
     #[tokio::test]

@@ -1330,7 +1330,16 @@ impl FirecrackerSandbox {
 
         let snapshot_result = self.snapshot_to_dir(snapshot_dir).await;
         match snapshot_result {
-            Ok(snapshot) => Ok(snapshot),
+            Ok(snapshot) => {
+                if let Some(endpoint) = self.vsock.take() {
+                    self.vsock = Some(
+                        endpoint
+                            .reset_connections()
+                            .context("reset vsock connections after capture")?,
+                    );
+                }
+                Ok(snapshot)
+            }
             Err(err) => {
                 Self::cleanup_failed_snapshot_dir(snapshot_dir).await;
                 Err(err)
