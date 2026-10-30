@@ -954,6 +954,108 @@ mod tests {
         assert_eq!(&tail, b"bye");
     }
 
+    #[tokio::test]
+    async fn fixture_frees_guest_slot_after_host_close_expiry() {
+        let dir = TestDir::new("guestkill");
+        let muxer = FakeMuxer::with_kill_timeout(
+            dir.path(),
+            1,
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let path = fixture::service_path(&muxer.uds_path(), 5000);
+        let host_listener = StdUnixListener::bind(&path).unwrap();
+        let guest = muxer.guest_dial(5000).await.unwrap();
+        let (host_side, _) =
+            tokio::task::spawn_blocking(move || host_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        // The host peer closes; the guest stays silent. Firecracker kills the
+        // entry after CONN_SHUTDOWN_TIMEOUT and the slot comes back.
+        drop(host_side);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while muxer.table_len() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("slot was not released at the kill timeout");
+        drop(guest);
+    }
+
+    #[tokio::test]
+    async fn fixture_failed_guest_connect_consumes_no_slot() {
+        let dir = TestDir::new("failfast");
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        // No host listener at <uds>_5000: the guest connect fails and
+        // Firecracker inserts no table entry.
+        let err = muxer.guest_dial(5000).await.unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ),
+            "unexpected error: {err}"
+        );
+        assert_eq!(muxer.table_len(), 0);
+        assert_eq!(muxer.active_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn fixture_drops_host_connect_at_cap_without_handshake() {
+        let dir = TestDir::new("hostcap");
+        let muxer = FakeMuxer::with_limits(dir.path(), 2, Duration::from_secs(2)).unwrap();
+        let path = fixture::service_path(&muxer.uds_path(), 5000);
+        let host_listener = StdUnixListener::bind(&path).unwrap();
+        let _guest_one = muxer.guest_dial(5000).await.unwrap();
+        let _guest_two = muxer.guest_dial(5000).await.unwrap();
+        assert_eq!(muxer.table_len(), 2);
+        let _guest_listener = muxer.guest_listen(5004).unwrap();
+
+        let mut raw = StdUnixStream::connect(muxer.uds_path()).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        raw.write_all(b"CONNECT 5004\n").unwrap();
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            raw.read(&mut byte).unwrap_or(0),
+            0,
+            "host connection at full table must be dropped without an OK"
+        );
+        drop(host_listener);
+    }
+
+    #[tokio::test]
+    async fn fixture_frees_host_initiated_slot_at_expiry_with_silent_guest() {
+        let dir = TestDir::new("hostkill");
+        let muxer = FakeMuxer::with_kill_timeout(
+            dir.path(),
+            1,
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let guest = muxer.guest_listen(5004).unwrap();
+        let host = connect_guest(&muxer.uds_path(), 5004, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let guest_side = guest.accept().await.unwrap();
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while muxer.table_len() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("host-initiated slot was not released at expiry");
+        let mut second = connect_guest(&muxer.uds_path(), 5004, Duration::from_secs(2))
+            .await
+            .unwrap();
+        second.write_all(b"ping").await.unwrap();
+        drop(guest_side);
+    }
+
     #[test]
     fn fixture_drop_wakes_accept_without_the_device_path() {
         let dir = TestDir::new("dropwake");

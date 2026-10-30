@@ -21,16 +21,19 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read, Write},
-    os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+    os::unix::{
+        io::AsRawFd,
+        net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+    },
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     task::{Context, Poll},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -60,6 +63,7 @@ struct Shared {
     uds: PathBuf,
     max_conns: usize,
     handshake_timeout: Duration,
+    kill_timeout: Duration,
     active: AtomicUsize,
     next_id: AtomicU64,
     next_host_port: AtomicU32,
@@ -92,6 +96,24 @@ impl FakeMuxer {
         max_conns: usize,
         handshake_timeout: Duration,
     ) -> io::Result<Self> {
+        Self::with_kill_timeout(
+            dir,
+            max_conns,
+            handshake_timeout,
+            Duration::from_millis(2000),
+        )
+    }
+
+    /// Starts a muxer with explicit handshake and kill timeouts. Firecracker
+    /// keeps a connection after the host side closes for
+    /// CONN_SHUTDOWN_TIMEOUT (2000 ms) before killing it; `Duration::MAX`
+    /// models a peer that is never killed until the caller drops it.
+    pub fn with_kill_timeout(
+        dir: &Path,
+        max_conns: usize,
+        handshake_timeout: Duration,
+        kill_timeout: Duration,
+    ) -> io::Result<Self> {
         if max_conns == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -116,6 +138,7 @@ impl FakeMuxer {
             uds,
             max_conns,
             handshake_timeout,
+            kill_timeout,
             active: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
             next_host_port: AtomicU32::new(HOST_PORT_BASE),
@@ -171,12 +194,22 @@ impl FakeMuxer {
     /// `<dir>/vsock.sock_<port>`.
     pub async fn guest_dial(&self, port: u32) -> io::Result<GuestStream> {
         validate_port(port)?;
+        // Reserve, but a failed connect releases the slot immediately and
+        // leaves no table entry: Firecracker sends an RST and inserts nothing.
         let slot = ConnectionSlot::acquire(&self.shared)?;
         let path = service_path(&self.shared.uds, port);
         let stream = TokioUnixStream::connect(&path).await?;
         let std_stream = stream.into_std()?;
         let monitor = std_stream.try_clone()?;
+        let watch = std_stream.try_clone()?;
         let inner = TokioUnixStream::from_std(std_stream)?;
+        let gone = Arc::new(AtomicBool::new(false));
+        if self.shared.kill_timeout != Duration::MAX {
+            let watcher_slot = Arc::clone(&slot);
+            let watcher_gone = Arc::clone(&gone);
+            let kill_timeout = self.shared.kill_timeout;
+            thread::spawn(move || watch_guest_peer(watch, watcher_slot, watcher_gone, kill_timeout));
+        }
         let live_id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         self.shared
             .live
@@ -187,7 +220,8 @@ impl FakeMuxer {
             inner,
             shared: Arc::clone(&self.shared),
             live_id,
-            _slot: slot,
+            slot,
+            gone,
         })
     }
 
@@ -221,8 +255,14 @@ impl FakeMuxer {
             .expect("fixture mutex poisoned") = delay;
     }
 
-    /// Number of connections currently counted against the device limit.
+    /// Number of connections currently counted against the device limit,
+    /// including entries lingering after the host side closed.
     pub fn active_connections(&self) -> usize {
+        self.shared.active.load(Ordering::SeqCst)
+    }
+
+    /// Alias for `active_connections`, matching Firecracker's `conn_map.len()`.
+    pub fn table_len(&self) -> usize {
         self.shared.active.load(Ordering::SeqCst)
     }
 }
@@ -289,7 +329,8 @@ pub struct GuestStream {
     inner: TokioUnixStream,
     shared: Arc<Shared>,
     live_id: u64,
-    _slot: ConnectionSlot,
+    slot: Arc<ConnectionSlot>,
+    gone: Arc<AtomicBool>,
 }
 
 impl GuestStream {
@@ -307,6 +348,8 @@ impl std::fmt::Debug for GuestStream {
 
 impl Drop for GuestStream {
     fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+        self.slot.release();
         self.shared
             .live
             .lock()
@@ -345,10 +388,11 @@ impl AsyncWrite for GuestStream {
 
 struct ConnectionSlot {
     shared: Arc<Shared>,
+    released: AtomicBool,
 }
 
 impl ConnectionSlot {
-    fn acquire(shared: &Arc<Shared>) -> io::Result<Self> {
+    fn acquire(shared: &Arc<Shared>) -> io::Result<Arc<Self>> {
         let count = shared.active.fetch_add(1, Ordering::SeqCst);
         if count >= shared.max_conns {
             shared.active.fetch_sub(1, Ordering::SeqCst);
@@ -357,16 +401,73 @@ impl ConnectionSlot {
                 "Firecracker vsock connection limit reached",
             ));
         }
-        Ok(Self {
+        Ok(Arc::new(Self {
             shared: Arc::clone(shared),
-        })
+            released: AtomicBool::new(false),
+        }))
+    }
+
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.shared.active.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.shared.active.fetch_sub(1, Ordering::SeqCst);
+        self.release();
     }
+}
+
+// Watches a guest-initiated connection for the host peer closing. Firecracker
+// keeps the device entry for CONN_SHUTDOWN_TIMEOUT after that close even if
+// the guest never closes its fd; the slot is released at expiry (or sooner if
+// the GuestStream is dropped).
+fn watch_guest_peer(
+    watch: StdUnixStream,
+    slot: Arc<ConnectionSlot>,
+    gone: Arc<AtomicBool>,
+    kill_timeout: Duration,
+) {
+    let fd = watch.as_raw_fd();
+    loop {
+        if gone.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) as libc::c_short,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, 50) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if ready == 0 {
+            continue;
+        }
+        if poll_fd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
+            break;
+        }
+    }
+    let deadline = Instant::now() + kill_timeout;
+    while Instant::now() < deadline {
+        if gone.load(Ordering::SeqCst) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(Duration::from_millis(10).min(remaining));
+    }
+    if gone.load(Ordering::SeqCst) {
+        return;
+    }
+    let _ = watch.shutdown(std::net::Shutdown::Both);
+    slot.release();
 }
 
 fn accept_loop(listener: StdUnixListener, mut wake: StdUnixStream, shared: Arc<Shared>) {
@@ -459,7 +560,7 @@ fn handle_host_connection(mut host: StdUnixStream, shared: &Arc<Shared>) {
             .expect("fixture mutex poisoned")
             .insert(live_id, monitors);
     }
-    relay_pair(host, guest);
+    relay_pair(host, guest, shared.kill_timeout);
     shared
         .live
         .lock()
@@ -541,12 +642,34 @@ fn next_host_port(shared: &Shared) -> u32 {
     }
 }
 
-fn relay_pair(host: StdUnixStream, guest: StdUnixStream) {
+fn relay_pair(host: StdUnixStream, guest: StdUnixStream, kill_timeout: Duration) {
     let (host_reader, guest_writer) = match (host.try_clone(), guest.try_clone()) {
         (Ok(host_reader), Ok(guest_writer)) => (host_reader, guest_writer),
         _ => return,
     };
-    let forward = thread::spawn(move || copy_half(host_reader, guest_writer));
+    let (host_eof_tx, host_eof_rx) = mpsc::channel();
+    let forward = thread::spawn(move || {
+        copy_half(host_reader, guest_writer);
+        let _ = host_eof_tx.send(());
+    });
+    if kill_timeout != Duration::MAX {
+        let guest_watch = guest.try_clone();
+        let host_watch = host.try_clone();
+        thread::spawn(move || {
+            if host_eof_rx.recv().is_err() {
+                return;
+            }
+            // Firecracker keeps a host-closed connection for
+            // CONN_SHUTDOWN_TIMEOUT waiting for the guest to tear it down.
+            thread::sleep(kill_timeout);
+            if let Ok(watch) = guest_watch {
+                let _ = watch.shutdown(std::net::Shutdown::Both);
+            }
+            if let Ok(watch) = host_watch {
+                let _ = watch.shutdown(std::net::Shutdown::Both);
+            }
+        });
+    }
     copy_half(guest, host);
     let _ = forward.join();
 }
