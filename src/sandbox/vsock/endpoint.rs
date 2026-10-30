@@ -1895,6 +1895,7 @@ mod muxer_tests {
                 admitted.push(stream);
             }
         }
+        let stats = endpoint.stats();
 
         assert!(
             admitted.len() <= 128,
