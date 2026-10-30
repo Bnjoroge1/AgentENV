@@ -534,6 +534,9 @@ struct Inner {
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
     generation: AtomicU64,
+    /// Serializes listener (re)binding with reset so an old accept loop cannot
+    /// rebind after its replacement was published.
+    bind_gate: Arc<Mutex<()>>,
     host_streams: Mutex<Vec<std::sync::Weak<ResetHandle>>>,
     handlers: Vec<(ServicePort, Arc<dyn VsockService>)>,
     limits: VsockLimits,
@@ -557,7 +560,11 @@ impl Inner {
             .expect("vsock bound list poisoned")
             .drain(..)
         {
-            let _ = std::fs::remove_file(path);
+            if let Err(err) = std::fs::remove_file(&path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warn!(path = %path.display(), error = %err, "failed to unlink vsock socket");
+                }
+            }
         }
     }
 }
@@ -637,6 +644,24 @@ impl VsockEndpoint {
         limits: &VsockLimits,
         services: &VsockServices,
     ) -> io::Result<Self> {
+        Self::bind_with_gate(
+            sandbox_id,
+            work_dir,
+            envd_port,
+            limits,
+            services,
+            Arc::new(Mutex::new(())),
+        )
+    }
+
+    fn bind_with_gate(
+        sandbox_id: SandboxId,
+        work_dir: &Path,
+        envd_port: u16,
+        limits: &VsockLimits,
+        services: &VsockServices,
+        bind_gate: Arc<Mutex<()>>,
+    ) -> io::Result<Self> {
         let uds_path = work_dir.join(UDS_FILE_NAME);
         let counters = Arc::new(Counters::default());
         let registered = services.registered();
@@ -691,6 +716,7 @@ impl VsockEndpoint {
                 counters: Arc::clone(&counters),
                 uds_path: uds_path.clone(),
                 closed: Arc::clone(&closed),
+                bind_gate: Arc::clone(&bind_gate),
                 service_cap: service_capacity,
                 sandbox_cap: guest_capacity,
                 node_total: limits.node_guest_total,
@@ -722,6 +748,7 @@ impl VsockEndpoint {
                 counters,
                 closed,
                 generation: AtomicU64::new(0),
+                bind_gate,
                 host_streams: Mutex::new(Vec::new()),
                 handlers: registered,
                 limits: limits.clone(),
@@ -814,13 +841,14 @@ impl VsockEndpoint {
             .record(started.elapsed().as_secs_f64());
         match result {
             Ok(stream) => {
-                inner
-                    .counters
-                    .host_connected
-                    .fetch_add(1, Ordering::Relaxed);
-                metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "accepted").increment(1);
-                debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
-                let reset = ResetHandle::new(&stream)?;
+                let reset = match ResetHandle::new(&stream) {
+                    Ok(reset) => reset,
+                    Err(err) => {
+                        inner.counters.host_failed.fetch_add(1, Ordering::Relaxed);
+                        metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "connect_error").increment(1);
+                        return Err(err);
+                    }
+                };
                 let mut host_streams = inner
                     .host_streams
                     .lock()
@@ -829,12 +857,20 @@ impl VsockEndpoint {
                     || inner.generation.load(Ordering::Acquire) != connect_generation
                 {
                     reset.reset();
+                    inner.counters.host_failed.fetch_add(1, Ordering::Relaxed);
+                    metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "reset_during_capture").increment(1);
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
                         "vsock connection was reset during capture",
                     ));
                 }
                 host_streams.push(Arc::downgrade(&reset));
+                inner
+                    .counters
+                    .host_connected
+                    .fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "accepted").increment(1);
+                debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
                 Ok(VsockStream {
                     stream,
                     lifetime_sleep: (!inner.max_connection_lifetime.is_zero())
@@ -852,54 +888,33 @@ impl VsockEndpoint {
         }
     }
 
-    /// Cancels endpoint-owned streams/tasks and rebinds fresh listeners while
-    /// preserving this endpoint's Arc identity for cached proxy routes.
-    pub fn reset_connections(&self) -> io::Result<()> {
+    /// Shuts this endpoint down and binds a fresh one in the same work dir,
+    /// reusing the bind gate so an old accept loop cannot rebind behind it.
+    /// Callers must publish the returned endpoint (route refresh after
+    /// capture).
+    pub fn reset_connections(&self) -> io::Result<VsockEndpoint> {
         let inner = &self.inner;
-        inner.reset_streams();
-        inner.stop_listeners();
         let parent = inner.uds_path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "vsock endpoint path has no parent",
             )
         })?;
+        let gate = Arc::clone(&inner.bind_gate);
+        let _guard = gate.lock().expect("vsock bind gate poisoned");
+        inner.shutdown();
         let services = VsockServices::new();
         for (port, handler) in &inner.handlers {
             services.register(*port, Arc::clone(handler));
         }
-        let fresh = Self::bind(
+        Self::bind_with_gate(
             inner.sandbox_id,
             parent,
             inner.envd_port,
             &inner.limits,
             &services,
-        )?;
-        inner
-            .tasks
-            .lock()
-            .expect("vsock task list poisoned")
-            .extend(
-                fresh
-                    .inner
-                    .tasks
-                    .lock()
-                    .expect("fresh vsock task list poisoned")
-                    .drain(..),
-            );
-        inner
-            .bound
-            .lock()
-            .expect("vsock bound list poisoned")
-            .extend(
-                fresh
-                    .inner
-                    .bound
-                    .lock()
-                    .expect("fresh vsock bound list poisoned")
-                    .drain(..),
-            );
-        Ok(())
+            Arc::clone(&gate),
+        )
     }
 
     /// Aborts every accept loop and connection task and unlinks the sockets.
@@ -944,6 +959,7 @@ struct AcceptLoop {
     counters: Arc<Counters>,
     uds_path: PathBuf,
     closed: Arc<AtomicBool>,
+    bind_gate: Arc<Mutex<()>>,
     service_cap: usize,
     sandbox_cap: usize,
     node_total: usize,
@@ -979,22 +995,29 @@ impl AcceptLoop {
         // transition by more than the backlog that existed at that instant.
         macro_rules! start_refusing {
             () => {
-                if let Some(bound) = listener.take() {
-                    // Close the listener first: queued connects are reset by the
-                    // kernel and bounded by SERVICE_BACKLOG_RESERVE. Keeping it
-                    // bound while draining would let the guest refill the queue
-                    // and create unaccounted Firecracker table entries.
-                    drop(bound);
-                    let _ = std::fs::remove_file(uds::service_socket_path(
-                        &self.uds_path,
-                        self.port.port(),
-                    ));
-                    refusing_since = Some(Instant::now());
-                    self.trip.send_replace(());
-                    refusing_guard.enter();
-                    self.counters.breaker_trips.fetch_add(1, Ordering::Relaxed);
-                    metrics::counter!("agentenv_vsock_breaker_transitions_total", "service" => self.port.name(), "to" => "refusing").increment(1);
-                    info!(sandbox_id = %self.sandbox_id, service = self.port.name(), "vsock service saturated; refusing connects");
+                if self.closed.load(Ordering::Acquire) {
+                    listener = None;
+                } else {
+                    let _gate = self.bind_gate.lock().expect("vsock bind gate poisoned");
+                    if self.closed.load(Ordering::Acquire) {
+                        listener = None;
+                    } else if let Some(bound) = listener.take() {
+                        // Close the listener first: queued connects are reset by the
+                        // kernel and bounded by SERVICE_BACKLOG_RESERVE. Keeping it
+                        // bound while draining would let the guest refill the queue
+                        // and create unaccounted Firecracker table entries.
+                        drop(bound);
+                        let _ = std::fs::remove_file(uds::service_socket_path(
+                            &self.uds_path,
+                            self.port.port(),
+                        ));
+                        refusing_since = Some(Instant::now());
+                        self.trip.send_replace(());
+                        refusing_guard.enter();
+                        self.counters.breaker_trips.fetch_add(1, Ordering::Relaxed);
+                        metrics::counter!("agentenv_vsock_breaker_transitions_total", "service" => self.port.name(), "to" => "refusing").increment(1);
+                        info!(sandbox_id = %self.sandbox_id, service = self.port.name(), "vsock service saturated; refusing connects");
+                    }
                 }
             };
         }
@@ -1039,9 +1062,12 @@ impl AcceptLoop {
                     }
                 },
                 _ = reopen.tick(), if listener.is_none() => {
+                    let _gate = self.bind_gate.lock().expect("vsock bind gate poisoned");
+                    if self.closed.load(Ordering::Acquire) {
+                        return;
+                    }
                     let since = refusing_since.expect("refusing implies a start time");
                     if since.elapsed() >= self.refuse_cooldown
-                        && !self.closed.load(Ordering::Acquire)
                         && self.has_headroom()
                     {
                         match uds::bind_service(&self.uds_path, self.port.port()) {
@@ -1855,7 +1881,7 @@ mod muxer_tests {
         let connecting = endpoint.clone();
         let connect = tokio::spawn(async move { connecting.connect(HostService::Envd).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        endpoint.reset_connections().unwrap();
+        let _fresh = endpoint.reset_connections().unwrap();
         let result = connect.await.unwrap();
         assert!(
             result.is_err(),
@@ -1876,19 +1902,85 @@ mod muxer_tests {
         let mut old_reply = [0_u8; 3];
         old.read_exact(&mut old_reply).await.unwrap();
 
-        endpoint.reset_connections().unwrap();
+        let fresh = endpoint.reset_connections().unwrap();
         let mut buf = [0_u8; 1];
         let closed = tokio::time::timeout(Duration::from_secs(1), old.read(&mut buf))
             .await
             .expect("capture reset must wake the old stream");
         assert!(matches!(closed, Ok(0) | Err(_)));
 
-        let mut new_stream = endpoint.connect(HostService::Envd).await.unwrap();
+        let mut new_stream = fresh.connect(HostService::Envd).await.unwrap();
         new_stream.write_all(b"new").await.unwrap();
         let mut new_reply = [0_u8; 3];
         new_stream.read_exact(&mut new_reply).await.unwrap();
         assert_eq!(&new_reply, b"new");
-        assert_eq!(endpoint.stats().host_failed, 0);
+        assert_eq!(fresh.stats().host_failed, 0);
+
+        // Guest listeners were rebound by the reset, not just the host side.
+        let mut guest = muxer
+            .guest_dial(ServicePort::GitMirror.port())
+            .await
+            .unwrap();
+        guest.write_all(b"g").await.unwrap();
+    }
+
+    struct DrainEof;
+
+    #[async_trait::async_trait]
+    impl VsockService for DrainEof {
+        async fn serve(&self, mut connection: GuestConnection) {
+            let mut buf = [0u8; 64];
+            while matches!(connection.read(&mut buf).await, Ok(n) if n > 0) {}
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_keeps_the_breaker_reopenable() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let services = VsockServices::new();
+        services.register(ServicePort::GitMirror, Arc::new(DrainEof));
+        let endpoint = VsockEndpoint::bind(
+            SandboxId::new(),
+            dir.path(),
+            ENVD_PORT,
+            &limits(32, 10, 4),
+            &services,
+        )
+        .unwrap();
+        let fresh = endpoint.reset_connections().unwrap();
+        spawn_guest_echo(muxer.guest_listen(ServicePort::GitMirror.port()).unwrap());
+
+        let mut conn = muxer
+            .guest_dial(ServicePort::GitMirror.port())
+            .await
+            .unwrap();
+        conn.write_all(b"x").await.unwrap();
+        for _ in 0..100 {
+            if fresh.stats().breaker_trips > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fresh.stats().breaker_trips > 0, "service did not trip");
+
+        drop(conn);
+        for _ in 0..200 {
+            if fresh.stats().breaker_reopens > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            fresh.stats().breaker_reopens > 0,
+            "breaker never reopened after capture reset: {:?}",
+            fresh.stats()
+        );
+        let _again = muxer
+            .guest_dial(ServicePort::GitMirror.port())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

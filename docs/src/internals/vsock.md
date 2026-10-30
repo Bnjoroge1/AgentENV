@@ -80,8 +80,9 @@ dials a fresh connection for every request/session.
 Firecracker permits at most 1023 concurrent connections on one device, shared
 by both directions. Defaults reserve this budget as follows:
 
-- 768 guest-initiated connections per sandbox, all services combined;
-- 256 guest connections per service;
+- 768 guest-initiated connections per sandbox before the listener-backlog
+  reservation (effective 741 with three registered services);
+- 256 guest connections per service before the same reservation (effective 247);
 - 192 host-initiated connections per sandbox;
 - 8192 guest connections node-wide;
 - guest idle policies: git/cache 60 seconds, host-services 300 seconds, and no
@@ -109,11 +110,13 @@ Each guest-to-host service of each sandbox is a small state machine instead:
 
 - **Listening:** the socket is bound and accepts promptly.
 - **Refusing:** entered as soon as any cap is exhausted (service, sandbox, node
-  or process descriptor budget), or when a race sheds a connection. The
-  broker drains the queued backlog, closes the listener and unlinks the socket
-  path, so Firecracker's `connect` fails at once and creates no table entry. A
-  saturated sandbox total or node/descriptor budget signals the sandbox's sibling
-  services so they stop too.
+  or process descriptor budget), or when a race sheds a connection. The broker
+  closes the listener and unlinks the socket path immediately; queued connects
+  are reset by the kernel and covered by the nine-entry backlog reservation
+  (eight backlog slots plus Linux's extra queue slot) taken from the caps. It
+  does not accept-drain a live listener, so the guest cannot refill the queue
+  while the transition runs. A saturated sandbox total or node/descriptor budget
+  signals the sandbox's sibling services so they stop too.
 - **Reopen:** after a 2.5 s cool-down, and only once every cap is at or below
   80% used, the service rebinds through the same `bind_service` path. The gap
   between 100% (close) and 80% (reopen) prevents flapping.

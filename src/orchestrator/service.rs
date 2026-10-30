@@ -2130,6 +2130,26 @@ where
             }
         };
 
+        // Capture replaces the sandbox's vsock endpoint. Republish the runtime
+        // route so proxy traffic does not keep dialing the shut-down endpoint.
+        let proxy_target = {
+            let sandbox = handle.lock().await;
+            Self::proxy_target_from_sandbox(sandbox.as_ref())
+        };
+        match proxy_target {
+            Ok(proxy_target) => {
+                if !self
+                    .upsert_proxy_route_if_current_handle(sandbox_id, &handle, proxy_target)
+                    .await
+                {
+                    debug!("skipping post-capture proxy route publication because sandbox handle is stale");
+                }
+            }
+            Err(error) => {
+                warn!(error = %format_args!("{error:#}"), "sandbox has no proxy target after capture");
+            }
+        }
+
         self.finish_snapshot_operation(sandbox_id).await?;
         let metadata = match self.store.get(&sandbox_id).await? {
             Some(metadata) => metadata,
