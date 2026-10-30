@@ -771,6 +771,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_service_probes_a_full_backlog_without_blocking() {
+        let _heavy = crate::sandbox::vsock::FD_HEAVY.write().await;
         let dir = TestDir::new("backlog");
         let path = service_socket_path(&dir.uds(), 5000);
         let live = StdUnixListener::bind(&path).unwrap();
@@ -828,6 +829,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn connect_guest_handles_concurrent_connections() {
+        let _heavy = crate::sandbox::vsock::FD_HEAVY.write().await;
         const CONNECTIONS: usize = 32;
         let dir = TestDir::new("concurrent");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
