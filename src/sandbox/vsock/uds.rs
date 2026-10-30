@@ -156,6 +156,7 @@ fn lock_port(dir: &Path, port: u32) -> io::Result<File> {
         .create(true)
         .write(true)
         .mode(0o600)
+        .truncate(false)
         .open(&lock_path)?;
     // SAFETY: `file` owns a valid descriptor for the duration of the call.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };

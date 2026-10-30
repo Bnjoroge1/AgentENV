@@ -13,7 +13,6 @@ mod registry;
 pub(crate) mod uds;
 
 #[cfg(test)]
-#[allow(dead_code)] // The fixture API is intentionally wider than any one test.
 pub(crate) mod fixture;
 
 /// Descriptor-heavy tests take the write side, tests that merely dial a few

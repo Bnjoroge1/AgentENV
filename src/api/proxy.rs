@@ -62,7 +62,7 @@ pub(crate) type ProxyClient = Client<HttpConnector, Body>;
 /// Upstream websocket transport: the interaction network, or vsock for envd
 /// when the route carries a vsock endpoint.
 enum UpstreamWebSocket {
-    Tcp(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>),
+    Tcp(Box<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>),
     Vsock(WebSocketStream<VsockStream>),
 }
 
@@ -235,7 +235,7 @@ async fn connect_upstream_websocket(
         }
         None => connect_async(request)
             .await
-            .map(|(socket, response)| (UpstreamWebSocket::Tcp(socket), response)),
+            .map(|(socket, response)| (UpstreamWebSocket::Tcp(Box::new(socket)), response)),
     }
 }
 
@@ -1206,7 +1206,7 @@ async fn bridge_websocket_streams(
 ) {
     match upstream_socket {
         UpstreamWebSocket::Tcp(upstream) => {
-            bridge_streams(client_socket, upstream, sandbox_id).await
+            bridge_streams(client_socket, *upstream, sandbox_id).await
         }
         UpstreamWebSocket::Vsock(upstream) => {
             bridge_streams(client_socket, upstream, sandbox_id).await
