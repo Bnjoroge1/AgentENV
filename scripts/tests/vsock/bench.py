@@ -228,18 +228,27 @@ def sudo(command):
 
 def setup_tap():
     """Creates a uniquely named tap for the optional TCP comparison."""
-    name = f"avs{os.getpid() % 1000000}"[:15]
-    if sudo(["ip", "link", "show", name])[0]:
-        raise RuntimeError(f"tap {name} already exists; refusing to touch it")
-    created = False
+    name = None
+    for attempt in range(5):
+        candidate = f"avs{os.getpid() % 1000000}x{attempt}"[:15]
+        ok, detail = sudo(
+            ["ip", "tuntap", "add", "dev", candidate, "mode", "tap",
+             "user", str(os.getuid())])
+        if ok:
+            # Ownership only after the kernel confirms our creation; a losing
+            # race (EEXIST) must never delete another creator's interface.
+            name = candidate
+            break
+        if "File exists" in detail or "EEXIST" in detail:
+            continue
+        raise RuntimeError(f"tap setup failed (ip tuntap add {candidate}): {detail}")
+    if name is None:
+        raise RuntimeError("could not create a uniquely named tap")
     try:
         for command in (
-            ["ip", "tuntap", "add", "dev", name, "mode", "tap", "user", str(os.getuid())],
             ["ip", "addr", "add", f"{TAP_HOST_IP}/24", "dev", name],
             ["ip", "link", "set", name, "up"],
         ):
-            if command[1] == "tuntap":
-                created = True
             ok, detail = sudo(command)
             if not ok:
                 raise RuntimeError(f"tap setup failed ({' '.join(command)}): {detail}")
@@ -247,9 +256,8 @@ def setup_tap():
             ["iptables", "-I", "INPUT", "1", "-i", name, "-s", TAP_SUBNET, "-j", "ACCEPT"])
         if not ok:
             raise RuntimeError(f"iptables setup failed: {detail}")
-    except Exception:
-        if created:
-            sudo(["ip", "link", "del", name])
+    except BaseException:
+        sudo(["ip", "link", "del", name])
         raise
     return name
 
@@ -273,8 +281,10 @@ def boot(workdir, serial_log, tap=None):
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    wait_path(api_sock)
+    # The child is owned from this point on: any failure below (including the
+    # API socket never appearing or a KeyboardInterrupt) must reap it.
     try:
+        wait_path(api_sock)
         api(api_sock, "PUT", "/boot-source", {
             "kernel_image_path": KERNEL,
             "boot_args": "console=ttyS0 root=/dev/vda rw init=/init panic=1",
@@ -301,9 +311,8 @@ def boot(workdir, serial_log, tap=None):
             "track_dirty_pages": False,
         })
         api(api_sock, "PUT", "/actions", {"action_type": "InstanceStart"})
-    except Exception:
-        # Never leave an orphaned Firecracker behind when boot configuration
-        # fails half-way.
+    except BaseException:
+        # BaseException includes KeyboardInterrupt/SystemExit: never orphan FC.
         stop_firecracker(process)
         serial_stream.close()
         raise
@@ -559,7 +568,8 @@ def main():
         values = dict(re.findall(r"(\w+)=(\d+)", line))
         summary["concurrency"] = line
         check(f"relay serve: {CONNECTIONS} concurrent connections",
-              int(values["ok"]) == CONNECTIONS, line)
+              int(values["ok"]) == CONNECTIONS
+              and int(values.get("peak", 0)) == CONNECTIONS, line)
 
         # --- max-conns shedding -------------------------------------------
         # The oracle accepts any number of connections (echoing one byte each)
@@ -655,17 +665,47 @@ def main():
             "snapshot_path": os.path.join(work1, "vm_state.bin"),
             "mem_file_path": os.path.join(work1, "mem.bin"),
         })
+
+        # Observe the reset while the source VM is still alive. Firecracker
+        # 1.15 does not propagate the guest-side TRANSPORT_RESET to the host
+        # UDS peer, so this is recorded as evidence; a timeout is explicitly
+        # NOT proof of a reset.
+        old_connection.settimeout(5)
+        observed = "timeout (source alive: FC does not propagate reset to host)"
+        try:
+            leftover = old_connection.recv(1)
+            observed = (
+                f"clean EOF (recv={leftover!r})" if leftover == b""
+                else f"unexpected data {leftover!r}"
+            )
+        except ConnectionResetError as error:
+            observed = f"ECONNRESET ({error})"
+        except socket.timeout:
+            observed = "timeout (source alive: FC does not propagate reset to host)"
+        except OSError as error:
+            observed = f"OSError {error}"
+        summary["snapshot_reset_while_alive"] = observed
+        print("snapshot reset while source alive:", observed, flush=True)
+
         stop_firecracker(firecracker)
         firecracker = None
         serial_stream.close()
 
+        # Once the source process is gone the host stream must close; this is
+        # the hard assertion (a timeout here is a real failure).
         old_connection.settimeout(5)
+        closed_properly = False
         try:
-            leftover = old_connection.recv(1)
-        except (ConnectionResetError, socket.timeout, OSError):
-            leftover = b""
+            closed_properly = old_connection.recv(1) == b""
+        except ConnectionResetError:
+            closed_properly = True
+        except socket.timeout:
+            closed_properly = False
+        except OSError:
+            closed_properly = False
         old_connection.close()
-        check("snapshot: pre-snapshot stream is reset", leftover == b"", repr(leftover))
+        check("snapshot: host stream closes once the source VM is stopped",
+              closed_properly, observed)
 
         # Restore in a brand-new work dir. The process cwd makes the relative
         # vsock uds_path bind work2/vsock.sock even though the snapshot stored

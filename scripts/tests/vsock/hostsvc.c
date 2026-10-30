@@ -575,44 +575,69 @@ static int latency_mode(const char *uds, unsigned port, int samples, int warmup)
     return 0;
 }
 
+struct check_shared {
+    pthread_barrier_t start;
+    pthread_barrier_t established;
+    pthread_mutex_t lock;
+    int active;
+    int peak;
+};
+
 struct check_state {
     const char *uds;
     unsigned port;
     int ok;
-    pthread_barrier_t *barrier;
+    struct check_shared *shared;
 };
 
 static void *check_connection(void *argument) {
     struct check_state *state = argument;
+    struct check_shared *shared = state->shared;
     // All workers connect together so the test really exercises the
     // simultaneous burst and not a slow sequential ramp.
-    pthread_barrier_wait(state->barrier);
+    pthread_barrier_wait(&shared->start);
     int fd = fc_connect(state->uds, state->port);
     if (fd < 0) {
+        // Still meet at the establishment barrier so the others release.
+        pthread_barrier_wait(&shared->established);
         return NULL;
     }
     set_timeout(fd, 30);
+    pthread_mutex_lock(&shared->lock);
+    shared->active++;
+    if (shared->active > shared->peak) {
+        shared->peak = shared->active;
+    }
+    pthread_mutex_unlock(&shared->lock);
+    // Hold the connection until the full requested population is established.
+    pthread_barrier_wait(&shared->established);
     char reply[5];
     if (write_all(fd, "ping\n", 5) == 0 && read_upto(fd, reply, 5) == 5 &&
         memcmp(reply, "pong\n", 5) == 0) {
         state->ok = 1;
     }
     close(fd);
+    pthread_mutex_lock(&shared->lock);
+    shared->active--;
+    pthread_mutex_unlock(&shared->lock);
     return NULL;
 }
 
 static int conncheck_mode(const char *uds, unsigned port, int connections) {
     struct check_state *states = calloc((size_t)connections, sizeof *states);
     pthread_t *threads = calloc((size_t)connections, sizeof *threads);
-    pthread_barrier_t barrier;
-    if (pthread_barrier_init(&barrier, NULL, (unsigned)connections) != 0) {
+    struct check_shared shared;
+    memset(&shared, 0, sizeof shared);
+    pthread_mutex_init(&shared.lock, NULL);
+    if (pthread_barrier_init(&shared.start, NULL, (unsigned)connections) != 0 ||
+        pthread_barrier_init(&shared.established, NULL, (unsigned)connections) != 0) {
         say("ERROR pthread_barrier_init\n");
         return 1;
     }
     for (int index = 0; index < connections; index++) {
         states[index].uds = uds;
         states[index].port = port;
-        states[index].barrier = &barrier;
+        states[index].shared = &shared;
         if (pthread_create(&threads[index], NULL, check_connection, &states[index]) != 0) {
             say("ERROR pthread_create\n");
             return 1;
@@ -623,11 +648,14 @@ static int conncheck_mode(const char *uds, unsigned port, int connections) {
         pthread_join(threads[index], NULL);
         ok += states[index].ok;
     }
-    pthread_barrier_destroy(&barrier);
+    pthread_barrier_destroy(&shared.start);
+    pthread_barrier_destroy(&shared.established);
+    pthread_mutex_destroy(&shared.lock);
     free(threads);
     free(states);
-    say("CONNCHECK ok=%d fail=%d\n", ok, connections - ok);
-    return ok == connections ? 0 : 2;
+    say("CONNCHECK ok=%d fail=%d peak=%d target=%d\n", ok, connections - ok,
+        shared.peak, connections);
+    return (ok == connections && shared.peak == connections) ? 0 : 2;
 }
 
 int main(int argc, char **argv) {

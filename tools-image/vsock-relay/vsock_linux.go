@@ -279,15 +279,54 @@ func (l *vsockListener) Addr() net.Addr {
 	return vsockAddr{cid: unix.VMADDR_CID_ANY, port: l.port}
 }
 
-// dialVsock connects to the host (or another CID) on port.
+// dialVsock connects to the host (or another CID) on port. The socket is
+// non-blocking from creation; completion is waited for with a bounded poll(2)
+// on writability, so a stalled host listener cannot pin a thread past the
+// deadline. The fd is then handed to the netpoller via newVsockConn.
 func dialVsock(cid, port uint32) (net.Conn, error) {
-	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Connect(fd, &unix.SockaddrVM{CID: cid, Port: port}); err != nil {
+	err = unix.Connect(fd, &unix.SockaddrVM{CID: cid, Port: port})
+	if err != nil && !errors.Is(err, unix.EINPROGRESS) && !errors.Is(err, unix.EAGAIN) {
 		_ = unix.Close(fd)
 		return nil, &net.OpError{Op: "dial", Net: "vsock", Err: err}
+	}
+	if err != nil {
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				_ = unix.Close(fd)
+				return nil, &net.OpError{Op: "dial", Net: "vsock", Err: os.ErrDeadlineExceeded}
+			}
+			timeout := int(remaining / time.Millisecond)
+			if timeout > 1000 {
+				timeout = 1000
+			}
+			pollDescriptor := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+			ready, pollErr := unix.Poll(pollDescriptor, timeout)
+			if errors.Is(pollErr, unix.EINTR) {
+				continue
+			}
+			if pollErr != nil {
+				_ = unix.Close(fd)
+				return nil, &net.OpError{Op: "dial", Net: "vsock", Err: pollErr}
+			}
+			if ready > 0 {
+				break
+			}
+		}
+		soErr, sockErr := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+		if sockErr != nil {
+			_ = unix.Close(fd)
+			return nil, &net.OpError{Op: "dial", Net: "vsock", Err: sockErr}
+		}
+		if soErr != 0 {
+			_ = unix.Close(fd)
+			return nil, &net.OpError{Op: "dial", Net: "vsock", Err: unix.Errno(soErr)}
+		}
 	}
 	connection, err := newVsockConn(
 		fd,

@@ -217,15 +217,31 @@ static void *raw_eof_connection(void *argument) {
     int fd = (int)(intptr_t)argument;
     char *buffer = malloc(1 << 16);
     uint64_t total = 0;
+    int clean_eof = 0;
     if (buffer) {
         for (;;) {
             ssize_t read = recv(fd, buffer, 1 << 16, 0);
-            if (read <= 0) {
+            if (read == 0) {
+                clean_eof = 1;
                 break;
+            }
+            if (read < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                say("RAW_EOF_ERROR errno=%d\n", errno);
+                close(fd);
+                free(buffer);
+                return NULL;
             }
             total += (uint64_t)read;
         }
         free(buffer);
+    }
+    if (!clean_eof) {
+        say("RAW_EOF_NOT_CLEAN\n");
+        close(fd);
+        return NULL;
     }
     say("RAW_EOF bytes=%llu\n", (unsigned long long)total);
     char line[64];
@@ -721,12 +737,24 @@ static void *control_connection(void *argument) {
             say("HALF_START\n");
             uint64_t total = 0;
             char buffer[65536];
+            int clean_eof = 0;
             for (;;) {
                 ssize_t read = recv(fd, buffer, sizeof buffer, 0);
-                if (read <= 0) {
+                if (read == 0) {
+                    clean_eof = 1;
+                    break;
+                }
+                if (read < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    say("HALF_ERROR errno=%d\n", errno);
                     break;
                 }
                 total += (uint64_t)read;
+            }
+            if (!clean_eof) {
+                break;
             }
             say("HALF_EOF bytes=%llu\n", (unsigned long long)total);
             char reply[96];

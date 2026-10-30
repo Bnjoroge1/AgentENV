@@ -45,6 +45,9 @@ pub(crate) const VSOCK_PORT_LIMIT: u32 = 1 << 30;
 /// Maximum length of a Unix socket path in `sun_path`, excluding the NUL.
 const MAX_SUN_PATH: usize = 107;
 
+/// Accept-queue depth for guest-initiated service listeners.
+pub(crate) const VSOCK_SERVICE_BACKLOG: i32 = 8;
+
 /// Upper bound for the `OK <host-port>\n` acknowledgement.
 const MAX_ACK_BYTES: usize = 64;
 
@@ -67,6 +70,24 @@ pub(crate) fn service_socket_path(vsock_uds: &Path, port: u32) -> PathBuf {
 /// binders in this process or a sibling process from stealing each other's
 /// socket.
 pub(crate) fn bind_service(vsock_uds: &Path, port: u32) -> io::Result<UnixListener> {
+    bind_service_with_backlog(vsock_uds, port, VSOCK_SERVICE_BACKLOG)
+}
+
+/// Binds the host listener with an explicit accept-queue depth.
+///
+/// Firecracker dials these listeners from its single VMM thread, so a deep
+/// queue is never needed and a shallow one bounds the damage of a stalled
+/// broker. The contract is 0..=8; larger values are rejected.
+pub(crate) fn bind_service_with_backlog(
+    vsock_uds: &Path,
+    port: u32,
+    backlog: i32,
+) -> io::Result<UnixListener> {
+    if !(0..=VSOCK_SERVICE_BACKLOG).contains(&backlog) {
+        return Err(invalid_input(format!(
+            "vsock service backlog {backlog} is outside 0..={VSOCK_SERVICE_BACKLOG}"
+        )));
+    }
     validate_guest_port(port)?;
     let path = service_socket_path(vsock_uds, port);
     let bytes = path.as_os_str().as_bytes();
@@ -93,7 +114,39 @@ pub(crate) fn bind_service(vsock_uds: &Path, port: u32) -> io::Result<UnixListen
     // Hold the lock only while inspecting and publishing the path.
     let _lock = lock_port(parent, port)?;
     remove_stale_socket(&path)?;
-    bind_private_then_publish(&path, parent)
+    let listener = bind_private_then_publish(&path, parent, backlog)?;
+    listener.set_nonblocking(true)?;
+    UnixListener::from_std(listener)
+}
+
+/// Creates, binds, and listens on a Unix socket with an explicit backlog.
+/// The std listener owns the fd and closes it on any failure.
+fn bind_unix_listener(
+    path: &Path,
+    backlog: i32,
+) -> io::Result<std::os::unix::net::UnixListener> {
+    let (addr, addr_len) = unix_sockaddr(path)?;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh socket; ownership moves into `listener`.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::listen(fd, backlog) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(listener)
 }
 
 /// Opens the per-port lock file and takes an exclusive advisory lock.
@@ -182,7 +235,11 @@ fn socket_is_live(path: &Path) -> io::Result<bool> {
 /// the socket at `path` with a hard link. `link(2)` fails atomically with
 /// `EEXIST` instead of replacing an existing name, so a racing binder cannot
 /// be clobbered.
-fn bind_private_then_publish(path: &Path, dir: &Path) -> io::Result<UnixListener> {
+fn bind_private_then_publish(
+    path: &Path,
+    dir: &Path,
+    backlog: i32,
+) -> io::Result<std::os::unix::net::UnixListener> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     // Keep the temporary name short and independent of the final path: the
     // final name may sit exactly at the sun_path limit, and binding a socket
@@ -196,7 +253,7 @@ fn bind_private_then_publish(path: &Path, dir: &Path) -> io::Result<UnixListener
     // Remove a leftover from a previous crashed run with the same PID/sequence.
     let _ = fs::remove_file(&temp);
 
-    let listener = UnixListener::bind(&temp)?;
+    let listener = bind_unix_listener(&temp, backlog)?;
     let publish = (|| -> io::Result<()> {
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
         fs::hard_link(&temp, path)?;
@@ -602,6 +659,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bind_service_uses_a_shallow_accept_queue() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.write().await;
+        let dir = TestDir::new("backlogdepth");
+        let _listener = bind_service(&dir.uds(), 5000).unwrap();
+        let path = service_socket_path(&dir.uds(), 5000);
+        let mut queued = 0;
+        for _ in 0..64 {
+            match nonblocking_connect(&path) {
+                Ok(()) => queued += 1,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        assert!(queued > 0, "no connection was queued");
+        assert!(
+            queued <= 12,
+            "accept queue admitted {queued} connects for backlog 8"
+        );
+        let err = bind_service_with_backlog(&dir.uds(), 5001, 9).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
     async fn bind_service_never_steals_a_live_socket() {
         let _guard = crate::sandbox::vsock::FD_HEAVY.write().await;
         let dir = TestDir::new("live");
@@ -949,7 +1029,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fixture_guest_to_host_round_trip_and_half_close() {
+    // This models generic Unix-domain half-close semantics in the fixture. It
+    // is NOT a claim about real Firecracker: FC 1.15 does not propagate a
+    // one-sided shutdown across its UDS muxer (see tools-image/README.md).
+    async fn fixture_generic_unix_half_close_is_not_real_fc() {
         let _guard = crate::sandbox::vsock::FD_HEAVY.write().await;
         let dir = TestDir::new("guesttohost");
         let muxer = FakeMuxer::new(dir.path()).unwrap();
