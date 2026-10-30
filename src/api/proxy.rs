@@ -63,7 +63,7 @@ pub(crate) type ProxyClient = Client<HttpConnector, Body>;
 /// when the route carries a vsock endpoint.
 enum UpstreamWebSocket {
     Tcp(Box<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>),
-    Vsock(WebSocketStream<VsockStream>),
+    Vsock(Box<WebSocketStream<VsockStream>>),
 }
 
 struct ResolvedProxyRequest {
@@ -231,7 +231,7 @@ async fn connect_upstream_websocket(
                 .map_err(tungstenite::Error::Io)?;
             client_async(request, stream)
                 .await
-                .map(|(socket, response)| (UpstreamWebSocket::Vsock(socket), response))
+                .map(|(socket, response)| (UpstreamWebSocket::Vsock(Box::new(socket)), response))
         }
         None => connect_async(request)
             .await
@@ -1209,7 +1209,7 @@ async fn bridge_websocket_streams(
             bridge_streams(client_socket, *upstream, sandbox_id).await
         }
         UpstreamWebSocket::Vsock(upstream) => {
-            bridge_streams(client_socket, upstream, sandbox_id).await
+            bridge_streams(client_socket, *upstream, sandbox_id).await
         }
     }
 }
