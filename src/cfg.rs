@@ -515,14 +515,13 @@ impl VsockConfig {
             );
         }
         if self.max_connections_per_service > self.max_guest_connections {
-            bail!(
-                "vsock.max_connections_per_service must not exceed max_guest_connections"
-            );
+            bail!("vsock.max_connections_per_service must not exceed max_guest_connections");
         }
         if !(1..=90).contains(&self.process_fd_budget_percent) {
             bail!("vsock.process_fd_budget_percent must be between 1 and 90");
         }
-        if self.max_guest_connections + self.max_host_connections > Self::FIRECRACKER_MAX_CONNECTIONS
+        if self.max_guest_connections + self.max_host_connections
+            > Self::FIRECRACKER_MAX_CONNECTIONS
         {
             bail!(
                 "vsock.max_guest_connections + max_host_connections must not exceed {} (Firecracker's per-device limit)",

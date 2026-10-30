@@ -65,7 +65,9 @@ pub fn envd_port_is_usable(port: u16) -> bool {
     port != 0
         && port != RESERVED_PORT
         && port != SHELL_PORT
-        && ServicePort::ALL.iter().all(|service| service.port() != port)
+        && ServicePort::ALL
+            .iter()
+            .all(|service| service.port() != port)
 }
 
 /// A guest-initiated connection admitted by the broker.

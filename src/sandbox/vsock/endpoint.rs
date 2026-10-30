@@ -22,9 +22,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
-use futures::FutureExt;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
@@ -454,7 +454,12 @@ impl Inner {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        for task in self.tasks.lock().expect("vsock task list poisoned").drain(..) {
+        for task in self
+            .tasks
+            .lock()
+            .expect("vsock task list poisoned")
+            .drain(..)
+        {
             task.abort();
         }
         for path in self.bound.iter().chain([&self.uds_path]) {
@@ -678,7 +683,10 @@ impl VsockEndpoint {
             .record(started.elapsed().as_secs_f64());
         match result {
             Ok(stream) => {
-                inner.counters.host_connected.fetch_add(1, Ordering::Relaxed);
+                inner
+                    .counters
+                    .host_connected
+                    .fetch_add(1, Ordering::Relaxed);
                 metrics::counter!("agentenv_vsock_connections_total", "direction" => "host", "service" => service.name(), "outcome" => "accepted").increment(1);
                 debug!(sandbox_id = %inner.sandbox_id, endpoint = inner.id, service = service.name(), "vsock host connection established");
                 Ok(VsockStream {
@@ -875,8 +883,11 @@ impl AcceptLoop {
             }
         }
         if refusing_since.is_some() {
-            self.counters.breaker_refusing.fetch_sub(1, Ordering::Relaxed);
-            metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name()).decrement(1.0);
+            self.counters
+                .breaker_refusing
+                .fetch_sub(1, Ordering::Relaxed);
+            metrics::gauge!("agentenv_vsock_breaker_refusing", "service" => self.port.name())
+                .decrement(1.0);
         }
     }
 
@@ -1100,11 +1111,20 @@ mod tests {
     async fn binds_only_registered_ports_with_private_mode_and_serves_them() {
         let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let endpoint = bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo),
+        )
+        .unwrap();
 
         let git = uds::service_socket_path(endpoint.uds_path(), 5000);
         let mode = std::fs::metadata(&git).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode & 0o077, 0, "service socket must not be group/world accessible: {mode:o}");
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "service socket must not be group/world accessible: {mode:o}"
+        );
         for unregistered in [5001u32, 5003, 5004, 49983] {
             assert!(!uds::service_socket_path(endpoint.uds_path(), unregistered).exists());
         }
@@ -1122,7 +1142,12 @@ mod tests {
     async fn shutdown_aborts_connections_and_unlinks_sockets() {
         let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let endpoint = bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo),
+        )
+        .unwrap();
         let path = uds::service_socket_path(endpoint.uds_path(), 5000);
         let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
         stream.write_all(b"x").await.unwrap();
@@ -1132,7 +1157,10 @@ mod tests {
         endpoint.shutdown();
 
         assert!(!path.exists());
-        assert!(is_closed(&mut stream).await, "live connection must be reset");
+        assert!(
+            is_closed(&mut stream).await,
+            "live connection must be reset"
+        );
         let err = endpoint.connect(HostService::Envd).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
     }
@@ -1141,7 +1169,12 @@ mod tests {
     async fn dropping_the_last_clone_unlinks_sockets() {
         let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let endpoint = bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo),
+        )
+        .unwrap();
         let path = uds::service_socket_path(endpoint.uds_path(), 5000);
         let clone = endpoint.clone();
         drop(endpoint);
@@ -1174,20 +1207,37 @@ mod tests {
         let link = uds::service_socket_path(&dir.path().join(UDS_FILE_NAME), 5000);
         std::os::unix::fs::symlink(&victim, &link).unwrap();
 
-        assert!(bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).is_err());
+        assert!(bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo)
+        )
+        .is_err());
 
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[tokio::test]
     async fn live_socket_is_not_stolen_and_stale_socket_is_replaced() {
         let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
-        let first = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
-        let err = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo))
-            .err()
-            .unwrap();
+        let first = bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo),
+        )
+        .unwrap();
+        let err = bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo),
+        )
+        .err()
+        .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
         // The first endpoint is untouched.
         let mut stream = dial(&first, ServicePort::GitMirror).await.unwrap();
@@ -1199,7 +1249,12 @@ mod tests {
         let stale_path = uds::service_socket_path(&stale_dir.path().join(UDS_FILE_NAME), 5000);
         drop(std::os::unix::net::UnixListener::bind(&stale_path).unwrap());
         assert!(stale_path.exists());
-        let second = bind(stale_dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let second = bind(
+            stale_dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo),
+        )
+        .unwrap();
         let mut stream = dial(&second, ServicePort::GitMirror).await.unwrap();
         stream.write_all(b"b").await.unwrap();
         stream.read_exact(&mut [0u8; 1]).await.unwrap();
@@ -1263,7 +1318,10 @@ mod tests {
         // usage is at or below the reopen watermark the services bind again.
         drop(git.pop());
         wait_until(|| limits.node_guest_permits.available_permits() == 1).await;
-        wait_stats(&endpoint, "reopened", |s| s.breaker_reopens >= 1 && s.breaker_refusing < 3).await;
+        wait_stats(&endpoint, "reopened", |s| {
+            s.breaker_reopens >= 1 && s.breaker_refusing < 3
+        })
+        .await;
         let reopened = loop {
             if let Ok(stream) = dial(&endpoint, ServicePort::CacheProxy).await {
                 break stream;
@@ -1293,7 +1351,10 @@ mod tests {
         ];
         wait_until(|| endpoint.stats().guest_accepted == 2).await;
         open.push(dial(&endpoint, ServicePort::CacheProxy).await.unwrap());
-        wait_stats(&endpoint, "both services refuse", |s| s.breaker_refusing == 2).await;
+        wait_stats(&endpoint, "both services refuse", |s| {
+            s.breaker_refusing == 2
+        })
+        .await;
         // The sandbox total is shared: neither service accepts a fourth.
         assert!(dial(&endpoint, ServicePort::CacheProxy).await.is_err());
         assert!(dial(&endpoint, ServicePort::GitMirror).await.is_err());
@@ -1310,7 +1371,12 @@ mod tests {
         let mut limits = limits();
         limits.max_guest_connections = 100;
         limits.max_connections_per_service = 10;
-        let endpoint = bind(dir.path(), &limits, &services(ServicePort::GitMirror, ReadToEof)).unwrap();
+        let endpoint = bind(
+            dir.path(),
+            &limits,
+            &services(ServicePort::GitMirror, ReadToEof),
+        )
+        .unwrap();
 
         let mut held = Vec::new();
         for _ in 0..10 {
@@ -1381,7 +1447,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        assert!(is_closed(&mut idle).await, "slow-loris connection must be reaped");
+        assert!(
+            is_closed(&mut idle).await,
+            "slow-loris connection must be reaped"
+        );
         assert!(endpoint.stats().guest_idle_closed >= 1);
         busy.write_all(b"k").await.unwrap();
         busy.read_exact(&mut [0u8; 1]).await.unwrap();
@@ -1418,7 +1487,12 @@ mod tests {
     async fn handler_panics_do_not_stop_the_accept_loop() {
         let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Panics)).unwrap();
+        let endpoint = bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Panics),
+        )
+        .unwrap();
         for _ in 0..3 {
             let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
             assert!(is_closed(&mut stream).await);
@@ -1430,7 +1504,12 @@ mod tests {
     async fn reaped_connections_release_every_permit() {
         let _light = crate::sandbox::vsock::FD_HEAVY.read().await;
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = bind(dir.path(), &limits(), &services(ServicePort::GitMirror, Echo)).unwrap();
+        let endpoint = bind(
+            dir.path(),
+            &limits(),
+            &services(ServicePort::GitMirror, Echo),
+        )
+        .unwrap();
         // Far more sequential connections than any cap: only leaks would shed.
         for _ in 0..64 {
             let mut stream = dial(&endpoint, ServicePort::GitMirror).await.unwrap();
@@ -1439,7 +1518,10 @@ mod tests {
         }
         wait_until(|| endpoint.stats().guest_accepted == 64).await;
         let stats = endpoint.stats();
-        assert_eq!(stats.guest_shed_service_cap + stats.guest_shed_sandbox_cap, 0);
+        assert_eq!(
+            stats.guest_shed_service_cap + stats.guest_shed_sandbox_cap,
+            0
+        );
     }
 }
 
@@ -1541,7 +1623,10 @@ mod muxer_tests {
             let mut stream = listener.accept().await.unwrap();
             let mut request = [0u8; 4];
             stream.read_exact(&mut request).await.unwrap();
-            stream.write_all(&request.to_ascii_uppercase()).await.unwrap();
+            stream
+                .write_all(&request.to_ascii_uppercase())
+                .await
+                .unwrap();
         });
 
         let mut stream = endpoint.connect(HostService::Envd).await.unwrap();
@@ -1552,7 +1637,6 @@ mod muxer_tests {
 
         assert_eq!(&reply, b"PING");
         assert_eq!(endpoint.stats().host_connected, 1);
-
     }
 
     #[tokio::test]
@@ -1584,7 +1668,10 @@ mod muxer_tests {
         let started = Instant::now();
         let err = endpoint.connect(HostService::Envd).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-        assert!(started.elapsed() < Duration::from_millis(200), "must not wait for a slot");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "must not wait for a slot"
+        );
         assert_eq!(endpoint.stats().host_shed, 1);
 
         drop(first);
@@ -1657,7 +1744,10 @@ mod muxer_tests {
         after.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"b");
         // Host listeners survive a reset: the guest can dial again.
-        let mut guest = muxer.guest_dial(ServicePort::GitMirror.port()).await.unwrap();
+        let mut guest = muxer
+            .guest_dial(ServicePort::GitMirror.port())
+            .await
+            .unwrap();
         guest.write_all(b"c").await.unwrap();
         guest.read_exact(&mut buf).await.unwrap();
     }
@@ -1732,7 +1822,8 @@ mod muxer_tests {
         let dialed = Arc::new(AtomicUsize::new(0));
         let mut flood = Vec::new();
         for _ in 0..16 {
-            let (muxer, stop, dialed) = (Arc::clone(&muxer), Arc::clone(&stop), Arc::clone(&dialed));
+            let (muxer, stop, dialed) =
+                (Arc::clone(&muxer), Arc::clone(&stop), Arc::clone(&dialed));
             flood.push(tokio::spawn(async move {
                 let mut held = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
@@ -1781,7 +1872,10 @@ mod muxer_tests {
         }
 
         assert!(dialed.load(Ordering::Relaxed) > 100, "flood did not run");
-        assert!(worst < Duration::from_secs(1), "host connect stalled for {worst:?}");
+        assert!(
+            worst < Duration::from_secs(1),
+            "host connect stalled for {worst:?}"
+        );
         assert_eq!(endpoint.stats().host_failed, 0);
 
         // The flood is over and its connections are closed: every permit and
@@ -1794,9 +1888,15 @@ mod muxer_tests {
             + stats.guest_shed_fd_budget
             + stats.breaker_trips;
         assert!(shed > 0, "caps never engaged: {stats:?}");
-        assert_eq!(stats.guest_accept_errors, 0, "fd exhaustion reached accept: {stats:?}");
+        assert_eq!(
+            stats.guest_accept_errors, 0,
+            "fd exhaustion reached accept: {stats:?}"
+        );
         wait_for(|| endpoint.stats().breaker_refusing == 0).await;
-        let mut again = muxer.guest_dial(ServicePort::GitMirror.port()).await.unwrap();
+        let mut again = muxer
+            .guest_dial(ServicePort::GitMirror.port())
+            .await
+            .unwrap();
         again.write_all(b"y").await.unwrap();
         again.read_exact(&mut [0u8; 1]).await.unwrap();
     }
@@ -1868,9 +1968,18 @@ mod muxer_tests {
             held.len(),
             budget.total()
         );
-        let shed: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().guest_shed_fd_budget).sum();
-        let errors: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().guest_accept_errors).sum();
-        let trips: u64 = sandboxes.iter().map(|(_, _, e)| e.stats().breaker_trips).sum();
+        let shed: u64 = sandboxes
+            .iter()
+            .map(|(_, _, e)| e.stats().guest_shed_fd_budget)
+            .sum();
+        let errors: u64 = sandboxes
+            .iter()
+            .map(|(_, _, e)| e.stats().guest_accept_errors)
+            .sum();
+        let trips: u64 = sandboxes
+            .iter()
+            .map(|(_, _, e)| e.stats().breaker_trips)
+            .sum();
         assert!(
             shed + trips > 0,
             "the budget never engaged ({} held of {})",
@@ -1963,8 +2072,14 @@ mod muxer_tests {
         let p99 = latencies[latencies.len() * 99 / 100];
         let attempts = attempts.load(Ordering::Relaxed);
         let stats = endpoint.stats();
-        assert!(attempts >= 20_000, "flood too slow to be meaningful: {attempts} dials in 10 s");
-        assert!(stats.breaker_trips >= 1, "the service never stopped listening: {stats:?}");
+        assert!(
+            attempts >= 20_000,
+            "flood too slow to be meaningful: {attempts} dials in 10 s"
+        );
+        assert!(
+            stats.breaker_trips >= 1,
+            "the service never stopped listening: {stats:?}"
+        );
         assert_eq!(stats.host_failed, 0, "{stats:?}");
         assert!(
             p99 < Duration::from_millis(250),

@@ -46,8 +46,8 @@ async fn fixture_emulates_both_vsock_directions() {
 
     // Guest -> host: the guest dials CID 2 port 5000, which appears at the
     // service socket Firecracker derives from the device path.
-    let listener = tokio::net::UnixListener::bind(fixture::service_path(&muxer.uds_path(), 5000))
-        .unwrap();
+    let listener =
+        tokio::net::UnixListener::bind(fixture::service_path(&muxer.uds_path(), 5000)).unwrap();
     let mut guest_client = muxer.guest_dial(5000).await.unwrap();
     let (mut host_service, _) = listener.accept().await.unwrap();
     guest_client.write_all(b"from-guest-2").await.unwrap();

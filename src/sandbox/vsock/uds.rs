@@ -285,7 +285,8 @@ pub(crate) async fn connect_guest(
     let uds = vsock_uds.to_path_buf();
     let task = tokio::task::spawn_blocking(move || connect_guest_blocking(&uds, port, deadline));
     let std_stream = match tokio::time::timeout_at(async_deadline, task).await {
-        Ok(joined) => joined.map_err(|err| io::Error::other(format!("vsock handshake task failed: {err}")))??,
+        Ok(joined) => joined
+            .map_err(|err| io::Error::other(format!("vsock handshake task failed: {err}")))??,
         // The queued task observes the expired deadline and returns promptly.
         Err(_) => return Err(timed_out("connecting to the Firecracker vsock socket")),
     };
@@ -1073,11 +1074,10 @@ mod tests {
         let path = fixture::service_path(&muxer.uds_path(), 5000);
         let host_listener = StdUnixListener::bind(&path).unwrap();
         let guest = muxer.guest_dial(5000).await.unwrap();
-        let (host_side, _) =
-            tokio::task::spawn_blocking(move || host_listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
+        let (host_side, _) = tokio::task::spawn_blocking(move || host_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
         // The host peer closes; the guest stays silent. Firecracker kills the
         // entry after CONN_SHUTDOWN_TIMEOUT and the slot comes back.
         drop(host_side);

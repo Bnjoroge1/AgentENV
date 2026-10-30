@@ -1600,7 +1600,10 @@ impl FirecrackerSandbox {
     /// refused and everything uses TCP) once the feature is turned off. When
     /// the feature is enabled and the broker cannot be set up, the launch
     /// fails instead of silently degrading.
-    fn bind_vsock_endpoint(&self, common: &FirecrackerCommonConfig) -> Result<Option<VsockEndpoint>> {
+    fn bind_vsock_endpoint(
+        &self,
+        common: &FirecrackerCommonConfig,
+    ) -> Result<Option<VsockEndpoint>> {
         let settings = &ConfigManager::global_config().vsock;
         if common.vsock.is_none() || !settings.enabled {
             return Ok(None);

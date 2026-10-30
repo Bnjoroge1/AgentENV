@@ -149,7 +149,8 @@ impl FakeMuxer {
             ack_delay: Mutex::new(Duration::ZERO),
         });
         let accept_shared = Arc::clone(&shared);
-        let accept_thread = thread::spawn(move || accept_loop(listener, wake_reader, accept_shared));
+        let accept_thread =
+            thread::spawn(move || accept_loop(listener, wake_reader, accept_shared));
         Ok(Self {
             shared,
             accept_thread: Some(accept_thread),
@@ -208,7 +209,9 @@ impl FakeMuxer {
             let watcher_slot = Arc::clone(&slot);
             let watcher_gone = Arc::clone(&gone);
             let kill_timeout = self.shared.kill_timeout;
-            thread::spawn(move || watch_guest_peer(watch, watcher_slot, watcher_gone, kill_timeout));
+            thread::spawn(move || {
+                watch_guest_peer(watch, watcher_slot, watcher_gone, kill_timeout)
+            });
         }
         let live_id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         self.shared

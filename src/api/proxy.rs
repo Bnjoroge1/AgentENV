@@ -209,8 +209,7 @@ async fn send_upstream_request(
 ) -> Result<Response<Incoming>, hyper_util::client::legacy::Error> {
     match vsock {
         Some(endpoint) => {
-            metrics::counter!("agentenv_vsock_proxy_requests_total", "kind" => "http")
-                .increment(1);
+            metrics::counter!("agentenv_vsock_proxy_requests_total", "kind" => "http").increment(1);
             build_vsock_client(endpoint).request(request).await
         }
         None => api_impl.proxy_client().request(request).await,
