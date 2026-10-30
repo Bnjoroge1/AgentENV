@@ -702,6 +702,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_guest_rejects_an_overflowing_timeout() {
+        let err = connect_guest(Path::new("/nonexistent/vsock.sock"), 5000, Duration::MAX)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
     async fn connect_guest_reports_missing_device_socket() {
         let dir = TestDir::new("nodevice");
         let err = connect_guest(&dir.uds(), 5004, Duration::from_millis(200))
