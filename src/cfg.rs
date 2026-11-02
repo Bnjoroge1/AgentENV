@@ -417,6 +417,22 @@ pub struct EnvdConfig {
     pub poll_ms: u64,
 }
 
+/// Guest-to-host host-service forwarding targets (`[vsock.forward]`).
+///
+/// Each entry maps one fixed guest relay port to a host Unix socket owned by a
+/// host service process. Every forwarded connection starts with the identity
+/// line `PRELOOP-HOST-SERVICE/1 <sandbox_id>\n`. Entries are unused unless
+/// `vsock.enabled = true`.
+#[derive(Debug, Config, Clone, Default)]
+pub struct VsockForwardConfig {
+    /// Target for the git mirror port (5000).
+    pub git: Option<PathBuf>,
+    /// Target for the cache proxy port (5001).
+    pub cache: Option<PathBuf>,
+    /// Target for the host-services RPC port (5003).
+    pub services: Option<PathBuf>,
+}
+
 /// Opt-in virtio-vsock transport. Every key defaults to the pre-vsock behavior.
 #[derive(Debug, Config, Clone)]
 pub struct VsockConfig {
@@ -464,7 +480,8 @@ pub struct VsockConfig {
     #[config(default = 0u64)]
     pub max_connection_lifetime_secs: u64,
     /// Maximum time to connect to a guest service and receive Firecracker's
-    /// `OK` acknowledgement, in milliseconds.
+    /// `OK` acknowledgement, or to dial a `[vsock.forward]` host socket and
+    /// write its identity preamble, in milliseconds.
     #[config(default = 5000u64)]
     pub connect_timeout_ms: u64,
     /// Fraction of the process soft RLIMIT_NOFILE reserved for vsock broker
@@ -475,6 +492,12 @@ pub struct VsockConfig {
     /// unrelated node work.
     #[config(default = 128usize)]
     pub process_fd_reserve: usize,
+    /// Optional guest-to-host forwarding targets. Keyed by guest relay service:
+    /// `git` (5000), `cache` (5001), `services` (5003). Each value is an
+    /// absolute Unix socket path and is refused at connect time if it is a
+    /// symlink or not a socket.
+    #[config(nested)]
+    pub forward: VsockForwardConfig,
 }
 
 impl VsockConfig {
@@ -484,6 +507,21 @@ impl VsockConfig {
     fn validate(&self, control_plane_port: u16) -> Result<()> {
         if self.proxy_envd && !self.enabled {
             bail!("vsock.proxy_envd requires vsock.enabled = true");
+        }
+        for (name, target) in [
+            ("git", self.forward.git.as_deref()),
+            ("cache", self.forward.cache.as_deref()),
+            ("services", self.forward.services.as_deref()),
+        ] {
+            let Some(target) = target else {
+                continue;
+            };
+            if target.as_os_str().is_empty() || !target.is_absolute() {
+                bail!(
+                    "vsock.forward.{name} must be an absolute Unix socket path, got {}",
+                    target.display()
+                );
+            }
         }
         if !self.enabled {
             return Ok(());
@@ -2043,6 +2081,20 @@ mod tests {
             unknown.is_empty(),
             "config/default.toml sets keys that src/cfg.rs does not read: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn vsock_forward_targets_must_be_absolute() {
+        let mut config = AppConfig::default();
+        config.vsock.forward.cache = Some(PathBuf::from("relative/cache.sock"));
+        assert!(config.validate().is_err());
+        config.vsock.forward.cache = Some(PathBuf::from("/run/preloop/host/cache.sock"));
+        config.validate().unwrap();
+
+        // The check does not depend on the transport being enabled, so a typo
+        // is caught before the feature is turned on.
+        config.vsock.forward.git = Some(PathBuf::from(""));
+        assert!(config.validate().is_err());
     }
 
     #[test]
