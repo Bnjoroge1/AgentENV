@@ -68,3 +68,7 @@ env/
 
 ### Node.js
 node_modules/
+
+### Kernel builds ###
+# kernel/build.sh and kernel/merge-series.sh default WORK to this directory.
+kernel-build/

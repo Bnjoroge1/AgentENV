@@ -29,18 +29,20 @@ virtualization_mode = "kvm"
 # binary_path = "/opt/agentenv/bin/firecracker"
 # Custom executables require a unique immutable build key (not just --version), and a
 # [firecracker.runtimes.<key>] entry naming the same path with the executable's sha256.
-# runtime_id = "v1.17.0-preloop.1"
+# The deployed 6.18 goldens use the locally built 1.16.1-preloop1; the manifest's
+# downloadable default is v1.17.0-preloop.1 (see config/deps_manifest.toml).
+# runtime_id = "1.16.1-preloop1"
 #
 # Keep older executable artifacts installed side by side during upgrade/rollback.
 # Published captures and paused states record build key + executable SHA-256.
 # Register every nondefault build needed by retained snapshots:
+# [firecracker.runtimes."1.16.1-preloop1"]
+# binary_path = "$AENV_HOME/deps/firecracker/1.16.1-preloop1/firecracker"
+# sha256 = "b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766"
+#
+# Keep the downloadable build registered while old captures or paused sandboxes exist:
 # [firecracker.runtimes."v1.17.0-preloop.1"]
 # binary_path = "$AENV_HOME/deps/firecracker/v1.17.0-preloop.1/firecracker"
-# sha256 = "<verified lowercase SHA-256 of the executable, not the archive>"
-#
-# Keep the previous build registered while old captures or paused sandboxes exist:
-# [firecracker.runtimes."1.15.1-patch-v1"]
-# binary_path = "$AENV_HOME/deps/firecracker/1.15.1-patch-v1/firecracker"
 # sha256 = "<verified lowercase SHA-256 of the executable, not the archive>"
 #
 # Pre-identity captures require explicit operator provenance, never semver guessing.
@@ -72,7 +74,9 @@ socket_poll_ms = 1
 
 [kernel]
 # Use an existing uncompressed Linux kernel image instead of downloading one.
-# The file must be a readable, non-empty regular file.
+# The file must be a readable, non-empty regular file. The supported guest
+# kernel is the latest preloop build; the versioned install is
+# <deps>/kernel/6.18.0-preloop3/vmlinux.bin (verify sha256 a9317f5d...).
 # image_path = "/opt/agentenv/vmlinux.bin"
 
 [tools]

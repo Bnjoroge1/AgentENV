@@ -1,16 +1,31 @@
 name: Rebuild guest kernel and golden
 
-# A guest-kernel change or a host-kernel baseline bump must rebuild the kernel,
-# validate it against the pinned Firecracker runtime, and produce a new golden
-# snapshot. The bake host is the persistent AgentENV node with /dev/kvm, the
-# OSS/R2 repository config, and access to the AgentENV API.
+# Dispatch-only. A merge must never start a bake on the self-hosted
+# `agentenv-bake` host: the job spends that host and publishes a candidate
+# golden, and publishing can retire older candidates. Kernel changes are
+# validated by dispatching this workflow. There is no push trigger.
+#
+# The supported guest kernel is the latest preloop release (6.18.0-preloop3
+# today). Inputs worth overriding:
+#   kernel_version      defconfig name (default 6.18.0)
+#   fragment            parity fragment checked by the smoke test
+#   firecracker_binary  the runtime that captured the goldens (default
+#                       1.16.1-preloop1; snapshots resume only on the paired
+#                       runtime)
+#   candidate_alias     versioned candidate name, so retirement stays explicit
+# See docs/src/deployment/guest-kernel-upgrade.md, "Automated rebuild".
 on:
   workflow_dispatch:
     inputs:
       kernel_version:
         description: "Kernel build version (defconfig name)"
         required: false
-        default: "6.1.175"
+        default: "6.18.0"
+        type: string
+      fragment:
+        description: "Parity fragment checked by the guest smoke test"
+        required: false
+        default: kernel/configs/preloop-x86_64-6.18.fragment
         type: string
       preloop_ref:
         description: "Pinned Preloop ref containing official-image.toml"
@@ -18,9 +33,12 @@ on:
         default: main
         type: string
       firecracker_binary:
-        description: "Pinned Firecracker binary on the bake host"
+        description: >-
+          Pinned Firecracker binary on the bake host. It must match the binary
+          that captured the golden being validated (snapshots resume only on
+          the paired runtime). Default is the deployed 1.16.1-preloop1 build.
         required: false
-        default: /var/lib/aenv/deps/firecracker/v1.17.0-preloop.1/firecracker
+        default: /var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker
         type: string
       repository_config:
         description: "AgentENV config selecting the OSS/R2 snapshot repository"
@@ -37,13 +55,6 @@ on:
         required: false
         default: ""
         type: string
-  push:
-    branches: [main]
-    paths:
-      - "kernel/**"
-      - "config/deps_manifest.toml"
-      - "config/default.toml"
-      - ".github/kernel-baselines.json"
 
 permissions:
   contents: read
@@ -57,9 +68,10 @@ jobs:
     env:
       AENV_URL: ${{ secrets.AGENTENV_URL }}
       AENV_API_KEY: ${{ secrets.AGENTENV_API_KEY }}
-      KERNEL_VERSION: ${{ github.event.inputs.kernel_version || '' }}
+      KERNEL_VERSION: ${{ github.event.inputs.kernel_version || '6.18.0' }}
+      FRAGMENT: ${{ github.event.inputs.fragment || 'kernel/configs/preloop-x86_64-6.18.fragment' }}
       PRELOOP_REF: ${{ github.event.inputs.preloop_ref || 'main' }}
-      FIRECRACKER_BINARY: ${{ github.event.inputs.firecracker_binary || '/var/lib/aenv/deps/firecracker/v1.17.0-preloop.1/firecracker' }}
+      FIRECRACKER_BINARY: ${{ github.event.inputs.firecracker_binary || '/var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker' }}
       REPOSITORY_CONFIG: ${{ github.event.inputs.repository_config || '/var/lib/aenv/config/config.toml' }}
       REGCTL_BINARY: ${{ github.event.inputs.regctl_binary || '/var/lib/aenv/deps/regctl/regctl' }}
       CANDIDATE_ALIAS: ${{ github.event.inputs.candidate_alias || '' }}
@@ -94,7 +106,6 @@ jobs:
           done
           python3 - <<'PY'
           import json
-          import os
           import platform
           baseline = json.load(open(".github/kernel-baselines.json", encoding="utf-8"))
           host = platform.release()
@@ -110,9 +121,8 @@ jobs:
       - name: Build guest kernel
         run: |
           set -euo pipefail
-          version="${KERNEL_VERSION:-$(python3 -c 'import json; print(json.load(open(".github/kernel-baselines.json"))["guest"]["build_version"])')}"
           rm -rf "$KERNEL_OUT"
-          OUT="$KERNEL_OUT" kernel/build.sh "$version"
+          OUT="$KERNEL_OUT" kernel/build.sh "$KERNEL_VERSION"
           python3 - <<'PY'
           import hashlib
           import json
@@ -128,11 +138,24 @@ jobs:
               raise SystemExit(f"vmlinux.sha256 {actual} does not match pinned artifact {expected}")
           PY
 
+      - name: Stage kernel image under the expected release name
+        run: |
+          set -euo pipefail
+          expected="$(python3 -c 'import json; print(json.load(open(".github/kernel-baselines.json"))["guest"]["expected_uname"])')"
+          stage="$RUNNER_TEMP/kernel-stage/$expected"
+          rm -rf "$RUNNER_TEMP/kernel-stage"
+          mkdir -p "$stage"
+          cp "$KERNEL_OUT/vmlinux.bin" "$KERNEL_OUT/vmlinux.bin.sha256" \
+             "$KERNEL_OUT/modules.builtin" "$KERNEL_OUT/modules.builtin.modinfo" "$stage/"
+          echo "KERNEL_STAGE=$stage" >> "$GITHUB_ENV"
+          echo "staged kernel image under $stage (parent directory matches --expected-kernel $expected)"
+
       - name: Smoke-test guest kernel under pinned Firecracker
         run: |
           set -euo pipefail
           test "$(basename "$FIRECRACKER_BINARY")" = firecracker
-          kernel/smoke-test.sh "$KERNEL_OUT/vmlinux.bin" "$FIRECRACKER_BINARY"
+          test -r "$FRAGMENT"
+          FRAGMENT="$FRAGMENT" kernel/smoke-test.sh "$KERNEL_STAGE/vmlinux.bin" "$FIRECRACKER_BINARY"
 
       - name: Build AgentENV and Preloop CLIs
         run: |
@@ -158,7 +181,7 @@ jobs:
             --aenv "$GITHUB_WORKSPACE/target/release/aenv"
             --runner-bundle "$GITHUB_WORKSPACE/preloop-src/target/x86_64-unknown-linux-gnu/release"
             --official-image-toml "$GITHUB_WORKSPACE/preloop-src/official-image.toml"
-            --kernel-image "$KERNEL_OUT/vmlinux.bin"
+            --kernel-image "$KERNEL_STAGE/vmlinux.bin"
             --expected-kernel "$expected"
             --firecracker-binary "$FIRECRACKER_BINARY"
             --repository-config "$REPOSITORY_CONFIG"

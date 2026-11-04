@@ -1,19 +1,24 @@
 # GitHub-hosted runner parity for the AgentENV Firecracker guest kernel.
 #
 # Parity target: Ubuntu linux-azure 6.17.0-1020 (runner image ubuntu-24.04
-# 20260720.247.2). build.sh does not merge this file. It copies the defconfig,
-# runs `make olddefconfig`, and fails unless every line below is in the final
-# .config, so the defconfig must already carry these values. When this file
-# changes, regenerate the defconfig and save the full .config (see the docs).
-# Everything is built in (=y): the runner rootfs only ships modules for the
-# azure kernel, never for this one.
+# 20260720.247.2). merge-series.sh merges this file with
+# configs/preloop-base-x86_64.fragment on top of the nestedvirt base profile
+# recorded as configs/preloop-nestedvirt-x86_64-6.18.baseconfig.
+# kernel/build.sh copies the defconfig, runs `make olddefconfig`, and fails
+# unless every line below is in the final .config, so the defconfig must
+# already carry these values. When this file changes, regenerate the defconfig
+# and the full .config record (see the docs). Everything is built in (=y): the
+# runner rootfs only ships modules for the azure kernel, never for this one.
+#
+# Tier 8 enables ACPI so the Firecracker VMGenID device can reseed the guest
+# CRNG after a snapshot restore.
 
-CONFIG_LOCALVERSION="-preloop4"
+CONFIG_LOCALVERSION="-preloop3"
 
 # --- Tier 1: observed workflow failures -------------------------------------
 # prettier prod-test.yml writes 0 here before Chromium; the image's
 # /etc/sysctl.d/10-apparmor.conf sets it too. Ubuntu-only sysctl; see
-# kernel/patches/6.1/0001-apparmor-restrict-unprivileged-userns-sysctl-shim.patch
+# kernel/patches/6.18/0001-apparmor-restrict-unprivileged-userns-sysctl-shim.patch
 CONFIG_USERNS_APPARMOR_SYSCTL_COMPAT=y
 # uv test.yml: mkfs.minix + mount -o loop (low hardlink limit tests).
 CONFIG_MINIX_FS=y
@@ -69,9 +74,9 @@ CONFIG_SECURITY_SAFESETID=y
 CONFIG_INPUT_MISC=y
 CONFIG_INPUT_UINPUT=y
 
-# --- Tier 4: CI parity (preloop4) -------------------------------------------
+# --- Tier 4: CI parity ------------------------------------------------------
 # Azure 6.17 builds each option below as =m or =y, and the runner loads it on
-# demand. Here it is built in. Per-option reasons, presence in 6.1, and the
+# demand. Here it is built in. Per-option reasons, presence in the previous series, and the
 # excluded candidates are in docs/src/deployment/guest-kernel-parity-candidates.md.
 #
 # 4a. Filesystems (fs/ and fs/nls/).
@@ -246,7 +251,7 @@ CONFIG_XFRM_OFFLOAD=y
 
 # 4c. Networking: tunnels, SCTP, sock_diag, tc, TCP congestion control, virtual devices.
 # No netfilter option was needed: every Azure netfilter option that exists in
-# 6.1 is already =y on preloop3.
+# the base profile already sets it =y.
 CONFIG_BAREUDP=y
 CONFIG_CAN_VCAN=y
 CONFIG_CAN_VXCAN=y
@@ -268,6 +273,9 @@ CONFIG_MPLS_IPTUNNEL=y
 CONFIG_MPLS_ROUTING=y
 CONFIG_NETCONSOLE=y
 CONFIG_NETCONSOLE_DYNAMIC=y
+# Network packet drop alerting. The runner kernel builds it in (=y) and the
+# alerting service is inert without a netlink listener, so keep it for CI
+# parity.
 CONFIG_NET_DROP_MONITOR=y
 CONFIG_NET_FOU_IP_TUNNELS=y
 CONFIG_NET_IPGRE_BROADCAST=y
@@ -276,9 +284,8 @@ CONFIG_NET_PKTGEN=y
 CONFIG_NET_TC_SKB_EXT=y
 CONFIG_NET_VRF=y
 CONFIG_NLMON=y
-CONFIG_SCTP_COOKIE_HMAC_MD5=y
-CONFIG_SCTP_COOKIE_HMAC_SHA1=y
-CONFIG_SCTP_DEFAULT_COOKIE_HMAC_SHA1=y
+# SCTP cookie authentication: 6.18 replaced the MD5/SHA1 choice with a
+# SHA256-vs-none choice; the kernel default (HMAC-SHA256) is kept.
 CONFIG_TCP_CONG_BIC=y
 CONFIG_TCP_CONG_CDG=y
 CONFIG_TCP_CONG_DCTCP=y
@@ -293,3 +300,120 @@ CONFIG_TCP_CONG_VEGAS=y
 CONFIG_TCP_CONG_VENO=y
 CONFIG_TCP_CONG_WESTWOOD=y
 CONFIG_TCP_CONG_YEAH=y
+
+# --- Tier 5: nested-AgentENV host role --------------------------------------
+# The CI guest is an AgentENV host: its kernel serves ublk devices to the
+# inner AgentENV's ublk daemon. The ioctl-encoded UBLK_U_CMD_* control
+# commands require Linux 6.4/6.5 or later.
+CONFIG_BLK_DEV_UBLK=y
+# Kbuild only writes modules.builtin/modules.builtin.modinfo when module
+# support is on; the guest's modprobe and build.sh's artifact check need them.
+CONFIG_MODULES=y
+# Nested-virt discovery: with ACPI enabled (tier 8), the guest takes CPUs and
+# interrupts from Firecracker's MADT and virtio-MMIO devices from the DSDT
+# (LNRO0005) entries. Firecracker also writes an MP table, and when a config
+# registers MMIO devices on the command line it emits DSDT entries for those
+# same devices. Keeping both discovery paths would describe every device
+# twice, and Firecracker's own ACPI-enabled CI configs turn both off.
+CONFIG_VIRTIO_MMIO=y
+# CONFIG_X86_MPPARSE is not set
+# CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES is not set
+
+# --- Tier 6: 6.18 legacy iptables/ebtables parity ---------------------------
+# 6.18 gates the classic tables behind *_LEGACY knobs whose defaults are `m`,
+# and this kernel ships no module files (everything must be built in). Enable
+# the knobs and pin the tables the previous series carried as =y, so Docker,
+# iptables-legacy tooling and ebtables behave as they do on the runner images.
+CONFIG_IP_NF_IPTABLES_LEGACY=y
+CONFIG_IP6_NF_IPTABLES_LEGACY=y
+CONFIG_NETFILTER_XTABLES_LEGACY=y
+CONFIG_BRIDGE_NF_EBTABLES_LEGACY=y
+CONFIG_NETFILTER_XT_TARGET_NOTRACK=y
+CONFIG_NETFILTER_XT_TARGET_TRACE=y
+CONFIG_IP_NF_FILTER=y
+CONFIG_IP_NF_TARGET_REJECT=y
+CONFIG_IP_NF_NAT=y
+CONFIG_IP_NF_TARGET_MASQUERADE=y
+CONFIG_IP_NF_TARGET_NETMAP=y
+CONFIG_IP_NF_TARGET_REDIRECT=y
+CONFIG_IP_NF_MANGLE=y
+CONFIG_IP_NF_TARGET_TTL=y
+CONFIG_IP_NF_RAW=y
+CONFIG_IP_NF_SECURITY=y
+CONFIG_IP_NF_ARPTABLES=y
+CONFIG_IP_NF_ARPFILTER=y
+CONFIG_IP6_NF_TARGET_HL=y
+CONFIG_IP6_NF_FILTER=y
+CONFIG_IP6_NF_TARGET_REJECT=y
+CONFIG_IP6_NF_MANGLE=y
+CONFIG_IP6_NF_RAW=y
+CONFIG_IP6_NF_SECURITY=y
+CONFIG_IP6_NF_NAT=y
+CONFIG_IP6_NF_TARGET_MASQUERADE=y
+CONFIG_BRIDGE_EBT_BROUTE=y
+CONFIG_BRIDGE_EBT_T_FILTER=y
+CONFIG_BRIDGE_EBT_T_NAT=y
+
+# --- Tier 7: BTF ------------------------------------------------------------
+# build.sh requires .BTF in vmlinux.bin, and Ubuntu runner kernels ship BTF so
+# bpftrace/CO-RE tooling works. 6.18 hides DEBUG_INFO behind the "Debug
+# information" choice (NONE is the microVM profile's default), so select the
+# toolchain-default DWARF level.
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_PERF_EVENTS=y
+CONFIG_BPF_EVENTS=y
+CONFIG_BPF_LSM=y
+CONFIG_FTRACE=y
+CONFIG_TRACEPOINTS=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_UPROBE_EVENTS=y
+
+# --- Tier 8: VMGenID and VMClock (preloop3) ---------------------------------
+# Firecracker 1.16.1 keeps a 128-bit generation ID in guest memory and, on
+# every snapshot restore, rewrites it and raises the GED (ACPI0013) interrupt.
+# The kernel's vmgenid driver then calls add_vmfork_randomness(), which reseeds
+# the CRNG. The driver is only reachable through ACPI: on 6.18 CONFIG_VMGENID
+# has no ACPI dependency in Kconfig, but its ACPI probe path is compiled out
+# without CONFIG_ACPI and the platform device is created by the ACPI scan, so
+# a kernel with ACPI off silently never probes it.
+#
+# ACPI stays minimal: the guest needs no power management. The options that
+# remain on are forced by settings this series already had and cannot be
+# turned off: ACPI_PROCESSOR (selected by X86_INTEL_PSTATE, part of the
+# runner-parity CPU-frequency stack), ACPI_HOTPLUG_CPU and ACPI_CONTAINER
+# (selected with it), X86_AMD_PSTATE (selected by SCHED_MC_PRIO when
+# CPU_SUP_AMD and ACPI are on), and ACPI_SLEEP/ACPI_LPIT/ACPI_MRRM, which are
+# infrastructure bools without a prompt. SERIAL_8250_PNP is kept: with ACPI
+# present, PNPACPI enumerates COM1, which is the console path the boot args
+# (console=ttyS0) rely on.
+#
+# ACPI also makes the base fragment's ACPI-dependent settings live:
+# ACPI_NUMA, X86_64_ACPI_NUMA, ACPI_VIOT and ACPI_HOTPLUG_IOAPIC, plus
+# PCI_MMCONFIG and MMCONF_FAM10H. Firecracker's XSDT contains only FADT, MADT
+# and MCFG, so there is no SRAT (one NUMA node) and no VIOT (no IOMMU), and
+# the MCFG window is unused under pci=off. PNP, PNPACPI and DMA_ACPI follow
+# from CONFIG_ACPI. The DSDT describes COM1, a PS/2 keyboard (inert with
+# SERIO off) and the VMGenID/VMClock devices; it has no PWRB device.
+CONFIG_ACPI=y
+CONFIG_VMGENID=y
+# VMClock is Firecracker's second ACPI device (a GED client like VMGenID).
+# The 6.18 ptp_vmclock driver only registers a PTP clock whose settime and
+# adjtime callbacks return -EOPNOTSUPP; it never steps the system clock, and
+# nothing in the guest consumes /dev/ptp. Leave it out rather than carry an
+# unused driver. ACPI still enumerates AMZNC10C; no driver binds it.
+# CONFIG_PTP_1588_CLOCK_VMCLOCK is not set
+# Power-management and platform drivers a microVM has no use for; the previous
+# build (ACPI off) had none of them.
+# CONFIG_ACPI_AC is not set
+# CONFIG_ACPI_BATTERY is not set
+# CONFIG_ACPI_BUTTON is not set
+# CONFIG_ACPI_FAN is not set
+# CONFIG_ACPI_EC is not set
+# CONFIG_ACPI_THERMAL is not set
+# CONFIG_ACPI_TABLE_UPGRADE is not set
+# CONFIG_ACPI_DEBUG is not set
+# CONFIG_ACPI_PCC is not set
+# CONFIG_ACPI_SPCR_TABLE is not set
+# CONFIG_PNP_DEBUG_MESSAGES is not set

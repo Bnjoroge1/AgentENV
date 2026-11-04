@@ -1,11 +1,9 @@
-# Settings the preloop2 build changed relative to the 6.1.175 config it was
-# derived from: nested KVM, netfilter/nftables, bridge, device-mapper, btrfs,
-# DAMON reclaim/LRU sort, virtio-fs/vsock and the rest of what CI workloads
-# need. That starting config's provenance was not recorded; it is neither
-# Firecracker's microvm-kernel-ci 6.1 config nor the config of kvcache-ai's
-# published vmlinux-6.1.175. Merge onto a new LTS base before
-# preloop-x86_64-<series>.fragment. Toolchain-derived and arch-capability
-# symbols are omitted.
+# Base settings carried into the 6.18 port: nested KVM, netfilter/nftables,
+# bridge, device-mapper, btrfs, DAMON reclaim/LRU sort, virtio-fs/vsock and the
+# rest of what CI workloads need. merge-series.sh merges this file with the
+# series fragment on top of the nestedvirt base profile. Toolchain-derived and
+# arch-capability symbols are omitted; a few pre-6.18 symbols have since been
+# renamed or removed and are reported by the merge script.
 
 CONFIG_BPF_JIT=y
 CONFIG_BPF_JIT_ALWAYS_ON=y

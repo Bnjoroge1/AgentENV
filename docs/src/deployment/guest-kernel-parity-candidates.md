@@ -1,11 +1,14 @@
 # Guest Kernel Parity Candidates
 
-This page lists every option the preloop4 parity work considered, with the decision
-and the reason. The decisions were made by diffing the GitHub-hosted runner's kernel
-config against the preloop3 config. The runner's config is the `linux-azure` 6.17.0-1020
-build config from the `ubuntu-24.04` runner image (`/lib/modules/6.17.0-1020-azure/build/.config`).
-The fragment that the build reads is `kernel/configs/preloop-x86_64-6.1.fragment`, and
-[Guest Kernel Upgrade](guest-kernel-upgrade.md) explains how it is checked.
+This page records the option analysis behind the runner-parity fragment, with the
+decision and the reason for each option. The supported guest kernel is
+`6.18.0-preloop3`, and the fragment the build reads is
+`kernel/configs/preloop-x86_64-6.18.fragment`; [Guest Kernel Upgrade](guest-kernel-upgrade.md)
+explains how it is checked. The decisions were made by diffing the GitHub-hosted
+runner's kernel config against the config being ported. The runner's config is the
+`linux-azure` 6.17.0-1020 build config from the `ubuntu-24.04` runner image
+(`/lib/modules/6.17.0-1020-azure/build/.config`). The "exists in 6.1.175" column and the
+preloop3/preloop4 references record the analysis tree and config, not a supported kernel.
 
 ## How the list was built
 

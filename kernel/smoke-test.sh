@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot a guest kernel under Firecracker with a busybox initramfs and check the
 # GitHub-runner parity features. Every option in FRAGMENT (default
-# configs/preloop-x86_64-6.1.fragment) must be in the booted kernel's
+# configs/preloop-x86_64-6.18.fragment) must be in the booted kernel's
 # /proc/config.gz, and the new features must work. Needs /dev/kvm access, a
 # static busybox, gzip, and mkfs.{minix,vfat,exfat,btrfs}. Exits non-zero when
 # any required check fails.
@@ -13,7 +13,7 @@ KERNEL=$(realpath "$1")
 FIRECRACKER=$(realpath "$2")
 BUSYBOX=${BUSYBOX:-$(command -v busybox)}
 HERE=$(cd "$(dirname "$0")" && pwd)
-FRAGMENT=${FRAGMENT:-$HERE/configs/preloop-x86_64-6.1.fragment}
+FRAGMENT=${FRAGMENT:-$HERE/configs/preloop-x86_64-6.18.fragment}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 

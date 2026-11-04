@@ -28,14 +28,18 @@ on:
         required: false
         type: string
       expected_kernel:
-        description: "Exact uname -r expected in restored guests"
+        description: >-
+          Exact uname -r expected in restored guests. Keep this in sync with
+          .github/kernel-baselines.json guest.expected_uname.
         required: true
-        default: 6.1.175-preloop3
+        default: 6.18.0-preloop3
         type: string
       firecracker_binary:
-        description: "Firecracker binary used by AgentENV"
+        description: >-
+          Firecracker binary used by AgentENV. Must be at least v1.16.1 for a
+          6.18 guest and must match the runtime that captured the golden.
         required: true
-        default: /var/lib/aenv/deps/firecracker/1.15.1-patch-v1/firecracker
+        default: /var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker
         type: string
       repository_config:
         description: "Readable AgentENV config proving the OSS/R2 snapshot backend"

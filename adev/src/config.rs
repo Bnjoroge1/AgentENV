@@ -86,7 +86,7 @@ url = "https://example.com/{version}.tgz"
 boot_args = "console=ttyS0"
 
 [kernel]
-version = "vmlinux-6.1.102"
+version = "6.18.0-preloop3"
 url = "https://example.com/{version}/vmlinux.bin"
 
 [user_image]

@@ -11,10 +11,10 @@
 # $OUT/modules.builtin.modinfo (the built-in feature list and its module info
 # for the guest's modprobe), each with a .sha256 file.
 #
-# Usage: kernel/build.sh [version]   (default 6.1.175)
+# Usage: kernel/build.sh [version]   (default 6.18.0)
 set -euo pipefail
 
-VERSION=${1:-6.1.175}
+VERSION=${1:-6.18.0}
 SERIES=${VERSION%.*}
 MAJOR=${VERSION%%.*}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,14 +30,20 @@ done
 
 mkdir -p "$WORK" "$OUT"
 cd "$WORK"
-tarball=linux-$VERSION.tar.xz
+# kernel.org names a series' initial release linux-<series>.tar.xz
+# (linux-6.18.tar.xz), while later releases are linux-<version>.tar.xz.
+case $VERSION in
+*.0) tarball=linux-$SERIES.tar.xz ;;
+*) tarball=linux-$VERSION.tar.xz ;;
+esac
 base=https://cdn.kernel.org/pub/linux/kernel/v$MAJOR.x
 [ -f "$tarball" ] || curl -fsSLO "$base/$tarball"
 curl -fsSL "$base/sha256sums.asc" | grep " $tarball\$" | sha256sum -c -
 
-rm -rf "linux-$VERSION"
+srcdir=${tarball%.tar.xz}
+rm -rf "$srcdir"
 tar -xJf "$tarball"
-cd "linux-$VERSION"
+cd "$srcdir"
 for p in "$HERE/patches/$SERIES"/*.patch; do
 	[ -e "$p" ] || continue
 	patch -p1 --forward < "$p"
@@ -57,8 +63,8 @@ while IFS= read -r line; do
 done < "$fragment"
 [ "$missing" -eq 0 ] || exit 1
 
-# GCC 15 rejects a const discard in the libbpf bundled with 6.1 (built for
-# resolve_btfids); downgrade that one diagnostic for host tools only.
+# GCC 15 rejects a const discard in the libbpf bundled with resolve_btfids;
+# downgrade that one diagnostic for host tools only.
 make -j"$JOBS" HOSTCFLAGS=-Wno-error=discarded-qualifiers vmlinux
 
 objcopy --strip-debug vmlinux "$OUT/vmlinux.bin"
@@ -70,7 +76,7 @@ readelf -S "$OUT/vmlinux.bin" | grep -q '\.BTF' || { echo "vmlinux.bin has no .B
 # alias index. Without these files, built-in features look missing. Kbuild
 # writes both while it links vmlinux, so copy them from the tree. Requesting
 # them as make targets here runs the built-in object build a second time
-# (need-modorder=1): the preloop4 build took 633 s that way, against 272 s.
+# (need-modorder=1): a build took 633 s that way, against 272 s.
 for f in modules.builtin modules.builtin.modinfo; do
 	[ -s "$f" ] || { echo "$f was not written by the vmlinux build" >&2; exit 1; }
 done

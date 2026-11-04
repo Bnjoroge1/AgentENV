@@ -1,12 +1,13 @@
 {
   "guest": {
-    "build_version": "6.1.175",
-    "expected_uname": "6.1.175-preloop4",
-    "vmlinux_sha256": "76543595a2bb832ef04c1ff5be102c42f9db0f95bc17da623a5b7b5c5fc8b71f",
-    "firecracker_runtime": "v1.17.0-preloop.1",
-    "notes": "Built from kernel/build.sh; the source tree and defconfig are the authority. Update this hash and expected_uname together when the kernel changes.",
+    "build_version": "6.18.0",
+    "expected_uname": "6.18.0-preloop3",
+    "vmlinux_sha256": "a9317f5d4d1679dc521f7b48f6fe38753766b775fc992bd2a0c836698fe0d868",
+    "firecracker_runtime": "1.16.1-preloop1",
+    "firecracker_runtime_note": "Deployed preloop build (branch preloop/1.16.1-nestedvirt, commit 640f86f4; executable sha256 b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766). It is a local build: preloopdev/firecracker publishes no 1.16.1-preloop1 release, so config/deps_manifest.toml keeps v1.17.0-preloop.1 as the downloadable fresh-install default. Bake with the deployed binary.",
+    "notes": "The supported guest kernel is the latest preloop release. Built from kernel/merge-series.sh (or kernel/build.sh with the committed defconfig); the source tree, defconfig and full .config record are the authority. The kernel build embeds its timestamp, so vmlinux_sha256 identifies the deployed artifact, not a reproducible build.",
     "enforce_vmlinux_sha256": false,
-    "vmlinux_sha256_note": "Reference hash from the validated cpane build; source builds may differ by compiler/path. Set enforce_vmlinux_sha256=true only for a published, reproducible artifact."
+    "vmlinux_sha256_note": "Reference hash of the deployed 6.18.0-preloop3 artifact; a rebuild differs by build time. Keep enforce_vmlinux_sha256=false unless the artifact becomes reproducible."
   },
   "host": {
     "validated": [
@@ -15,16 +16,15 @@
     "notes": "Exact uname -r values accepted on an AgentENV/Firecracker host. Changing this list or the host kernel triggers the kernel-rebuild workflow, which reruns the guest smoke test, lifecycle, and golden bake."
   },
   "rebuild": {
+    "trigger": "workflow_dispatch only; a merge never starts the self-hosted bake",
     "paths": [
-      "kernel/**",
-      "config/deps_manifest.toml",
-      "config/default.toml",
-      ".github/kernel-baselines.json"
+      "kernel/**"
     ],
     "steps": [
-      "build guest kernel",
-      "smoke guest kernel under pinned Firecracker",
       "verify host kernel baseline",
+      "build guest kernel",
+      "stage the image under the expected release name",
+      "smoke guest kernel under the paired Firecracker",
       "bake and validate golden snapshot"
     ]
   }
