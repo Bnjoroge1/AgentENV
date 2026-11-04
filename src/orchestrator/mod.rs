@@ -77,10 +77,14 @@ pub enum OrchestratorError {
         source: anyhow::Error,
     },
 
-    #[error("sandbox {sandbox_id} operation {operation:?} conflicted with another operation")]
+    #[error(
+        "sandbox {sandbox_id} operation {operation:?} conflicted with another operation: {detail}"
+    )]
     SandboxOperationConflict {
         sandbox_id: SandboxId,
         operation: SandboxOperation,
+        /// Human-readable reason naming the conflicting phase or request.
+        detail: String,
     },
 
     #[error("store operation failed: {0}")]

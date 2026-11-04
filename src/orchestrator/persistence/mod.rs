@@ -3,6 +3,7 @@ mod file_backed;
 mod mock;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::orchestrator::store::SandboxMetadata;
@@ -14,6 +15,64 @@ pub use file_backed::FileBackedSandboxPersister;
 pub(crate) use mock::{RecordingCall, RecordingPersister};
 
 pub type PersistenceResult<T> = std::result::Result<T, SandboxPersistenceError>;
+
+/// Lifecycle of a journaled create operation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreatePhase {
+    /// The create key is claimed and a sandbox ID is allocated; no VM work started.
+    Reserved,
+    /// VM creation for the reserved sandbox ID has been started.
+    Launching,
+    /// The sandbox exists and can be reused by replays of the same key.
+    Ready,
+    /// Creation failed; replays must not launch again.
+    Failed { message: String },
+}
+
+impl std::fmt::Display for CreatePhase {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reserved => formatter.write_str("reserved"),
+            Self::Launching => formatter.write_str("launching"),
+            Self::Ready => formatter.write_str("ready"),
+            Self::Failed { .. } => formatter.write_str("failed"),
+        }
+    }
+}
+
+/// Durable record of one create operation, keyed by the caller's request key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateRecord {
+    pub version: u32,
+    pub key: String,
+    /// Stable hash of the request fields that shape the machine.
+    pub fingerprint: String,
+    pub sandbox_id: SandboxId,
+    pub phase: CreatePhase,
+}
+
+/// Outcome of claiming a create key before any VM work starts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CreateReservation {
+    /// The caller now owns the key and may launch `sandbox_id`.
+    Reserved { sandbox_id: SandboxId },
+    /// A concurrent create for the same key is already launching.
+    Launching { sandbox_id: SandboxId },
+    /// A previous create for this key succeeded; reuse `sandbox_id`.
+    Ready { sandbox_id: SandboxId },
+    /// A previous create for this key failed; do not launch again.
+    Failed {
+        sandbox_id: SandboxId,
+        message: String,
+    },
+    /// The key is journaled for a different request shape.
+    Conflict {
+        sandbox_id: SandboxId,
+        reason: String,
+    },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxPersistenceError {
@@ -94,6 +153,38 @@ pub trait SandboxPersister: Send + Sync {
 
     /// Delete the persistence record and all associated artifacts.
     async fn delete_record_and_artifacts(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
+
+    /// Claim a durable create journal entry for `key` before any VM work starts.
+    ///
+    /// A fresh key is journaled as [`CreatePhase::Reserved`] with a newly
+    /// allocated sandbox ID. A key already journaled for the same fingerprint
+    /// reports its recorded phase; a different fingerprint is a conflict.
+    ///
+    /// The default implementation keeps no journal, so every call reserves a
+    /// new sandbox ID and no deduplication happens.
+    async fn reserve_create(
+        &self,
+        _key: &str,
+        _fingerprint: &str,
+    ) -> PersistenceResult<CreateReservation> {
+        Ok(CreateReservation::Reserved {
+            sandbox_id: SandboxId::new(),
+        })
+    }
+
+    /// Record that VM work for a reserved create key has started.
+    ///
+    /// Default is a no-op.
+    async fn mark_create_launching(&self, _key: &str) -> PersistenceResult<()> {
+        Ok(())
+    }
+
+    /// Record the terminal phase of a journaled create operation.
+    ///
+    /// Default is a no-op.
+    async fn finish_create(&self, _key: &str, _phase: CreatePhase) -> PersistenceResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]

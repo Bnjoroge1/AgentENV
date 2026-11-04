@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use super::super::launch_plan::LaunchPlan;
 use super::super::persistence::{
-    DisabledSandboxPersister, RecordingCall, RecordingPersister, SandboxPersister,
+    CreateReservation, DisabledSandboxPersister, FileBackedSandboxPersister, RecordingCall,
+    RecordingPersister, SandboxPersister,
 };
 use super::super::types::SandboxLaunchSource;
 use super::sandbox_metrics::metrics_concurrency;
@@ -1183,6 +1184,7 @@ fn create_request(
         volume_mounts: HashMap::new(),
         auto_resume: false,
         secure: false,
+        request_key: None,
     }
 }
 
@@ -1247,6 +1249,7 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
             volume_mounts: HashMap::new(),
             auto_resume: false,
             secure: false,
+            request_key: None,
         })
         .await?;
 
@@ -1255,6 +1258,132 @@ async fn create_sandbox_from_image_uses_fresh_launch_metadata() -> Result<()> {
     assert_eq!(created.snapshot_alias, None);
     assert_eq!(created.resources, expected_resources);
     assert_proxy_ready(&orchestrator, &created.id).await?;
+    Ok(())
+}
+
+type JournalOrchestrator =
+    Orchestrator<InMemoryMetadataStore, MockBackendFactory, FileBackedSandboxPersister>;
+
+fn make_orchestrator_with_create_journal(
+    start_counter: Arc<AtomicUsize>,
+) -> (Arc<JournalOrchestrator>, TempDir) {
+    let temp = TempDir::new().expect("tempdir");
+    let persister = FileBackedSandboxPersister::new_for_test(temp.path().to_path_buf());
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_on_operation(
+        MockOperation::StartNowait,
+        Arc::new(move || {
+            start_counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior),
+        persister,
+    );
+    (orchestrator, temp)
+}
+
+fn keyed_create_request(key: &str, timeout_secs: u64) -> CreateSandboxRequest {
+    let mut request = create_request(Some(timeout_secs), &[]);
+    request.request_key = Some(key.to_string());
+    request
+}
+
+#[tokio::test]
+async fn idempotent_create_replay_returns_the_same_sandbox() -> Result<()> {
+    setup();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let (orchestrator, _temp) = make_orchestrator_with_create_journal(Arc::clone(&starts));
+    let request = keyed_create_request("create-replay", 60);
+
+    let first = orchestrator
+        .create_sandbox_idempotent(request.clone())
+        .await?;
+    let replay = orchestrator.create_sandbox_idempotent(request).await?;
+
+    assert_eq!(first.id, replay.id);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(orchestrator.list_sandboxes().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idempotent_create_rejects_different_request_for_same_key() -> Result<()> {
+    setup();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let (orchestrator, _temp) = make_orchestrator_with_create_journal(Arc::clone(&starts));
+    let mut request = keyed_create_request("create-conflict", 60);
+    let first = orchestrator
+        .create_sandbox_idempotent(request.clone())
+        .await?;
+
+    request.timeout = Some(Duration::from_secs(120));
+    let error = orchestrator
+        .create_sandbox_idempotent(request)
+        .await
+        .expect_err("a different request under the same key must conflict");
+
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationConflict { .. }
+    ));
+    assert!(error.to_string().contains(first.id.to_string().as_str()));
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(orchestrator.list_sandboxes().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idempotent_create_does_not_relaunch_after_recorded_failure() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let persister = FileBackedSandboxPersister::new_for_test(temp.path().to_path_buf());
+    let starts = Arc::new(AtomicUsize::new(0));
+    let behavior = Arc::new(MockBehavior::new());
+    let counter = Arc::clone(&starts);
+    behavior.set_on_operation(
+        MockOperation::StartNowait,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    behavior.push_action(
+        MockOperation::StartNowait,
+        MockAction::Fail {
+            message: "forced launch failure".to_string(),
+        },
+    );
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::with_behavior(behavior),
+        persister,
+    );
+    let request = keyed_create_request("create-failed", 60);
+    let fingerprint = create_request_fingerprint(&request)?;
+
+    orchestrator
+        .create_sandbox_idempotent(request.clone())
+        .await
+        .expect_err("launch failure should propagate");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    let replay = orchestrator
+        .create_sandbox_idempotent(request)
+        .await
+        .expect_err("a failed create must not relaunch");
+    assert!(matches!(
+        replay,
+        OrchestratorError::SandboxOperationConflict { .. }
+    ));
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        orchestrator
+            .persister
+            .reserve_create("create-failed", &fingerprint)
+            .await?,
+        CreateReservation::Failed { ref message, .. } if message.contains("forced launch failure")
+    ));
     Ok(())
 }
 

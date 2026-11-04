@@ -1105,6 +1105,7 @@ impl ApiImpl {
             secure: body.secure == Some(true),
             custom_extension_params: custom_params,
             volume_mounts,
+            request_key: None,
         };
 
         match timer
@@ -1326,6 +1327,7 @@ impl Sandboxes<()> for ApiImpl {
             secure: body.secure == Some(true),
             custom_extension_params: custom_params,
             volume_mounts,
+            request_key: None,
         };
 
         match timer

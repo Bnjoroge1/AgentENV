@@ -9,7 +9,10 @@ use tokio::sync::OnceCell;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use super::{PersistenceResult, SandboxPersistenceError, SandboxPersister};
+use super::{
+    CreatePhase, CreateRecord, CreateReservation, PersistenceResult, SandboxPersistenceError,
+    SandboxPersister,
+};
 use crate::local_store::{LocalKvStore, LocalStoreDurability};
 use crate::orchestrator::{store::SandboxMetadata, SandboxState};
 use crate::sandbox::{PausedSandboxState, SandboxBackendFactory};
@@ -18,6 +21,10 @@ use crate::virtualization::VirtualizationMode;
 
 const RECORD_VERSION: u32 = 1;
 const RECORD_DB_DIR: &str = "records.db";
+/// Key prefix for create-operation journal entries. Sandbox records are keyed
+/// by the bare sandbox ID, so this prefix keeps the two namespaces disjoint.
+const CREATE_OP_KEY_PREFIX: &str = "op:";
+const CREATE_RECORD_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +95,9 @@ pub struct FileBackedSandboxPersister {
     virtualization_mode: VirtualizationMode,
     durability: LocalStoreDurability,
     db: OnceCell<LocalKvStore>,
+    /// Serializes create journal decisions so two callers cannot both observe
+    /// "no record" for the same key.
+    create_lock: tokio::sync::Mutex<()>,
 }
 
 impl FileBackedSandboxPersister {
@@ -97,6 +107,7 @@ impl FileBackedSandboxPersister {
             virtualization_mode,
             durability: LocalStoreDurability::Sync,
             db: OnceCell::new(),
+            create_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -172,6 +183,64 @@ impl FileBackedSandboxPersister {
             .map_err(|source| {
                 SandboxPersistenceError::store("remove paused sandbox record", source)
             })
+    }
+
+    fn create_op_key(key: &str) -> String {
+        format!("{CREATE_OP_KEY_PREFIX}{key}")
+    }
+
+    async fn get_create_record(&self, key: &str) -> PersistenceResult<Option<CreateRecord>> {
+        let Some(bytes) = self
+            .db()
+            .await?
+            .get(Self::create_op_key(key))
+            .await
+            .map_err(|source| SandboxPersistenceError::store("read create record", source))?
+        else {
+            return Ok(None);
+        };
+        let record: CreateRecord = serde_json::from_slice(&bytes).map_err(|source| {
+            SandboxPersistenceError::InvalidRecord {
+                reason: "failed to deserialize create record".to_string(),
+                source: Some(source.into()),
+            }
+        })?;
+        if record.version != CREATE_RECORD_VERSION {
+            return Err(SandboxPersistenceError::InvalidRecord {
+                reason: format!(
+                    "unsupported create record version {} for key {key}",
+                    record.version
+                ),
+                source: None,
+            });
+        }
+        Ok(Some(record))
+    }
+
+    async fn create_record_or_error(&self, key: &str) -> PersistenceResult<CreateRecord> {
+        self.get_create_record(key)
+            .await?
+            .ok_or_else(|| SandboxPersistenceError::InvalidRecord {
+                reason: format!("create record {key} not found"),
+                source: None,
+            })
+    }
+
+    /// Writes through the store's configured durability, which is `Sync` for
+    /// production persisters, so the journal entry is on disk before a caller
+    /// can start VM work.
+    async fn put_create_record(&self, record: &CreateRecord) -> PersistenceResult<()> {
+        let bytes = serde_json::to_vec(record).map_err(|source| {
+            SandboxPersistenceError::InvalidRecord {
+                reason: "failed to serialize create record".to_string(),
+                source: Some(source.into()),
+            }
+        })?;
+        self.db()
+            .await?
+            .put(Self::create_op_key(&record.key), bytes)
+            .await
+            .map_err(|source| SandboxPersistenceError::store("persist create record", source))
     }
 
     async fn remove_artifact_root(path: &Path) -> PersistenceResult<()> {
@@ -260,6 +329,9 @@ impl SandboxPersister for FileBackedSandboxPersister {
         let mut retained_artifacts = HashSet::new();
 
         for (key, bytes) in records {
+            if key.starts_with(CREATE_OP_KEY_PREFIX.as_bytes()) {
+                continue;
+            }
             let sandbox_id_from_key = std::str::from_utf8(&key)
                 .ok()
                 .and_then(|value| SandboxId::parse_str(value).ok());
@@ -395,6 +467,78 @@ impl SandboxPersister for FileBackedSandboxPersister {
         self.remove_record(sandbox_id).await?;
         Self::remove_artifact_root(&self.sandbox_artifact_root(sandbox_id)).await?;
         Ok(())
+    }
+
+    async fn reserve_create(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> PersistenceResult<CreateReservation> {
+        let _guard = self.create_lock.lock().await;
+        let Some(record) = self.get_create_record(key).await? else {
+            let record = CreateRecord {
+                version: CREATE_RECORD_VERSION,
+                key: key.to_string(),
+                fingerprint: fingerprint.to_string(),
+                sandbox_id: SandboxId::new(),
+                phase: CreatePhase::Reserved,
+            };
+            // Durable before the caller may launch anything.
+            self.put_create_record(&record).await?;
+            debug!(key, sandbox_id = %record.sandbox_id, "reserved create key");
+            return Ok(CreateReservation::Reserved {
+                sandbox_id: record.sandbox_id,
+            });
+        };
+
+        if record.fingerprint != fingerprint {
+            return Ok(CreateReservation::Conflict {
+                sandbox_id: record.sandbox_id,
+                reason: format!(
+                    "create key {key} is journaled for sandbox {} with a different request",
+                    record.sandbox_id
+                ),
+            });
+        }
+
+        Ok(match record.phase {
+            CreatePhase::Reserved => CreateReservation::Reserved {
+                sandbox_id: record.sandbox_id,
+            },
+            CreatePhase::Launching => CreateReservation::Launching {
+                sandbox_id: record.sandbox_id,
+            },
+            CreatePhase::Ready => CreateReservation::Ready {
+                sandbox_id: record.sandbox_id,
+            },
+            CreatePhase::Failed { message } => CreateReservation::Failed {
+                sandbox_id: record.sandbox_id,
+                message,
+            },
+        })
+    }
+
+    async fn mark_create_launching(&self, key: &str) -> PersistenceResult<()> {
+        let _guard = self.create_lock.lock().await;
+        let mut record = self.create_record_or_error(key).await?;
+        if !matches!(
+            &record.phase,
+            CreatePhase::Reserved | CreatePhase::Launching
+        ) {
+            return Err(SandboxPersistenceError::InvalidRecord {
+                reason: format!("create key {key} is already {}", record.phase),
+                source: None,
+            });
+        }
+        record.phase = CreatePhase::Launching;
+        self.put_create_record(&record).await
+    }
+
+    async fn finish_create(&self, key: &str, phase: CreatePhase) -> PersistenceResult<()> {
+        let _guard = self.create_lock.lock().await;
+        let mut record = self.create_record_or_error(key).await?;
+        record.phase = phase;
+        self.put_create_record(&record).await
     }
 }
 
@@ -867,6 +1011,108 @@ mod tests {
         assert!(loaded.is_empty());
         assert!(!has_record(&persister, &sandbox_id).await?);
         assert!(!persister.sandbox_artifact_root(&sandbox_id).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_record_round_trips_reserved_launching_ready() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+
+        let CreateReservation::Reserved { sandbox_id } = persister
+            .reserve_create("create-1", "fingerprint-a")
+            .await?
+        else {
+            panic!("fresh key should reserve");
+        };
+        let record = persister
+            .get_create_record("create-1")
+            .await?
+            .expect("create record should be journaled before any launch");
+        assert_eq!(record.version, CREATE_RECORD_VERSION);
+        assert_eq!(record.key, "create-1");
+        assert_eq!(record.fingerprint, "fingerprint-a");
+        assert_eq!(record.sandbox_id, sandbox_id);
+        assert_eq!(record.phase, CreatePhase::Reserved);
+        // Journal entries must not be mistaken for paused sandbox records.
+        assert!(persister
+            .load_all(&MockBackendFactory::new())
+            .await?
+            .is_empty());
+
+        persister.mark_create_launching("create-1").await?;
+        assert_eq!(
+            persister
+                .get_create_record("create-1")
+                .await?
+                .expect("create record")
+                .phase,
+            CreatePhase::Launching
+        );
+
+        persister
+            .finish_create("create-1", CreatePhase::Ready)
+            .await?;
+        let record = persister
+            .get_create_record("create-1")
+            .await?
+            .expect("create record");
+        assert_eq!(record.phase, CreatePhase::Ready);
+        // Replays never change the recorded sandbox ID.
+        assert_eq!(record.sandbox_id, sandbox_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ready_create_record_replays_as_ready() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let CreateReservation::Reserved { sandbox_id } = persister
+            .reserve_create("create-2", "fingerprint-b")
+            .await?
+        else {
+            panic!("fresh key should reserve");
+        };
+        persister.mark_create_launching("create-2").await?;
+        persister
+            .finish_create("create-2", CreatePhase::Ready)
+            .await?;
+
+        assert_eq!(
+            persister
+                .reserve_create("create-2", "fingerprint-b")
+                .await?,
+            CreateReservation::Ready { sandbox_id }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn different_fingerprint_conflicts_without_side_effects() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let CreateReservation::Reserved { sandbox_id } = persister
+            .reserve_create("create-3", "fingerprint-c")
+            .await?
+        else {
+            panic!("fresh key should reserve");
+        };
+
+        let reservation = persister
+            .reserve_create("create-3", "fingerprint-d")
+            .await?;
+        assert!(matches!(
+            &reservation,
+            CreateReservation::Conflict { sandbox_id: conflict_id, .. } if *conflict_id == sandbox_id
+        ));
+
+        let record = persister
+            .get_create_record("create-3")
+            .await?
+            .expect("create record");
+        assert_eq!(record.fingerprint, "fingerprint-c");
+        assert_eq!(record.sandbox_id, sandbox_id);
+        assert_eq!(record.phase, CreatePhase::Reserved);
         Ok(())
     }
 }

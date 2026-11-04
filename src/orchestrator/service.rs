@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -6,6 +6,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
+use serde::Serialize;
 use tokio::sync::{broadcast, oneshot, watch, Mutex, OnceCell, RwLock};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, trace, warn};
@@ -22,14 +23,17 @@ use crate::sandbox::{
     SandboxRuntimeInfo,
 };
 use crate::snapshot::SnapshotRuntimeVersions;
-use crate::types::{bytes_to_mib_ceil, SandboxId, SandboxResources};
+use crate::types::{bytes_to_mib_ceil, ImageConfigs, SandboxId, SandboxResources};
 use crate::volume::VolumeManager;
 
 use super::launch_plan::{CreateLaunchSource, LaunchPlan};
 use super::metrics::{
     aggregate_resource_metrics, OrchestratorCounters, OrchestratorMetrics, SandboxContribution,
 };
-use super::persistence::{DisabledSandboxPersister, FileBackedSandboxPersister, SandboxPersister};
+use super::persistence::{
+    CreatePhase, CreateReservation, DisabledSandboxPersister, FileBackedSandboxPersister,
+    SandboxPersister,
+};
 use super::proxy::{ProxyLookupResult, ProxyRoute, ProxyRouteTable, ProxyTarget};
 use super::store::*;
 use super::types::{
@@ -597,6 +601,72 @@ where
     /// usable without additional polling.
     pub async fn create_sandbox(
         self: &Arc<Self>,
+        mut request: CreateSandboxRequest,
+    ) -> Result<SandboxMetadata> {
+        // Callers without a create identity get no deduplication.
+        request.request_key = None;
+        self.create_sandbox_untracked(request).await
+    }
+
+    /// Creates a sandbox with deduplication on the caller's request key.
+    ///
+    /// When [`CreateSandboxRequest::request_key`] is set, a durable journal
+    /// entry is written before any VM work starts. Replaying the same key with
+    /// the same request returns the sandbox created by the first attempt;
+    /// replaying it with a different request is rejected. Without a key this is
+    /// exactly [`Self::create_sandbox`].
+    pub async fn create_sandbox_idempotent(
+        self: &Arc<Self>,
+        request: CreateSandboxRequest,
+    ) -> Result<SandboxMetadata> {
+        let Some(request_key) = request.request_key.clone() else {
+            return self.create_sandbox_untracked(request).await;
+        };
+        let fingerprint = create_request_fingerprint(&request)?;
+
+        match self
+            .persister
+            .reserve_create(&request_key, &fingerprint)
+            .await?
+        {
+            CreateReservation::Reserved { sandbox_id } => {
+                let this = Arc::clone(self);
+                self.run_cancellation_safe("create", sandbox_id, async move {
+                    this.create_reserved_sandbox(sandbox_id, request, request_key)
+                        .await
+                })
+                .await
+            }
+            CreateReservation::Launching { sandbox_id } => Err(create_conflict(
+                sandbox_id,
+                format!("create request {request_key} is already launching"),
+            )),
+            CreateReservation::Ready { sandbox_id } => {
+                self.store.get(&sandbox_id).await?.ok_or_else(|| {
+                    create_conflict(
+                        sandbox_id,
+                        format!(
+                            "create request {request_key} is journaled ready but the sandbox record is gone"
+                        ),
+                    )
+                })
+            }
+            CreateReservation::Failed {
+                sandbox_id,
+                message,
+            } => Err(create_conflict(
+                sandbox_id,
+                format!("create request {request_key} already failed: {message}"),
+            )),
+            CreateReservation::Conflict {
+                sandbox_id,
+                reason,
+            } => Err(create_conflict(sandbox_id, reason)),
+        }
+    }
+
+    async fn create_sandbox_untracked(
+        self: &Arc<Self>,
         request: CreateSandboxRequest,
     ) -> Result<SandboxMetadata> {
         let sandbox_id = SandboxId::new();
@@ -605,6 +675,41 @@ where
             this.create_sandbox_inner(sandbox_id, request, false).await
         })
         .await
+    }
+
+    /// Launches a sandbox under an ID already reserved in the create journal,
+    /// then records the terminal phase. Runs inside a cancellation-safe task so
+    /// a failure is journaled even when the caller stops waiting.
+    async fn create_reserved_sandbox(
+        self: Arc<Self>,
+        sandbox_id: SandboxId,
+        request: CreateSandboxRequest,
+        request_key: String,
+    ) -> Result<SandboxMetadata> {
+        self.persister.mark_create_launching(&request_key).await?;
+        let result = Arc::clone(&self)
+            .create_sandbox_inner(sandbox_id, request, false)
+            .await;
+        let phase = match &result {
+            Ok(_) => CreatePhase::Ready,
+            // The launch was refused before any VM work; release the claim so a
+            // retry can proceed instead of being stuck on a failed create.
+            Err(OrchestratorError::ShuttingDown) => CreatePhase::Reserved,
+            Err(err) => CreatePhase::Failed {
+                message: err.to_string(),
+            },
+        };
+        if let Err(err) = self.persister.finish_create(&request_key, phase).await {
+            // Leaving the record in `Launching` makes replays fail closed
+            // instead of launching a second VM for the same key.
+            warn!(
+                sandbox_id = %sandbox_id,
+                request_key = %request_key,
+                %err,
+                "failed to record terminal create phase"
+            );
+        }
+        result
     }
 
     pub(crate) async fn create_template_builder(
@@ -648,6 +753,8 @@ where
             volume_mounts,
             extra_drives: launch_extra_drives,
             captured_extra_drives,
+            // Deduplication is handled before launch.
+            request_key: _,
         } = request;
         let envd_access_token = secure.then(|| self.access_tokens.generate(sandbox_id));
         info!(timeout = ?timeout, "creating sandbox");
@@ -2189,6 +2296,7 @@ where
         .ok_or_else(|| OrchestratorError::SandboxOperationConflict {
             sandbox_id,
             operation: SandboxOperation::UpdateNetwork,
+            detail: "sandbox is busy with another operation".to_string(),
         })?;
 
         let runtime_policy = network_policy.runtime_policy();
@@ -2261,6 +2369,7 @@ where
         .ok_or_else(|| OrchestratorError::SandboxOperationConflict {
             sandbox_id,
             operation: SandboxOperation::PatchCustomExtensionParams,
+            detail: "sandbox is busy with another operation".to_string(),
         })?;
 
         // Invoke the extension's patch-params hook here (the backend only
@@ -3322,6 +3431,135 @@ where
 
     pub(crate) async fn remove_proxy_route_for_test(&self, sandbox_id: &SandboxId) {
         let _ = self.proxy_routes.write().await.remove(sandbox_id);
+    }
+}
+
+/// Machines a create request would produce. Compared as a stable JSON string
+/// to decide whether a journaled create key belongs to the same request.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateRequestFingerprint<'a> {
+    source: CreateSourceFingerprint<'a>,
+    timeout_millis: Option<u64>,
+    network_policy: &'a SandboxNetworkPolicy,
+    env_vars: BTreeMap<&'a str, &'a str>,
+    volume_mounts: BTreeMap<&'a str, &'a str>,
+    secure: bool,
+    auto_resume: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+enum CreateSourceFingerprint<'a> {
+    Snapshot {
+        snapshot_id: &'a crate::snapshot::SnapshotId,
+        virtualization_mode: crate::virtualization::VirtualizationMode,
+        resources: &'a SandboxResources,
+    },
+    Image {
+        image_ref: &'a str,
+        overlaybd_config_path: &'a std::path::Path,
+        context: ContextFingerprint<'a>,
+        resources: &'a SandboxResources,
+        extra_drives: &'a [crate::sandbox::ExtraDrive],
+        extra_boot_args: Option<&'a str>,
+        image_configs: &'a ImageConfigs,
+    },
+}
+
+/// Order-stable projection of [`crate::snapshot::CommandContext`], whose maps
+/// iterate in random order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextFingerprint<'a> {
+    env_vars: BTreeMap<&'a str, &'a str>,
+    workdir: &'a str,
+    user: Option<&'a str>,
+    exposed_ports: &'a [String],
+    entrypoint: Option<&'a [String]>,
+    cmd: Option<&'a [String]>,
+    volumes: &'a [String],
+    labels: BTreeMap<&'a str, &'a str>,
+}
+
+fn context_fingerprint(context: &crate::snapshot::CommandContext) -> ContextFingerprint<'_> {
+    ContextFingerprint {
+        env_vars: ordered_env(&context.env_vars),
+        workdir: context.workdir.as_str(),
+        user: context.user.as_deref(),
+        exposed_ports: &context.exposed_ports,
+        entrypoint: context.entrypoint.as_deref(),
+        cmd: context.cmd.as_deref(),
+        volumes: &context.volumes,
+        labels: ordered_env(&context.labels),
+    }
+}
+
+/// Fingerprints the create request fields that shape the resulting machine.
+///
+/// Maps are converted to ordered ones before serialization so the fingerprint
+/// is stable across processes; `Debug` output is never used.
+fn create_request_fingerprint(request: &CreateSandboxRequest) -> Result<String> {
+    let source_resources = match &request.source {
+        SandboxLaunchSource::Snapshot(snapshot) => *snapshot.resources(),
+        SandboxLaunchSource::Image { resources, .. } => {
+            resources.unwrap_or_else(default_fresh_sandbox_resources)
+        }
+    };
+    let source = match &request.source {
+        SandboxLaunchSource::Snapshot(snapshot) => CreateSourceFingerprint::Snapshot {
+            snapshot_id: &snapshot.record().id,
+            virtualization_mode: snapshot.committed().virtualization_mode,
+            resources: &source_resources,
+        },
+        SandboxLaunchSource::Image {
+            image_ref,
+            overlaybd_config_path,
+            context,
+            extra_drives,
+            extra_boot_args,
+            image_configs,
+            resources: _,
+        } => CreateSourceFingerprint::Image {
+            image_ref: image_ref.as_str(),
+            overlaybd_config_path: overlaybd_config_path.as_path(),
+            context: context_fingerprint(context),
+            resources: &source_resources,
+            extra_drives: extra_drives.as_slice(),
+            extra_boot_args: extra_boot_args.as_deref(),
+            image_configs: &**image_configs,
+        },
+    };
+    let fingerprint = CreateRequestFingerprint {
+        source,
+        timeout_millis: request.timeout.map(|timeout| timeout.as_millis() as u64),
+        network_policy: &request.network_policy,
+        env_vars: request
+            .env_vars
+            .as_ref()
+            .map(ordered_env)
+            .unwrap_or_default(),
+        volume_mounts: ordered_env(&request.volume_mounts),
+        secure: request.secure,
+        auto_resume: request.auto_resume,
+    };
+
+    serde_json::to_string(&fingerprint).map_err(|error| {
+        OrchestratorError::InternalError(format!("serialize create request fingerprint: {error}"))
+    })
+}
+
+fn ordered_env(map: &std::collections::HashMap<String, String>) -> BTreeMap<&str, &str> {
+    map.iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect()
+}
+
+fn create_conflict(sandbox_id: SandboxId, detail: String) -> OrchestratorError {
+    OrchestratorError::SandboxOperationConflict {
+        sandbox_id,
+        operation: SandboxOperation::Start,
+        detail,
     }
 }
 
