@@ -1,0 +1,521 @@
+# Rebaking the GitHub x86_64 golden on cpane
+
+Operator runbook for `scripts/bake-github-x86-golden.sh` on the cpane
+self-hosted AgentENV node. The script itself, its checks, and its provenance are
+described in [GitHub Ubuntu x86_64 golden bake](./github-x86-golden-bake.md);
+this page is the concrete cpane tooling, invocation, cost, hazards,
+verification contract, current candidates, and the lifecycle of a golden. A bake
+never activates a pool, never restarts `aenv`, and never overwrites an alias.
+
+**The repository is the canonical home of the operator tooling.** The copies in
+the operator's home directory on cpane are deploys, not sources; nothing that
+matters may live only on that host, and nothing at all may live in `/tmp`.
+
+## Preconditions
+
+The bake must be able to read `/var/lib/aenv` (mode `0750 aenv:aenv`, which
+holds the guest kernel and the repository config) and `/dev/kvm`, so it
+normally runs as root. `~/` paths in this page are relative to the **operator's**
+home directory on cpane; `sudo -i` makes `$HOME` `/root`, so a root shell must
+point the wrapper at the operator's trees with the overrides below instead of
+relying on `~`.
+
+The bake needs:
+
+- pinned guest kernel `/var/lib/aenv/deps/kernel/6.18.0-preloop2/vmlinux.bin`
+  with `modules.builtin`/`modules.builtin.modinfo` beside it. The current
+  wrapper uses the built-in-metadata mode (`--modules-metadata-dir`, no
+  `--modules-dir`), and `--expected-kernel 6.18.0-preloop2` must equal both the
+  kernel image directory name and the guest's `uname -r`;
+- Firecracker `/var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker`;
+- regctl and the AgentENV repository config that selects the authenticated
+  Cloudflare R2 OSS backend (`/var/lib/aenv/config/config.toml`);
+- a Preloop checkout at a reviewed commit: `preloop` CLI, `official-image.toml`,
+  and a Linux `preloop-runner` bundle (the released asset, see below);
+- the host probes, built from the checked-in sources and kept in
+  `~/aenv-bake/bin`: `nested-kvm-probe` (static KVM ioctl probe) and
+  `bpfprobe` (static eBPF probe). The current wrapper passes
+  `--allow-non-dogfood`, so the ublk ABI probe is not required and the candidate
+  is declared as one that never hosts nested AgentENV.
+
+### The runner bundle must be the released asset
+
+Use the `preloop-runner` asset published with the Preloop release that matches
+the CLI (for example v0.34.4). It is built with `cargo zigbuild` and requires at
+most GLIBC 2.28, so it runs from 22.04 to 26.04. A plain `cargo build` on cpane
+(Ubuntu 26.04, glibc 2.43) links GLIBC 2.39 and cannot run in a 22.04 guest
+(2.35); the symptom before the bake had a preflight was
+`restored clone runner validation failed` after a full candidate build. The
+script now reads the bundle's highest `GLIBC_2.<minor>` symbol, compares it with
+the series (22.04 → 2.35, 24.04 → 2.39, 26.04 → 2.41) and fails before any guest
+starts, naming both numbers. Verify the sha256 published beside the release asset
+after copying it to cpane.
+
+## Persistent operator tooling (deploy by scp)
+
+Everything lives under the operator's home directory on cpane, outside `/tmp`:
+
+| Path on cpane | What it is |
+|---|---|
+| `~/aenv-bake/bake-github-x86-golden.sh` | deployed `scripts/bake-github-x86-golden.sh` |
+| `~/aenv-bake/bin/regctl` | regctl v0.11.5, used for OCI manifest/config provenance |
+| `~/aenv-bake/bin/nested-kvm-probe` | static KVM ioctl probe |
+| `~/aenv-bake/bin/bpfprobe` | static eBPF probe (`kernel/bpfprobe.c`) |
+| `~/aenv-bake/runner-0.34.4/preloop-runner` | released runner bundle |
+| `~/bake-series.sh` | deployed `scripts/bake-cpane/bake-series.sh` |
+| `~/guest-verify.sh` | deployed `scripts/bake-cpane/guest-verify.sh` |
+| `~/aenv-bake-tmp/` | `TMPDIR` for bakes and the single-bake lock |
+| `~/aenv-golden-<series>-provenance.json` | provenance output per series |
+| `~/preloop-build/` | Preloop checkout/build (CLI, `official-image.toml`) |
+
+Deploy after changing a script in the repository:
+
+```bash
+scp scripts/bake-github-x86-golden.sh cpane:~/aenv-bake/
+scp scripts/bake-cpane/bake-series.sh cpane:~/bake-series.sh
+scp scripts/bake-cpane/guest-verify.sh cpane:~/guest-verify.sh
+ssh cpane 'chmod 0755 ~/aenv-bake/bake-github-x86-golden.sh ~/bake-series.sh ~/guest-verify.sh'
+```
+
+This layout exists because the earlier tooling lived in `/tmp`: one reboot wiped
+the patched bake script, regctl, and the KVM probe, and the only copy of the fix
+was gone. Treat `scripts/bake-cpane/` and `scripts/bake-github-x86-golden.sh` as
+the sources of record and the home directory as a cache.
+
+## Disk preflight
+
+cpane has one 936 GB root filesystem shared by the image-cache conversions, the
+thin pool, and docker. One series costs roughly 45–55 GB of converted layers on
+top of the thin pool and docker's own copy, and the host has crashed hard three
+times from exhaustion during conversions.
+
+- Start a conversion only with **≥ 120 GB free** on `/` and keep an external
+  watchdog (it is not part of the bake script) that kills the bake below 35 GB.
+- `docker buildx prune -f` frees the build cache; never `-a` and never
+  `docker system prune`. Removing the local image after it is pushed frees about
+  100 GB.
+- Old candidates inside the family are fair game (`aenv snapshot ls --output
+  json`, `aenv template delete <snapshotID>`), as are paused/running sandboxes
+  from earlier experiments (`aenv ls --output json`, `aenv rm <sandboxID>`);
+  every running sandbox holds its full guest memory.
+- Do not `du` large trees while conversions are running: it turns I/O pressure
+  into a stall.
+- Do not delete the pinned runner-images digest or `managed-layers/*`; there is
+  no reference-counted managed-layer GC.
+
+Before starting, check `df -h /`, `free -g`, and that no other bake is running:
+
+```bash
+pgrep -af bake-github-x86-golden.sh
+```
+
+The wrapper deletes a stale lock before it starts, so the lock file is not a
+concurrency guard — the `pgrep` is. Two bakes on this host share the cache, the
+thin pool, and the uplink, and will starve each other.
+
+The historic "builder disk + 20 GiB" rule (148 GiB free for the 128 GiB builder)
+belongs to the older 128 GiB-storage invocation. The current wrapper captures
+64 GiB of guest storage, so the 120 GB conversion budget above is the number that
+matters.
+
+## Invocation
+
+The wrapper is the current invocation. It pins the kernel, Firecracker,
+regctl/probe paths and the resource tuple, keeps `TMPDIR` and the lock in
+`~/aenv-bake-tmp`, protects the rollback aliases, and passes
+`--allow-non-dogfood`:
+
+```bash
+sudo -i
+export BAKE_HOME=/home/<operator>/aenv-bake \
+       BAKE_TMPDIR=/home/<operator>/aenv-bake-tmp \
+       PRELOOP_BUILD=/home/<operator>/preloop-build
+setsid nohup /home/<operator>/bake-series.sh \
+  24.04 \
+  'ghcr.io/preloopdev/gh-runner-images:ubuntu24-parity-amd64-v20261103p1@sha256:729411ef05995821d19f8df0977c32397726f4a97a9eba0c2eb5aa7ab87872b9' \
+  preloop-x86-github24-parity-618-20261103 \
+  >/home/<operator>/bake-24p1.log 2>&1 &
+```
+
+Keep the log out of `/tmp` as well; it is the only record of a bake that may run
+for hours.
+
+`bake-series.sh SERIES ROOTFS_REF@DIGEST ALIAS [EXTRA_PROTECTED]` accepts
+`22.04`, `24.04`, and `26.04`, derives the alias family
+`preloop-x86-github<series>-`, and writes the provenance to
+`$HOME/aenv-golden-<series>-provenance.json` — for a `sudo -i` run that is
+`/root`, so copy it out or set `HOME` to the operator's. It passes
+`--cpus 4 --memory-mib 8192 --storage-gb 64`; that tuple is captured in the
+snapshot forever. Overrides: `BAKE_HOME`, `BAKE_TMPDIR`, `PRELOOP_BUILD`,
+`BAKE_RUNNER_BUNDLE`.
+
+Every series is baked with `--rootfs-source-ref` set to the official 24.04 amd64
+pin, which the wrapper hardcodes. That flag is the provenance gate that
+authorizes a digest-pinned mirror of the official export; it is not a claim that
+the mirror is a 24.04 image (the 22.04 and 26.04 bakes pass it too, and the
+series is proven by the rootfs manifest's `ubuntu22-*`/`ubuntu26-*` version).
+
+Direct invocation of the underlying script is still supported and is the only
+way to change a pin the wrapper hardcodes; `--help` lists every flag, and every
+flag has an `AENV_GITHUB_X86_*` environment variable. The variables worth
+knowing:
+
+| Variable | Meaning |
+|---|---|
+| `PRELOOP_BIN`, `PRELOOP_AENV_BINARY`, `PRELOOP_RUNNER_BUNDLE`, `PRELOOP_OFFICIAL_IMAGE_TOML` | CLI, `aenv`, runner bundle, and Toml paths for the corresponding flags |
+| `AENV_GITHUB_X86_KERNEL_IMAGE`, `AENV_GITHUB_X86_EXPECTED_KERNEL`, `AENV_FIRECRACKER_BINARY`, `AENV_REGCTL` | guest kernel, expected `uname -r`, Firecracker, regctl |
+| `AENV_GITHUB_X86_REPOSITORY_CONFIG` (or `AENV_CONFIG_PATH`) | AgentENV config proving the OSS/R2 backend |
+| `AENV_GITHUB_X86_ROOTFS_IMAGE`, `AENV_GITHUB_X86_ROOTFS_SOURCE_REF` | digest-pinned runner export and the official pin authorizing it |
+| `AENV_GITHUB_X86_CANDIDATE_ALIAS`, `AENV_GITHUB_X86_GOLDEN_FAMILY_PREFIX`, `AENV_GITHUB_X86_PROTECTED_ALIASES` | new inactive alias, retention family, extra protected aliases |
+| `AENV_GITHUB_X86_CPUS`, `AENV_GITHUB_X86_MEMORY_MIB`, `AENV_GITHUB_X86_STORAGE_GB` | captured resource tuple |
+| `AENV_GITHUB_X86_MODULES_DIR`, `AENV_GITHUB_X86_MODULES_METADATA_DIR`, `AENV_GITHUB_X86_ALLOW_NON_DOGFOOD` | full module tree, built-in metadata directory, skip the nested-AgentENV gate |
+| `AENV_GITHUB_X86_PROVENANCE_OUTPUT`, `AENV_GITHUB_X86_LOCK_FILE` | provenance JSON, single-bake lock (default `${TMPDIR:-/tmp}/agentenv-github-x86-golden.lock`) |
+| `AENV_URL`, `AENV_API_KEY` | temporary `0600` aenv credentials; otherwise the existing `aenv auth` credentials are used |
+
+`PRELOOP_VM_BACKEND`, `PRELOOP_REQUIRE_BASE_DIGEST`, `PRELOOP_RUNNER_BASE_IMAGE`,
+`PRELOOP_GOLDEN_NAME_PREFIX`, and `PRELOOP_RUNNER_{CPUS,MEMORY_MIB,STORAGE_GB}`
+are set by the script for `build-golden`; do not set them yourself.
+
+## Expected cost
+
+Measured on cpane for the `6.18.0-preloop2` candidates:
+
+- The alias is named before `build-golden`, and the candidate snapshot appears
+  11–13 minutes later; the restored validation clone starts about 3 minutes
+  after that. Plan **30 minutes for a warm bake**, and reserve an hour for a cold
+  image cache. The dispatch workflow allows 180 minutes.
+- **Publish is upload-bound.** cpane's uplink is about 40 Mbit/s, so a cold
+  series takes **65–75 minutes** to upload even when all 20 image layers are
+  conversion-cache hits (the layers are 2–4 GB each). A config-only patch that
+  reuses 20 cache hits converts one new layer and still spends that hour
+  publishing.
+- The whole operation therefore costs about two hours of wall clock per series
+  from a cold cache, and most of it is not CPU.
+
+## Image-cache GC deletes in-flight conversions
+
+The scheduled image-cache maintenance pass reaps converted layers that no
+config, operation hold, or live sandbox references. A template build's converted
+layers look exactly like that until the build publishes, so a pass that lands
+inside the convert → publish window deletes the build's own working set. The
+build then fails at `canonicalize managed layer '<…>/overlaybd.commit'` (the file
+is gone), and the conversion index is reclaimed too:
+
+```
+2026-11-02 22:34:45 image cache reclaimed stale conversion indexes stale_indexes=19
+2026-11-02 22:34:45 image cache maintenance pass complete reclaimed=19 freed_bytes=41794733056
+2026-11-02 22:36:29 template build failed: … canonicalize managed layer … No such file or directory
+```
+
+This is [issue #48](https://github.com/preloopdev/AgentENV-private/issues/48);
+the fix direction is to hold the build's converted commits for the build's
+lifetime. Until it lands, disable the pass around conversions:
+
+```ini
+# /var/lib/aenv/config/config.toml
+[image.cache.gc]
+enabled = false
+```
+
+```bash
+systemctl restart aenv.service
+journalctl -u aenv.service -n 300 --no-pager | grep -F 'maintenance pass complete'
+# run conversions, bakes, and publishes
+```
+
+Restarting is not optional: `start_local_image_maintenance_task` reads the
+config at startup, so a running process keeps the previous value (observed:
+config said `enabled = false` and passes kept running). Confirm no
+`maintenance pass complete` line appears after the restart — the pass runs every
+1800 s, at about `:04:44` and `:34:44` past the hour on cpane. When the work is
+done, re-enable the pass, restart, and let one pass run only while nothing is
+converting.
+
+Deleting prefetch templates and then letting a pass run has the same effect on a
+later bake: it reaps converted layers that bake could have reused, which cost a
+60-minute reconversion once.
+
+## Verification
+
+`guest-verify.sh` is the verification contract for a baked candidate. Start a
+throwaway sandbox from the alias and push the script through the AgentENV API
+(the guests have sshd masked, so use `aenv upload`/`aenv exec`, not scp):
+
+```bash
+aenv start preloop-x86-github24-parity-618-20261103
+aenv upload <sandbox> ~/guest-verify.sh /tmp/guest-verify.sh
+aenv exec <sandbox> -- sudo sh /tmp/guest-verify.sh | tee ~/guest-verify-24p1.log
+```
+
+It prints one `CHECK <name> PASS|FAIL|WARN - <detail>` line per check and ends
+with `VERIFY_RESULT fails=N warns=M`; the exit status is nonzero when any check
+failed. A candidate is only promotable with `fails=0`.
+
+Accepted warnings — everything else is a finding:
+
+| Warning | Why it is benign today |
+|---|---|
+| `identity.ssh-host-keys` | host keys are older than boot; the bake now masks `ssh.service`/`ssh.socket`, so this clears on the next bake |
+| `identity.listeners-agent` | the guest agent listens on `:49983` |
+| `docker.cgroup-delegation` | cgroup controllers are visible inside containers |
+| `runner.toolcache-python` | the toolcache python3 probe finds no runnable interpreter |
+| `system.nofile` | `ulimit -n` is 1024 |
+| `absence.users` | the image ships an extra login user `ubuntu` |
+
+Current baseline: `fails=0` and `warns=5` on 22.04, `warns=6` on 24.04 and
+26.04.
+
+### eBPF
+
+`kernel/bpfprobe.c` (the static observer added on the `test/kernel-ebpf-smoke`
+branch, PR #47) is the eBPF check: it loads a program and reads the map back. It
+was verified on all three current candidates. Use the static build; the prebuilt
+observer runs on 22.04 even though it carries weak `GLIBC_2.39` symbol
+references.
+
+## Current goldens
+
+The three candidates recorded on 2026-11-04 (the aliases carry the 20261103
+stamp) were baked with kernel `6.18.0-preloop2`, Firecracker 1.16.1-preloop1, and
+the released runner. All three are **inactive candidates**: production is not
+switched, and nothing in Preloop references these alias families.
+
+| Series | Snapshot | Candidate alias | Image |
+|---|---|---|---|
+| 22.04 | `01a1a5c0-49c8-7e31-b393-3554c3063449` | `preloop-x86-github22-parity-618-20261103` | `ghcr.io/preloopdev/gh-runner-images:ubuntu22-parity-amd64-v20261103p1@sha256:5a3ceaf620fccc6cd606d2c732905749fe37e195e650750e8bd9fcbfb25b4455` |
+| 24.04 | `01a19f47-2a8d-7dc1-b6e7-c72ebe3cca36` | `preloop-x86-github24-parity-618-20261103` | `ghcr.io/preloopdev/gh-runner-images:ubuntu24-parity-amd64-v20261103p1@sha256:729411ef05995821d19f8df0977c32397726f4a97a9eba0c2eb5aa7ab87872b9` |
+| 26.04 | `01a1a0e6-2764-7313-9a81-d6cf2a9ac732` | `preloop-x86-github26-parity-618-20261103` | `ghcr.io/preloopdev/gh-runner-images:ubuntu26-parity-amd64-v20261103p1@sha256:1f2a24deb526a6695a39c4f231b9d9718cf07c93e81aab0e9c5ba80fc15f7c70` |
+
+| Series | Verify | R2 | eBPF |
+|---|---|---|---|
+| 22.04 | fails=0 warns=5 | all referenced managed layers present (27/27) | pass |
+| 24.04 | fails=0 warns=6 | all referenced managed layers present (26/26) | pass |
+| 26.04 | fails=0 warns=6 | all referenced managed layers present (27/27) | pass |
+
+The 22.04 image has 21 layers: the 20-layer base (`sha256:5740691b…`) plus the
+udev layer, which 22.04 alone needed because its base did not install udev
+transitively. Snapshots are published to the `preloop-aenv-overlaybd-snapshots`
+R2 bucket: alias, record, artifacts, and every referenced managed-layer digest. A
+bake emits no SBOM and no package list.
+
+## Guest DNS: who writes `/etc/resolv.conf`
+
+AgentENV never writes the file itself. At **cold boot only** the guest kernel
+runs IP autoconfiguration from the Firecracker boot argument built by
+`Slot::build_ip_boot_arg()` (`src/sandbox/network/slot.rs:435-453`, called from
+`src/sandbox/firecracker/sandbox.rs:1745-1758`), whose 8th field is the DNS
+server chosen on the host by `resolve_guest_dns_server()`
+(`src/sandbox/network/slot.rs:935-947`: `/run/systemd/resolve/resolv.conf`,
+else `/etc/resolv.conf`, skipping loopback/unspecified, else `8.8.8.8`).
+`start_resume` passes no boot arguments at all
+(`src/sandbox/firecracker/sandbox.rs:1816-1830`: the VM state "is part of
+vm_state.bin and is restored automatically by Firecracker"), so a sandbox
+restored from a snapshot never re-runs that code.
+
+Measured on a raw `aenv start <golden alias>` (2026-10-18):
+
+- `/etc/resolv.conf` is a plain `0644 root:root` file of 23 bytes containing
+  `nameserver 75.75.75.75`, mtime `2026-10-17 05:25:46 UTC` — the bake's cold
+  boot, hours before the sandbox started; `systemctl` reports the guest as still
+  inside that boot (`journalctl --list-boots`: first entry 2026-10-17 05:26:01,
+  last entry now, and the boot id equals `kernel/random/boot_id`), and no file on
+  the rootfs has been written since the restore.
+- `dmesg` shows the same boot configuring it: `IP-Config: Complete:` …
+  `nameserver0=75.75.75.75` at `[ 0.602108]`, with `CONFIG_IP_PNP=y` in
+  `/proc/config.gz`; the boot argument is
+  `ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off:75.75.75.75`.
+- `systemd-resolved` is active and enabled but in `resolv.conf mode: foreign`, so
+  it does not own the file; its stub is `/run/systemd/resolve/stub-resolv.conf`
+  (`nameserver 127.0.0.53`).
+
+Consequences for the container resolver (`docker network create` + `docker run`
+on the same sandbox, `alpine:3.20`):
+
+| Guest `/etc/resolv.conf` | Container `/etc/resolv.conf` | `/etc/hosts`-only name | `github.com` (guest and container) |
+|---|---|---|---|
+| static file, `75.75.75.75` (today) | `nameserver 127.0.0.11`, `ExtServers: [host(75.75.75.75)]` | **NXDOMAIN** | resolves |
+| static file (default bridge) | `nameserver 75.75.75.75` (host copy) | **NXDOMAIN** | resolves |
+| `--dns 127.0.0.53` | `ExtServers: [127.0.0.53]`, `Overrides: [nameservers]` | NXDOMAIN | **fails too** |
+| stub first, non-loopback second | `ExtServers: [host(127.0.0.53) host(75.75.75.75)]` | **resolves** | resolves |
+| `127.0.0.53` only (file or stub symlink) | `ExtServers: [host(127.0.0.53)]` | resolves | **fails in the whole guest** |
+
+The last row is the trap: on AgentENV `eth0` has no DHCP or systemd-networkd
+provider (`resolvectl status` reports every link with `Current Scopes: none`), so
+`systemd-resolved` takes its upstream servers from this file and nowhere else.
+Replace the file with one that names only `127.0.0.53` and resolved drops the
+loopback address as itself: `resolvectl dns` prints `Global:` with no addresses,
+`dig @127.0.0.53 github.com` is empty while `dig @75.75.75.75 github.com` answers,
+and `curl https://github.com` fails with "Could not resolve host" — while
+`/etc/hosts` names still answer, so a hosts-only probe hides the breakage. A
+symlink to `/run/systemd/resolve/stub-resolv.conf` has the same flaw here (it
+works on hosted runners only because networkd feeds resolved its upstreams
+there); it survives a `systemd-resolved` restart but still leaves resolved with
+no upstream.
+
+So the contract must keep a **non-loopback nameserver after** the stub:
+
+```
+nameserver 127.0.0.53      # what containers see, and what resolves /etc/hosts
+nameserver 75.75.75.75     # resolved's upstream; must be the value from the boot-time ip= file
+options edns0 trust-ad
+```
+
+measured to give container `ExtServers: [host(127.0.0.53) host(75.75.75.75)]`,
+resolving both `/etc/hosts`-only names and external names, and to survive a
+`systemd-resolved` restart (`resolvectl dns` → `Global: 75.75.75.75`). Pinning
+`DNS=` in `/etc/systemd/resolved.conf.d/*.conf` (plus the stub listener) is the
+equivalent alternative. **No docker restart is required**: a container created
+after the file changed, with `dockerd` running since the bake, already reports
+the new `ExtServers` (`Overrides: []`). Pinning the daemon instead (`dns` in
+`/etc/docker/daemon.json`, or `--dns`) overrides the host-file path and breaks
+every container lookup, because a loopback upstream is unreachable from the
+container network namespace.
+
+The bake records the resolver shape, whether resolved still has an upstream, the
+ping mechanism, the `/etc/hosts` leak, and the docker storage/cgroup/dns shape in
+`validation.parityReservoir` and warns instead of failing, because the fix lands
+in Preloop's per-machine bootstrap rather than in this image.
+
+## Golden lifecycle: patching and adding a series
+
+### What a snapshot is, and why nothing is patched in place
+
+A golden is a committed AgentENV snapshot: the memory image and the disk of a
+booted VM, captured while systemd had settled. `aenv start <alias>` restores
+that memory and disk; nothing re-runs boot, so the snapshot keeps its kernel,
+Firecracker ABI, device layout, and guest state forever. It is not patchable in
+place — there is no code path that edits a memory or layer image of a captured
+VM, and a changed kernel or Firecracker would invalidate the restored state.
+
+Every change therefore follows the same path:
+
+```
+change the input image (or kernel / Firecracker)
+  → new image digest
+  → aenv pull the new digest on the bake host
+  → bake a NEW inactive candidate alias
+  → verify (guest-verify.sh, fails=0)
+  → promote by pointing the consumer at the new alias
+  → old snapshots are removed by the family retention
+     (and the rollback target keeps its protected alias)
+```
+
+Rollback is the reverse step: point the consumer back at the previous alias and
+restart. That is why the bake protects the previous candidate
+(`--protected-aliases`) and why a bake never writes to an existing alias.
+
+### What a change costs
+
+| Change | What rebuilds | Measured cost on cpane |
+|---|---|---|
+| Runner version or runner config tweak | the last layers of the image, then a bake | a warm rebuild of those layers, an upload-bound republish of the changed layers (the layers are 2–4 GB each), and a ~30 min bake |
+| Ubuntu security update (apt) | apt is layer 1 of the parity image, so every layer below it rebuilds | ~1–1.5 h build + all layers reconvert and republish (65–75 min publish) + ~30 min bake |
+| Additive security-patch layer (not implemented) | one extra layer spliced onto the published manifest via the `scripts/patch-image-env.sh` machinery, base layers byte-identical | image grows one layer per patch until a periodic full rebase; no reconversion of existing layers, but a full publish is avoided only for the unchanged layers |
+| Toolset pin bump (`RUNNER_IMAGES_REF` in `docker/Dockerfile.parity`) | every layer from the upstream-installer group down | a cascade from the changed layer: rebuild + reconvert + republish + bake |
+| New series | everything: new base image, new toolset, new series env files, then a cold bake | cold image cache: ~1–1.5 h build + reconversion and upload of every layer (65–75 min) + ~30 min bake |
+| Kernel or Firecracker bump | no image rebuild, but **every golden must be re-baked** because the snapshot keeps the old kernel/ABI | one bake per series (~30 min each, publish-bound) |
+
+A toolset bump is a `gh-runner-images` change (`RUNNER_IMAGES_REF` and the pins
+in `series/<v>/<arch>.env`); a kernel bump is an AgentENV host change
+(`/var/lib/aenv/deps/kernel/<uname>/` plus `--expected-kernel`). Neither is a
+snapshot edit.
+
+### Adding a series
+
+A new Ubuntu series needs work on both sides.
+
+Image side (`gh-runner-images`): an upstream `actions/runner-images` toolset for
+that series, a `series/<version>/amd64.env` and `series/<version>/arm64.env` with
+`BASE_DIGEST`, `TOOLSET`, and the runner/tool pins, the matching
+`RUNNER_IMAGES_REF` build ARG in `docker/Dockerfile.parity`, and for arm64 the
+rewrites in `docker/parity-arm64.sh`. (26.04 currently has no `arm64.env`.)
+
+Bake side (this repository): these places hardcode the series today and must be
+extended together:
+
+- the rootfs manifest guard `ubuntu2[246]*amd64|x86_64` in
+  `scripts/bake-github-x86-golden.sh`;
+- the `SERIES_GLIBC` map (22.04 → 2.35, 24.04 → 2.39, 26.04 → 2.41) that the
+  runner-bundle preflight compares against;
+- the wrapper's `case "$SERIES"` (series → alias family number) and the default
+  alias family prefix `preloop-x86-github24-` in the script;
+- the engine's `PRELOOP_RUNNER_BASE_IMAGE` guard, which matches the family the
+  unit is configured for.
+
+### What is automated and what is not
+
+Do not assume any of the Preloop golden automation reaches these snapshots:
+
+- **The parity image build has no CI.** `gh-runner-images` has `build.yml` and
+  the older dump-based `build-full.yml` (weekly cron, cosign-signed); neither
+  builds the layered parity image, and `scripts/build-parity.sh` is run by hand.
+  A "refreshed" image exists only if someone ran that script and pushed the
+  digest.
+- **The bake is not scheduled.** `.github/workflows/bake-github-x86-golden.yml`
+  is dispatch-only, and on the current base its workflow file fails to parse
+  (`runner` context is used in job-level `env`; fixed for this file in the
+  current bake branch, still present in `kernel-rebuild.yml`).
+  `kernel-rebuild.yml` is dispatch-only too and covers only the 24.04 family.
+- **Nothing rotates these goldens.** Preloop's pool rotation
+  (`golden_rotation_task`) re-resolves an OCI-ref or URL golden source
+  (`PRELOOP_GOLDEN_OCI_REF` / `PRELOOP_GOLDEN_URL`) into packed smolvm
+  artifacts; the `agentenv` backend builds its golden in-guest and honours
+  neither variable. The alias is re-resolved only when the engine is pointed at
+  it.
+- **Preloop's golden scans do not see them.** `golden-security-scan.yml` (SBOM
+  against Ubuntu advisories, `golden_max_age_days = 21` in
+  `official-image.toml`) and `golden-runtime-drift.yml` are dispatch-only and
+  aimed at the smolvm artifacts. The bake emits no SBOM and no package list, so
+  freshness and CVE state of these snapshots are the operator's problem.
+- **Retention is the only automatic part.** The bake enumerates its alias family
+  and deletes older candidates through `aenv template delete`, skipping
+  protected aliases and snapshots referenced by live sandboxes.
+
+## Switch-over (engine side)
+
+The bake leaves the new snapshot inactive. Cut over by pointing the engine at the
+new alias, in `${HOME}/.config/preloop-aenv/engine.env`:
+
+```ini
+PRELOOP_RUNNER_BASE_IMAGE=agentenv-snapshot:<new-alias>
+PRELOOP_RUNNER_MEMORY_MIB=8192
+PRELOOP_RUNNER_STORAGE_GB=64
+```
+
+The two numbers must match the tuple the candidate was baked with (the wrapper
+passes 4 vCPU / 8192 MiB / 64 GiB); a restore ignores later resource requests, so
+a mismatch is only a reporting lie, not a resize.
+
+If `runner.env` carries the old values it is loaded after `engine.env` and wins,
+so update it there too. Then:
+
+```bash
+systemctl --user restart preloop-aenv.service
+systemctl --user status  preloop-aenv.service --no-pager
+```
+
+The unit's `ExecStartPre` refuses to start unless `PRELOOP_RUNNER_BASE_IMAGE`
+matches the alias family the unit is configured for (`preloop-x86-github24-?*`
+for the 24.04 family), so a typo stops the engine instead of silently running on
+AgentENV. The snapshot's resources are immutable: after the cut-over the guest
+always reports the tuple baked into it, and a later `PRELOOP_RUNNER_*` change
+cannot resize it — rebake instead. To roll back, put the previous alias back and
+restart; retention keeps the protected previous candidates, and the pre-change
+environment files are the `engine.env.bak-*` copies beside `engine.env`.
+
+Verify after the cut-over with a real job (`aenv ls` must show the baked
+`cpuCount`/`memoryMB`/`diskSizeMB` for sandboxes started from the alias) and with
+`jq .validation.parityReservoir "$HOME/aenv-golden-<series>-provenance.json"` to
+see which parity items the bake still reported as warnings.
+
+## Known issues
+
+- [Image-cache GC deletes converted layers of an in-flight template build](https://github.com/preloopdev/AgentENV-private/issues/48)
+  — disable `[image.cache.gc]` and restart `aenv.service` around conversions
+  (procedure above).
+- The dispatch-only workflows fail to parse on the current base because
+  `${{ runner.temp }}` is used in job-level `env`; `bake-github-x86-golden.yml`
+  is fixed on the bake branch, `kernel-rebuild.yml` still carries it. They do not
+  gate a bake; run the script by hand.
+- `guest-verify.sh` warns about host keys older than boot on goldens baked
+  before the sshd masks landed; rebake to clear it.

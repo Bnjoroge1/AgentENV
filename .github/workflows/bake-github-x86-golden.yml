@@ -23,6 +23,10 @@ on:
         description: "Installed guest kernel image path on the bake host"
         required: true
         type: string
+      modules_dir:
+        description: "Full /lib/modules/<uname> tree matching kernel_image"
+        required: false
+        type: string
       expected_kernel:
         description: "Exact uname -r expected in restored guests"
         required: true
@@ -65,12 +69,13 @@ jobs:
       AENV_GITHUB_X86_ROOTFS_IMAGE: ${{ inputs.rootfs_image }}
       AENV_GITHUB_X86_ROOTFS_SOURCE_REF: ${{ inputs.rootfs_source_ref }}
       AENV_GITHUB_X86_KERNEL_IMAGE: ${{ inputs.kernel_image }}
+      AENV_GITHUB_X86_MODULES_DIR: ${{ inputs.modules_dir }}
       AENV_GITHUB_X86_EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
       AENV_FIRECRACKER_BINARY: ${{ inputs.firecracker_binary }}
       AENV_REGCTL: ${{ inputs.regctl_binary }}
       AENV_GITHUB_X86_REPOSITORY_CONFIG: ${{ inputs.repository_config }}
       AENV_GITHUB_X86_CANDIDATE_ALIAS: ${{ inputs.candidate_alias }}
-      AENV_GITHUB_X86_PROVENANCE_OUTPUT: ${{ runner.temp }}/agentenv-github-x86.provenance.json
+      AENV_GITHUB_X86_PROVENANCE_OUTPUT: ${{ github.workspace }}/agentenv-github-x86.provenance.json
     steps:
       - name: Check out AgentENV
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -126,6 +131,9 @@ jobs:
             --repository-config "$AENV_GITHUB_X86_REPOSITORY_CONFIG"
             --kvm-probe "$RUNNER_TEMP/nested-kvm-probe"
           )
+          if [[ -n "${AENV_GITHUB_X86_MODULES_DIR:-}" ]]; then
+            args+=(--modules-dir "$AENV_GITHUB_X86_MODULES_DIR")
+          fi
           if [[ -n "${AENV_GITHUB_X86_ROOTFS_IMAGE:-}" ]]; then
             args+=(--rootfs-image "$AENV_GITHUB_X86_ROOTFS_IMAGE")
           fi
@@ -142,6 +150,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agentenv-github-x86-golden-provenance
-          path: ${{ runner.temp }}/agentenv-github-x86.provenance.json
+          path: ${{ github.workspace }}/agentenv-github-x86.provenance.json
           if-no-files-found: warn
           retention-days: 90
