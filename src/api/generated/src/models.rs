@@ -3930,6 +3930,12 @@ pub struct NewColdSandbox {
     #[validate(custom(function = "check_xss_string"))]
     pub image: String,
 
+    /// Optional caller-chosen stable identity for this create operation. Reuse the same value when retrying the same request to get the original sandbox back instead of creating another one. Reusing the value for a different request is rejected as a conflict. When omitted, creates are not deduplicated.
+    #[serde(rename = "requestID")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+
     /// Time to live for the sandbox in seconds.
     #[serde(rename = "timeout")]
     #[validate(range(min = 0u32))]
@@ -4018,6 +4024,7 @@ impl NewColdSandbox {
     pub fn new(image: String) -> NewColdSandbox {
         NewColdSandbox {
             image,
+            request_id: None,
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
@@ -4045,6 +4052,9 @@ impl std::fmt::Display for NewColdSandbox {
         let params: Vec<Option<String>> = vec![
             Some("image".to_string()),
             Some(self.image.to_string()),
+            self.request_id
+                .as_ref()
+                .map(|request_id| ["requestID".to_string(), request_id.to_string()].join(",")),
             self.timeout
                 .as_ref()
                 .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
@@ -4109,6 +4119,7 @@ impl std::str::FromStr for NewColdSandbox {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub image: Vec<String>,
+            pub request_id: Vec<String>,
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
@@ -4148,6 +4159,10 @@ impl std::str::FromStr for NewColdSandbox {
                 match key {
                     #[allow(clippy::redundant_clone)]
                     "image" => intermediate_rep.image.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "requestID" => intermediate_rep.request_id.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
@@ -4241,6 +4256,7 @@ impl std::str::FromStr for NewColdSandbox {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "image missing in NewColdSandbox".to_string())?,
+            request_id: intermediate_rep.request_id.into_iter().next(),
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
@@ -4493,6 +4509,12 @@ pub struct NewSandbox {
     #[validate(custom(function = "check_xss_string"))]
     pub template_id: String,
 
+    /// Optional caller-chosen stable identity for this create operation. Reuse the same value when retrying the same request to get the original sandbox back instead of creating another one. Reusing the value for a different request is rejected as a conflict. When omitted, creates are not deduplicated.
+    #[serde(rename = "requestID")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+
     /// Time to live for the sandbox in seconds.
     #[serde(rename = "timeout")]
     #[validate(range(min = 0u32))]
@@ -4565,6 +4587,7 @@ impl NewSandbox {
     pub fn new(template_id: String) -> NewSandbox {
         NewSandbox {
             template_id,
+            request_id: None,
             timeout: Some(15),
             auto_pause: Some(true),
             auto_resume: None,
@@ -4589,6 +4612,9 @@ impl std::fmt::Display for NewSandbox {
         let params: Vec<Option<String>> = vec![
             Some("templateID".to_string()),
             Some(self.template_id.to_string()),
+            self.request_id
+                .as_ref()
+                .map(|request_id| ["requestID".to_string(), request_id.to_string()].join(",")),
             self.timeout
                 .as_ref()
                 .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
@@ -4645,6 +4671,7 @@ impl std::str::FromStr for NewSandbox {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub template_id: Vec<String>,
+            pub request_id: Vec<String>,
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
@@ -4681,6 +4708,10 @@ impl std::str::FromStr for NewSandbox {
                 match key {
                     #[allow(clippy::redundant_clone)]
                     "templateID" => intermediate_rep.template_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "requestID" => intermediate_rep.request_id.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
@@ -4764,6 +4795,7 @@ impl std::str::FromStr for NewSandbox {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "templateID missing in NewSandbox".to_string())?,
+            request_id: intermediate_rep.request_id.into_iter().next(),
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),
@@ -4833,6 +4865,12 @@ pub struct NewSandboxV2 {
     #[validate(custom(function = "check_xss_string"))]
     pub template_id: String,
 
+    /// Optional caller-chosen stable identity for this create operation. Reuse the same value when retrying the same request to get the original sandbox back instead of creating another one. Reusing the value for a different request is rejected as a conflict. When omitted, creates are not deduplicated.
+    #[serde(rename = "requestID")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+
     /// Time to live for the sandbox in seconds.
     #[serde(rename = "timeout")]
     #[validate(range(min = 1u32))]
@@ -4900,6 +4938,7 @@ impl NewSandboxV2 {
     pub fn new(template_id: String) -> NewSandboxV2 {
         NewSandboxV2 {
             template_id,
+            request_id: None,
             timeout: Some(300),
             auto_pause: Some(true),
             auto_resume: None,
@@ -4923,6 +4962,9 @@ impl std::fmt::Display for NewSandboxV2 {
         let params: Vec<Option<String>> = vec![
             Some("templateID".to_string()),
             Some(self.template_id.to_string()),
+            self.request_id
+                .as_ref()
+                .map(|request_id| ["requestID".to_string(), request_id.to_string()].join(",")),
             self.timeout
                 .as_ref()
                 .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
@@ -4976,6 +5018,7 @@ impl std::str::FromStr for NewSandboxV2 {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub template_id: Vec<String>,
+            pub request_id: Vec<String>,
             pub timeout: Vec<u32>,
             pub auto_pause: Vec<bool>,
             pub auto_resume: Vec<models::SandboxAutoResumeConfig>,
@@ -5011,6 +5054,10 @@ impl std::str::FromStr for NewSandboxV2 {
                 match key {
                     #[allow(clippy::redundant_clone)]
                     "templateID" => intermediate_rep.template_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "requestID" => intermediate_rep.request_id.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
@@ -5090,6 +5137,7 @@ impl std::str::FromStr for NewSandboxV2 {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "templateID missing in NewSandboxV2".to_string())?,
+            request_id: intermediate_rep.request_id.into_iter().next(),
             timeout: intermediate_rep.timeout.into_iter().next(),
             auto_pause: intermediate_rep.auto_pause.into_iter().next(),
             auto_resume: intermediate_rep.auto_resume.into_iter().next(),

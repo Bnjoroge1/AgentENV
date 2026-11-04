@@ -1105,11 +1105,14 @@ impl ApiImpl {
             secure: body.secure == Some(true),
             custom_extension_params: custom_params,
             volume_mounts,
-            request_key: None,
+            request_key: body.request_id.clone(),
         };
 
         match timer
-            .time("create_sandbox", self.orchestrator.create_sandbox(request))
+            .time(
+                "create_sandbox",
+                self.orchestrator.create_sandbox_idempotent(request),
+            )
             .await
         {
             Ok(metadata) => {
@@ -1327,11 +1330,14 @@ impl Sandboxes<()> for ApiImpl {
             secure: body.secure == Some(true),
             custom_extension_params: custom_params,
             volume_mounts,
-            request_key: None,
+            request_key: body.request_id.clone(),
         };
 
         match timer
-            .time("create_sandbox", self.orchestrator.create_sandbox(request))
+            .time(
+                "create_sandbox",
+                self.orchestrator.create_sandbox_idempotent(request),
+            )
             .await
         {
             Ok(metadata) => {
@@ -1578,6 +1584,7 @@ impl Sandboxes<()> for ApiImpl {
         let attached_drives = body.attached_drives.as_deref();
         let body = models::NewSandbox {
             template_id: body.template_id.clone(),
+            request_id: body.request_id.clone(),
             timeout: Some(body.timeout.unwrap_or(300)),
             auto_pause: body.auto_pause,
             auto_resume: body.auto_resume.clone(),

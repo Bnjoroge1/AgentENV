@@ -760,6 +760,14 @@ components:
         templateID:
           type: string
           description: Identifier of the required template
+        requestID:
+          type: string
+          description: >
+            Optional caller-chosen stable identity for this create operation.
+            Reuse the same value when retrying the same request to get the
+            original sandbox back instead of creating another one. Reusing the
+            value for a different request is rejected as a conflict. When
+            omitted, creates are not deduplicated.
         timeout:
           type: integer
           format: int32
