@@ -7,7 +7,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{debug, info, trace, warn};
 
-use super::cache::{local_image_services_from_app_config, CachedImageConfig, SourceImageStore};
+use super::cache::{
+    local_image_services_from_app_config, CachedImageConfig, ImageCacheOperationHold,
+    ImageCacheService, SourceImageStore,
+};
 use super::oci_image::{self, RegistryAuth, ResolvedImage};
 use super::reference::{image_ref_candidates, registry_host_of};
 use super::{
@@ -59,6 +62,7 @@ pub struct ResolvedBlockImage {
 pub struct ImageResolver {
     repository: Option<Arc<dyn crate::repository::Repository>>,
     store: Arc<dyn SourceImageStore>,
+    image_cache: Arc<ImageCacheService>,
     overlaybd_install_root: PathBuf,
     overlaybd_convert_global_config: PathBuf,
     overlaybd_oci_converter_id: String,
@@ -78,10 +82,11 @@ impl std::fmt::Debug for ImageResolver {
 
 impl ImageResolver {
     pub fn new(config: &AppConfig) -> Self {
-        let store = local_image_services_from_app_config(config).source_images;
+        let services = local_image_services_from_app_config(config);
         Self {
             repository: None,
-            store,
+            store: services.source_images,
+            image_cache: services.image_cache,
             overlaybd_install_root: config.deps_path.join("overlaybd"),
             overlaybd_convert_global_config: config.resolved_overlaybd_convert_global_config_path(),
             overlaybd_oci_converter_id: config.resolved_overlaybd_oci_converter_id(),
@@ -100,6 +105,20 @@ impl ImageResolver {
 
     pub fn default_image(&self) -> &str {
         &self.default_image
+    }
+
+    /// Protect every cache-owned commit a build resolved from an OCI image
+    /// needs until it publishes or fails. The build's conversion hold covers
+    /// the window before the source config exists; this hold covers the rest,
+    /// including capacity eviction of that config while the build runs.
+    pub(crate) async fn begin_build_image_hold(
+        &self,
+        build_id: &str,
+        image_config_path: &Path,
+    ) -> Result<ImageCacheOperationHold> {
+        self.image_cache
+            .begin_build_image_hold(build_id, [image_config_path.to_path_buf()])
+            .await
     }
 
     pub(crate) async fn resolve_buildkit(

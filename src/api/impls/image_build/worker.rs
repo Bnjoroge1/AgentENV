@@ -107,6 +107,12 @@ impl ApiImpl {
 
         info!("preparing Dockerfile builder template for the first build");
         let resolved = self.image_resolver.resolve(&builder.builder_image).await?;
+        // Keep the builder image's cache-owned commits alive until this
+        // template build publishes; capacity eviction can unroot them mid-build.
+        let _build_image_hold = self
+            .hold_build_image_commits(&alias, &resolved.overlaybd_config_path)
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", error.message))?;
         let mut image_configs = ImageConfigs::new();
         if let Some(config) = resolved.raw_config {
             image_configs.add(None::<String>, "/", config);

@@ -109,6 +109,25 @@ impl ApiImpl {
         Arc::clone(&self.image_resolver)
     }
 
+    /// Protect every cache-owned commit a build's resolved image config needs
+    /// until the build publishes or fails, so a concurrent image-cache
+    /// maintenance pass cannot reclaim them.
+    async fn hold_build_image_commits(
+        &self,
+        build_id: &str,
+        image_config_path: &std::path::Path,
+    ) -> Result<crate::image::cache::ImageCacheOperationHold, models::Error> {
+        self.image_resolver
+            .begin_build_image_hold(build_id, image_config_path)
+            .await
+            .map_err(|error| {
+                Self::error(
+                    500,
+                    format!("protect in-flight build image commits: {error:#}"),
+                )
+            })
+    }
+
     /// Returns the optional observability service backing node/admin
     /// observability endpoints. This is `None` when the server is configured
     /// with `observability.enabled = false`.

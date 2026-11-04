@@ -453,6 +453,21 @@ impl ImageCacheService {
         })
     }
 
+    /// Protect every cache-owned commit an in-flight build still needs. The
+    /// build's conversion hold covers the window before its source config is
+    /// published; this hold covers the rest, including capacity eviction of
+    /// that config while the build runs. Callers keep the returned hold until
+    /// the build publishes or fails.
+    pub(crate) async fn begin_build_image_hold(
+        self: &Arc<Self>,
+        build_id: &str,
+        image_config_paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<ImageCacheOperationHold> {
+        let mut hold = self.begin_hard_commit_operation(&format!("build-image/{build_id}"))?;
+        hold.hold_config_paths(image_config_paths).await?;
+        Ok(hold)
+    }
+
     /// Lazy resolve-scoped operation hold; materialized on first protected commit.
     fn begin_hard_commit_operation(
         self: &Arc<Self>,
@@ -885,8 +900,26 @@ impl ImageCacheService {
                 let index_path = index_file.path();
                 let stale = match commit_index::CommitIndex::read(&index_path).await {
                     Ok(Some(index)) => {
-                        !commit_index::commit_file(&self.commit_store, &index.commit_digest)
+                        if commit_index::commit_file(&self.commit_store, &index.commit_digest)
                             .exists()
+                        {
+                            false
+                        } else {
+                            // The conversion guard holds a digest before it
+                            // seeds the commit, and a build guard holds
+                            // already-resolved commits. Either way a missing
+                            // commit that is still held belongs to in-flight
+                            // work rather than a dead index.
+                            match HardCommitId::new(&index.commit_digest) {
+                                Ok(digest) => self
+                                    .metadata_store()
+                                    .await?
+                                    .hard_commit_hold_referrers(&digest)
+                                    .await?
+                                    .is_empty(),
+                                Err(_) => true,
+                            }
+                        }
                     }
                     Ok(None) => true,
                     Err(error) => {
@@ -1184,8 +1217,42 @@ pub(crate) struct ImageCacheOperationHold {
 }
 
 impl ImageCacheOperationHold {
-    fn owner(&self) -> &ImageCacheHoldOwner {
+    pub(crate) fn owner(&self) -> &ImageCacheHoldOwner {
         &self.owner
+    }
+
+    /// Extend the hold with every cache-owned commit these image configs
+    /// reference. Configs without cache-owned lowers (repository-backed or
+    /// registry-backed layers) add nothing and leave the hold unmaterialized.
+    ///
+    /// Not cancellation-safe: `materialized` is only set after the awaited
+    /// metadata write returns, so dropping this future mid-write can persist a
+    /// hold that the guard still believes is unmaterialized and therefore never
+    /// releases. The current wiring has no cancellation path that aborts it
+    /// while the server keeps running; a stranded hold is removed by the next
+    /// startup reconcile.
+    pub(crate) async fn hold_config_paths(
+        &mut self,
+        image_config_paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<()> {
+        let refs = self
+            .image_cache
+            .commit_store_hard_commits_from_config_paths(
+                image_config_paths,
+                "parse image-cache hold config",
+            )
+            .await?;
+        let mut changed = false;
+        for digest in refs {
+            changed |= self.digests.insert(digest);
+        }
+        if changed {
+            self.image_cache
+                .create_or_replace_hold(self.owner.clone(), self.digests.clone())
+                .await?;
+            self.materialized = true;
+        }
+        Ok(())
     }
 
     pub(crate) async fn release_best_effort(mut self, reason: &str) {
@@ -2553,5 +2620,320 @@ mod tests {
             .await
             .expect("eviction");
         assert!(!config_path.exists());
+    }
+
+    /// Writes a source config that roots `commit` for the in-flight build
+    /// tests, mirroring what a resolve publishes before the build starts.
+    async fn write_inflight_source_config(
+        service: &Arc<ImageCacheService>,
+        config: &Path,
+        commit: &Path,
+        digest: &str,
+        size: u64,
+    ) {
+        write_image_config(
+            config,
+            "",
+            json!([{
+                "file": commit.display().to_string(),
+                "digest": digest,
+                "size": size
+            }]),
+        );
+        service
+            .record_source_config_refs_from_config_path(config)
+            .await
+            .expect("record source config root");
+    }
+
+    #[tokio::test]
+    async fn build_image_hold_survives_capacity_eviction_until_release() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        let payload = b"inflight-layer";
+        let commit = write_commit_file(&service, "sha256:inflight", payload);
+        service
+            .record_hard_commit_object(
+                "sha256:inflight",
+                Some(commit.clone()),
+                Some(payload.len() as u64),
+                &[],
+            )
+            .await
+            .expect("record in-flight commit");
+        write_test_index(&service, "sha256:src-inflight", "sha256:inflight").await;
+        let index_path = commit_index::index_path(
+            &service.index_dir,
+            "sha256:src-inflight",
+            "test-converter",
+            1,
+            false,
+            None,
+        );
+        let config = service.config_dir.join("inflight-image.json");
+        write_inflight_source_config(
+            &service,
+            &config,
+            &commit,
+            "sha256:inflight",
+            payload.len() as u64,
+        )
+        .await;
+
+        // A template build resolves the image (this layer is a conversion-cache
+        // hit: the commit is already present and the config references it),
+        // then runs long enough for the LRU floor to expire. Without the build
+        // hold the pass evicts the source config and collects the commits the
+        // build still needs.
+        let hold = service
+            .begin_build_image_hold("build-1", [config.clone()])
+            .await
+            .expect("begin build image hold");
+        assert_eq!(
+            service
+                .metadata_store()
+                .await
+                .expect("metadata store")
+                .hard_commit_hold_referrers(
+                    &HardCommitId::new("sha256:inflight").expect("hard commit id")
+                )
+                .await
+                .expect("hold referrers"),
+            vec![hold.owner().clone()]
+        );
+
+        let summary = service
+            .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
+            .await
+            .expect("maintenance pass");
+        assert!(
+            !config.exists(),
+            "capacity eviction should unroot the config"
+        );
+        assert_eq!(summary.collected, 0);
+        assert_eq!(summary.retained, 1);
+        assert!(commit.exists(), "held in-flight commit must survive");
+        assert!(index_path.exists(), "held commit's index must survive");
+
+        // The build finished (or failed): releasing the hold makes the
+        // orphaned commit and its index collectable on the next pass.
+        hold.release_best_effort("build_release").await;
+
+        let summary = service
+            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .await
+            .expect("maintenance pass after release");
+        assert_eq!(summary.collected, 1);
+        assert!(!commit.exists());
+        assert!(!index_path.exists(), "stale index is reclaimed");
+    }
+
+    #[tokio::test]
+    async fn build_conversion_commits_without_source_config_survive_maintenance() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        let mut conversion = service
+            .begin_image_conversion("sha256:manifest-inflight", None)
+            .await
+            .expect("begin conversion");
+        let key = test_conversion_key("sha256:source-inflight", uuid::Uuid::new_v4());
+        let work = temp.path().join("inflight.commit");
+        write_sealed_layer(&work, key.expected_layer_uuid).await;
+        let layer = conversion
+            .store_converted_layer(&key, &work)
+            .await
+            .expect("store converted layer");
+
+        // The source config is only published after the conversion, so the
+        // commits have no config referrer yet.
+        let summary = service
+            .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
+            .await
+            .expect("maintenance pass during conversion");
+        assert_eq!(summary.collected, 0);
+        assert!(layer.path.exists());
+
+        // A build that dies before publishing leaves its conversion hold
+        // behind. A dropped hold releases asynchronously and best-effort, so
+        // drive the deterministic startup reconcile that clears transient
+        // operation holds and then assert on its effect.
+        drop(conversion);
+        service
+            .cleanup_stale_runtime_holds()
+            .await
+            .expect("cleanup stale holds");
+        assert!(
+            service
+                .metadata_store()
+                .await
+                .expect("metadata store")
+                .hard_commit_hold_referrers(
+                    &HardCommitId::new(&layer.digest).expect("hard commit id")
+                )
+                .await
+                .expect("hold referrers")
+                .is_empty(),
+            "startup reconcile must clear the stranded conversion hold"
+        );
+        let summary = service
+            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .await
+            .expect("maintenance pass after the conversion hold is cleared");
+        assert_eq!(summary.collected, 1);
+        assert!(!layer.path.exists());
+    }
+
+    #[tokio::test]
+    async fn two_build_holds_on_the_same_commit_release_independently() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        let payload = b"shared-layer";
+        let commit = write_commit_file(&service, "sha256:shared", payload);
+        service
+            .record_hard_commit_object(
+                "sha256:shared",
+                Some(commit.clone()),
+                Some(payload.len() as u64),
+                &[],
+            )
+            .await
+            .expect("record shared commit");
+        let config = service.config_dir.join("shared-image.json");
+        write_inflight_source_config(
+            &service,
+            &config,
+            &commit,
+            "sha256:shared",
+            payload.len() as u64,
+        )
+        .await;
+
+        let first = service
+            .begin_build_image_hold("build-a", [config.clone()])
+            .await
+            .expect("first build hold");
+        let second = service
+            .begin_build_image_hold("build-b", [config.clone()])
+            .await
+            .expect("second build hold");
+
+        // One build finishing must not unprotect the other build's commits.
+        first.release_best_effort("build_release").await;
+        let summary = service
+            .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
+            .await
+            .expect("maintenance pass with one build still running");
+        assert!(
+            !config.exists(),
+            "capacity eviction should unroot the config"
+        );
+        assert_eq!(summary.collected, 0);
+        assert_eq!(summary.retained, 1);
+        assert!(commit.exists());
+
+        second.release_best_effort("build_release").await;
+        let summary = service
+            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .await
+            .expect("maintenance pass after both builds released");
+        assert_eq!(summary.collected, 1);
+        assert!(!commit.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_build_hold_is_released_at_startup_and_commits_reclaimed() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        let payload = b"crashed-build-layer";
+        let commit = write_commit_file(&service, "sha256:crashed", payload);
+        service
+            .record_hard_commit_object(
+                "sha256:crashed",
+                Some(commit.clone()),
+                Some(payload.len() as u64),
+                &[],
+            )
+            .await
+            .expect("record crashed build commit");
+        let config = service.config_dir.join("crashed-image.json");
+        write_inflight_source_config(
+            &service,
+            &config,
+            &commit,
+            "sha256:crashed",
+            payload.len() as u64,
+        )
+        .await;
+
+        // The build's durable hold outlives its process; capacity eviction
+        // removes the config root while the hold still exists.
+        let hold = service
+            .begin_build_image_hold("crashed-build", [config.clone()])
+            .await
+            .expect("begin build image hold");
+        service
+            .evict_source_configs_over_capacity(0, 0, Duration::ZERO)
+            .await
+            .expect("capacity eviction");
+        assert!(!config.exists());
+        let summary = service
+            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .await
+            .expect("maintenance pass with stale hold");
+        assert_eq!(summary.collected, 0);
+        assert!(commit.exists());
+
+        // Startup reconcile drops transient operation holds, so a crash cannot
+        // leak protection forever.
+        let released = service
+            .cleanup_stale_runtime_holds()
+            .await
+            .expect("cleanup stale holds");
+        assert_eq!(released, 1);
+        hold.release_best_effort("test_cleanup").await;
+
+        let summary = service
+            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .await
+            .expect("maintenance pass after startup cleanup");
+        assert_eq!(summary.collected, 1);
+        assert!(!commit.exists());
+    }
+
+    #[tokio::test]
+    async fn reclaim_stale_indexes_keeps_indexes_of_held_commits() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        // A build holds the commit digest before seeding the commit file, so
+        // an index whose commit is not on disk yet is in-flight, not stale.
+        let commit = commit_index::commit_file(&service.commit_store, "sha256:pending");
+        let config = service.config_dir.join("pending-image.json");
+        write_inflight_source_config(&service, &config, &commit, "sha256:pending", 4).await;
+        let hold = service
+            .begin_build_image_hold("pending-build", [config.clone()])
+            .await
+            .expect("begin build image hold");
+        write_test_index(&service, "sha256:src-pending", "sha256:pending").await;
+
+        let removed = service
+            .reclaim_stale_indexes()
+            .await
+            .expect("reclaim stale indexes");
+        assert_eq!(removed, 0);
+        assert!(service
+            .index_dir
+            .join(commit_index::digest_slug("sha256:src-pending"))
+            .exists());
+
+        hold.release_best_effort("build_release").await;
+        let removed = service
+            .reclaim_stale_indexes()
+            .await
+            .expect("reclaim stale indexes after release");
+        assert_eq!(removed, 1);
+        assert!(!service
+            .index_dir
+            .join(commit_index::digest_slug("sha256:src-pending"))
+            .exists());
     }
 }

@@ -200,6 +200,27 @@ snapshots are durable repository state and do not pin ImageCache
 commits. With `capacity_gb` set, GC first evicts least-recently-used source
 configs over the high watermark so hard-commit GC can reclaim what they unrooted.
 
+In-flight image and template builds are image-cache leases. A build holds every
+cache-owned commit its resolved image config references from the moment it
+starts using the config until it publishes or fails, so a maintenance pass that
+capacity-evicts the source config mid-build cannot delete the commits the build
+still needs to publish. The hold lives in the transient `operation` namespace.
+A failed build's hold is released asynchronously and best-effort, and a hold
+stranded by a crash is cleared by the startup reconcile when GC is enabled and
+that reconcile succeeds (the maintenance task only starts after it succeeds).
+The conversion hold and the build hold are separate records taken under
+different locks, so their hand-off is not atomic; a resolve that just touched
+its source config cannot be evicted inside that gap under the default
+`min_age_secs = 600` floor, while `min_age_secs = 0` reopens that pre-existing
+race.
+
+Rollout: the protection starts with the process that runs the build, so
+replacing the binary does not retrofit a hold into builds already running under
+the old process. Let in-flight builds finish (or fail) before restarting. The
+maintenance task's first tick is immediate, so a restarted node can reclaim
+entries the old process left unrooted within seconds of startup. Rolling back
+restores the mid-build eviction behaviour.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | bool | `true` | Enable the background image-cache GC task |

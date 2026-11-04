@@ -467,6 +467,13 @@ impl ApiImpl {
                 .wait_for_image_build(&build_id, &body, &session, &entry, deadline, &logger)
                 .await?;
             let resolved = self.import_build_image(address, &digest).await?;
+            // Keep the imported image's cache-owned commits alive until this
+            // build publishes (or its template build finishes): a maintenance
+            // pass may capacity-evict the source config mid-build.
+            let _build_image_hold = self
+                .hold_build_image_commits(&id, &resolved.overlaybd_config_path)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.message))?;
             // Let buildctl receive its final Solve response before stopping BuildKit.
             // A client that keeps sockets open must not indefinitely delay publication.
             let _connections =

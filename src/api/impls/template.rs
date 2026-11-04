@@ -1064,6 +1064,33 @@ impl Templates<()> for ApiImpl {
                                 requested_image,
                                 "template build base image resolved"
                             );
+                            // Keep the resolved image's cache-owned commits alive
+                            // until this build publishes or fails: the source
+                            // config may be capacity-evicted mid-build, and the
+                            // build still needs those commits to publish.
+                            let _build_image_hold = match api
+                                .hold_build_image_commits(
+                                    &build_id.to_string(),
+                                    &resolved_rootfs.overlaybd_config_path,
+                                )
+                                .await
+                            {
+                                Ok(hold) => hold,
+                                Err(err) => {
+                                    warn!(
+                                        build_id = %build_id,
+                                        reason = %err.message,
+                                        "template build failed while protecting the base image commits"
+                                    );
+                                    mark_v2_build_error(
+                                        &api,
+                                        &build_id,
+                                        TemplateBuildErrorReason::new(err.message),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            };
                             let mut image_configs = ImageConfigs::new();
                             if let Some(config) = &resolved_rootfs.raw_config {
                                 image_configs.add(None::<String>, "/", config.clone());

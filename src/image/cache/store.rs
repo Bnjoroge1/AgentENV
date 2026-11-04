@@ -83,6 +83,7 @@ pub(crate) struct LocalImageServices {
     pub(crate) source_images: Arc<dyn SourceImageStore>,
     pub(crate) overlaybd_layers: Arc<dyn OverlaybdLayerStore>,
     pub(crate) runtime_refs: Arc<dyn RuntimeImageRefs>,
+    pub(crate) image_cache: Arc<ImageCacheService>,
 }
 
 #[derive(Debug)]
@@ -244,7 +245,8 @@ fn services_from_store(store: Arc<ImageCacheStore>) -> LocalImageServices {
     LocalImageServices {
         source_images: store.clone(),
         overlaybd_layers: store.clone(),
-        runtime_refs: store,
+        runtime_refs: store.clone(),
+        image_cache: Arc::clone(&store.cache),
     }
 }
 
