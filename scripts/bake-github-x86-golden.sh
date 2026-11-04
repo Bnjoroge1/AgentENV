@@ -5,6 +5,7 @@
 # alias.
 set -Eeuo pipefail
 IFS=$'\n\t'
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 PRELOOP_BIN="${PRELOOP_BIN:-preloop}"
 AENV_CLI="${PRELOOP_AENV_BINARY:-${AENV_CLI:-aenv}}"
@@ -23,6 +24,29 @@ CI_RUNTIME_DIR="${AENV_GITHUB_X86_CI_RUNTIME_DIR:-}"
 CANDIDATE_ALIAS="${AENV_GITHUB_X86_CANDIDATE_ALIAS:-}"
 ALLOW_NON_DOGFOOD="${AENV_GITHUB_X86_ALLOW_NON_DOGFOOD:-0}"
 PROVENANCE_OUTPUT="${AENV_GITHUB_X86_PROVENANCE_OUTPUT:-}"
+PREFLIGHT_SCRIPT="${AENV_GITHUB_X86_PREFLIGHT_SCRIPT:-$SCRIPT_DIR/bake-cpane/preflight/run-preflight.sh}"
+PREFLIGHT_VALIDATOR="${AENV_GITHUB_X86_PREFLIGHT_VALIDATOR:-$(dirname "$PREFLIGHT_SCRIPT")/validate-preflight.py}"
+PREFLIGHT_OUTPUT="${AENV_GITHUB_X86_PREFLIGHT_OUTPUT:-}"
+# Waivers and the skip escape hatch are deliberately CLI-only; environment
+# variables could silently weaken the gate.
+PREFLIGHT_WAIVE=''
+PREFLIGHT_WAIVE_REASON=
+PREFLIGHT_REQUIRE_VMGENID="${AENV_GITHUB_X86_PREFLIGHT_REQUIRE_VMGENID:-0}"
+PREFLIGHT_LATENCY="${AENV_GITHUB_X86_PREFLIGHT_LATENCY:-0}"
+PREFLIGHT_SIBLINGS="${AENV_GITHUB_X86_PREFLIGHT_SIBLINGS:-3}"
+PREFLIGHT_WORK_DIR="${AENV_GITHUB_X86_PREFLIGHT_WORK_DIR:-}"
+SKIP_PREFLIGHT=0
+I_KNOW_UNCHECKED=0
+IMAGE_SCAN_SCRIPT="${AENV_GITHUB_X86_IMAGE_SCAN_SCRIPT:-}"
+IMAGE_SCAN_STATUS='not-run'
+IMAGE_SCAN_SHA256=''
+EVIDENCE_PUBLISH_SCRIPT="${AENV_GITHUB_X86_EVIDENCE_PUBLISH_SCRIPT:-}"
+EVIDENCE_PUBLISH_STATUS='not-run'
+EVIDENCE_PUBLISH_SHA256=''
+EVIDENCE_RETRY_FILE="${AENV_GITHUB_X86_EVIDENCE_RETRY_FILE:-$HOME/aenv-bake/evidence-retry.jsonl}"
+PREFLIGHT_RESULT='null'
+PREFLIGHT_STATUS='not-run'
+SERIES_NUMBER=''
 FAMILY_PREFIX="${AENV_GITHUB_X86_GOLDEN_FAMILY_PREFIX:-preloop-x86-github24-}"
 PROTECTED_ALIASES="${AENV_GITHUB_X86_PROTECTED_ALIASES:-preloop-x86-24-04-16g}"
 LOCK_FILE="${AENV_GITHUB_X86_LOCK_FILE:-${TMPDIR:-/tmp}/agentenv-github-x86-golden.lock}"
@@ -60,8 +84,6 @@ ROOTFS_SOURCE_LABEL=""
 ROOTFS_VERSION_LABEL=""
 R2_ENDPOINT=""
 R2_BUCKET=""
-RETENTION_DELETED=()
-RETENTION_SKIPPED=()
 ROOTFS_SERVER_CHECK='not-run'
 PARITY_RESERVOIR_BASE='{"status":"not-run"}'
 PARITY_RESERVOIR_CANDIDATE='{"status":"not-run"}'
@@ -165,6 +187,25 @@ Optional:
   --modules-dir DIR              Full installed module tree to copy into the golden
                                  (/lib/modules/<uname>); enables loadable-module parity
   --regctl PATH                  regctl for OCI manifest/config provenance
+  --preflight-waive ITEM[,ITEM]  Waive named checklist items for this bake; requires
+                                 --preflight-waive-reason; logged and recorded
+  --preflight-waive-reason TEXT  Reason recorded for --preflight-waive
+  --require-vmgenid              Make checklist items 8/9 blocking (default: WARN until
+                                 the preloop3 ACPI kernel is baselined)
+  --image-scan-script PATH       Layer/secret scan run as PATH <image@digest> before
+                                 any VM starts; failure aborts the bake early
+  --evidence-publish-script PATH Optional post-publication evidence hook; failure is
+                                 a loud WARN and appends a retry record, not a bake failure
+  --measure-latency N            Preflight resumes for item 23 (default: 0 = skip;
+                                 standalone run-preflight.sh defaults to 30)
+  --preflight-siblings N         Preflight sibling clones (default: 3)
+  --preflight-output PATH        Preflight JSON (default: beside the provenance file)
+  --retire-keep N                Keep the published alias plus N-1 older family aliases
+                                 (default: 1; use 2 for a rollback slot)
+  --retirement-output PATH       Retirement manifest (default: beside provenance)
+  --skip-preflight               Skip the gate; requires --i-know-this-publishes-an-unchecked-golden
+  --i-know-this-publishes-an-unchecked-golden
+                                 Explicit acknowledgement for --skip-preflight
   --allow-non-dogfood            Skip the guest ublk check and its ublk_drv probe (candidate
                                  cannot host nested AgentENV; KVM and other module probes still run)
   -h, --help                     Show this help
@@ -238,6 +279,18 @@ parse_args() {
             --regctl) REGCTL_BIN="$2"; shift 2 ;;
             --modules-metadata-dir) MODULES_METADATA_DIR="$2"; shift 2 ;;
             --modules-dir) MODULES_DIR="$2"; shift 2 ;;
+            --preflight-waive) PREFLIGHT_WAIVE="$2"; shift 2 ;;
+            --preflight-waive-reason) PREFLIGHT_WAIVE_REASON="$2"; shift 2 ;;
+            --require-vmgenid) PREFLIGHT_REQUIRE_VMGENID=1; shift ;;
+            --image-scan-script) IMAGE_SCAN_SCRIPT="$2"; shift 2 ;;
+            --evidence-publish-script) EVIDENCE_PUBLISH_SCRIPT="$2"; shift 2 ;;
+            --measure-latency) PREFLIGHT_LATENCY="$2"; shift 2 ;;
+            --preflight-siblings) PREFLIGHT_SIBLINGS="$2"; shift 2 ;;
+            --preflight-output) PREFLIGHT_OUTPUT="$2"; shift 2 ;;
+            --retire-keep) RETIRE_KEEP="$2"; shift 2 ;;
+            --retirement-output) RETIREMENT_OUTPUT="$2"; shift 2 ;;
+            --skip-preflight) SKIP_PREFLIGHT=1; shift ;;
+            --i-know-this-publishes-an-unchecked-golden) I_KNOW_UNCHECKED=1; shift ;;
             --allow-non-dogfood) ALLOW_NON_DOGFOOD=1; shift ;;
             --lock-file) LOCK_FILE="$2"; shift 2 ;;
             -h|--help) usage; exit 0 ;;
@@ -251,14 +304,28 @@ cleanup() {
     set +e
     [[ -n "$CANDIDATE_CLONE" ]] && "$AENV_CLI" delete "$CANDIDATE_CLONE" >/dev/null 2>&1 || true
     [[ -n "$BASE_CLONE" ]] && "$AENV_CLI" delete "$BASE_CLONE" >/dev/null 2>&1 || true
+    if [[ "$status" -ne 0 ]]; then
+        printf 'error: bake failed; no production pool or alias was switched\n' >&2
+        if [[ -n "$CANDIDATE_SNAPSHOT_ID" ]]; then
+            if "$AENV_CLI" template delete "$CANDIDATE_SNAPSHOT_ID" >/dev/null 2>&1; then
+                printf 'deleted failed candidate snapshot: %s\n' "$CANDIDATE_SNAPSHOT_ID" >&2
+                CANDIDATE_SNAPSHOT_ID=""
+            else
+                printf 'candidate snapshot remains resolvable as alias %s: %s (remove manually)\n' "$CANDIDATE_ALIAS" "$CANDIDATE_SNAPSHOT_ID" >&2
+            fi
+        fi
+        if [[ -n "$BASE_SNAPSHOT" ]]; then
+            if "$AENV_CLI" template delete "$BASE_SNAPSHOT" >/dev/null 2>&1; then
+                printf 'deleted builder snapshot: %s\n' "$BASE_SNAPSHOT" >&2
+                BASE_SNAPSHOT=""
+            else
+                printf 'builder snapshot remains: %s\n' "$BASE_SNAPSHOT" >&2
+            fi
+        fi
+    fi
     [[ -n "$CREDENTIALS_DIR" ]] && rm -rf "$CREDENTIALS_DIR"
     [[ -n "$LOCK_DIR" ]] && rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
     [[ -n "$WORK_DIR" ]] && rm -rf "$WORK_DIR"
-    if [[ "$status" -ne 0 ]]; then
-        printf 'error: bake failed; no production pool or alias was switched\n' >&2
-        [[ -n "$BASE_SNAPSHOT" ]] && printf 'builder snapshot remains: %s\n' "$BASE_SNAPSHOT" >&2
-        [[ -n "$CANDIDATE_SNAPSHOT_ID" ]] && printf 'candidate snapshot remains: %s\n' "$CANDIDATE_SNAPSHOT_ID" >&2
-    fi
     exit "$status"
 }
 
@@ -318,10 +385,10 @@ verify_rootfs_manifest() {
     ROOTFS_SOURCE_LABEL="$source"
     ROOTFS_VERSION_LABEL="$version"
     case "$version" in
-        ubuntu22*) SERIES_GLIBC=2.35 ;;
-        ubuntu24*) SERIES_GLIBC=2.39 ;;
-        ubuntu26*) SERIES_GLIBC=2.41 ;;
-        *) SERIES_GLIBC=2.39 ;;
+        ubuntu22*) SERIES_GLIBC=2.35; SERIES_NUMBER=22 ;;
+        ubuntu24*) SERIES_GLIBC=2.39; SERIES_NUMBER=24 ;;
+        ubuntu26*) SERIES_GLIBC=2.41; SERIES_NUMBER=26 ;;
+        *) SERIES_GLIBC=2.39; SERIES_NUMBER="${version#ubuntu}"; SERIES_NUMBER="${SERIES_NUMBER%%[!0-9]*}" ;;
     esac
     jq -e . <<<"$manifest" >/dev/null || fail 'rootfs manifest is invalid JSON'
 }
@@ -429,17 +496,258 @@ new_alias() {
     fi
 }
 
+# Validate the gate's own options before any VM exists. --skip-preflight is a
+# deliberate escape hatch and must be paired with an explicit acknowledgement;
+# it is still recorded in provenance.
+validate_preflight_options() {
+    [[ "$SKIP_PREFLIGHT" =~ ^[01]$ ]] || fail '--skip-preflight must be 0 or 1'
+    [[ "$I_KNOW_UNCHECKED" =~ ^[01]$ ]] || fail '--i-know-this-publishes-an-unchecked-golden must be 0 or 1'
+    [[ "$PREFLIGHT_REQUIRE_VMGENID" =~ ^[01]$ ]] || fail '--require-vmgenid must be 0 or 1'
+    if (( SKIP_PREFLIGHT )); then
+        (( I_KNOW_UNCHECKED )) || fail \
+            '--skip-preflight requires --i-know-this-publishes-an-unchecked-golden'
+    else
+        [[ -x "$PREFLIGHT_SCRIPT" ]] || fail "preflight entrypoint is not executable: $PREFLIGHT_SCRIPT"
+        [[ -f "$PREFLIGHT_VALIDATOR" ]] || fail "preflight validator not found: $PREFLIGHT_VALIDATOR"
+    fi
+    if [[ -n "$PREFLIGHT_WAIVE" ]]; then
+        [[ -n "$PREFLIGHT_WAIVE_REASON" ]] || fail \
+            '--preflight-waive requires --preflight-waive-reason (recorded in provenance)'
+        [[ "$PREFLIGHT_WAIVE" =~ ^([1-9]|1[0-9]|2[0-5])(,([1-9]|1[0-9]|2[0-5]))*$ ]] || fail \
+            '--preflight-waive takes comma-separated checklist item numbers 1-25'
+        _protected=' 1 2 3 4 5 16 20 '
+        for _item in ${PREFLIGHT_WAIVE//,/ }; do
+            case "$_protected" in
+                *" $_item "*) fail "--preflight-waive $_item is not permitted: protected items 1,2,3,4,5,16,20 are non-waivable" ;;
+            esac
+        done
+    fi
+    [[ "$PREFLIGHT_LATENCY" =~ ^[0-9]+$ ]] || fail '--measure-latency must be a non-negative integer'
+    [[ "$PREFLIGHT_SIBLINGS" =~ ^[0-9]+$ ]] && (( PREFLIGHT_SIBLINGS >= 2 )) \
+        || fail '--preflight-siblings must be at least 2'
+    if [[ -n "$IMAGE_SCAN_SCRIPT" && ! -x "$IMAGE_SCAN_SCRIPT" ]]; then
+        fail "image scan script is not executable: $IMAGE_SCAN_SCRIPT"
+    fi
+    if [[ -n "$EVIDENCE_PUBLISH_SCRIPT" && ! -x "$EVIDENCE_PUBLISH_SCRIPT" ]]; then
+        fail "evidence publish script is not executable: $EVIDENCE_PUBLISH_SCRIPT"
+    fi
+}
+
+# The image-layer secret scan is cheaper than a bake, so it runs before any VM
+# starts. It is optional until gh-runner-images ships scripts/scan-image.sh,
+# but its absence is a recorded WARN, not a silent pass.
+run_image_scan() {
+    if [[ -z "$IMAGE_SCAN_SCRIPT" ]]; then
+        IMAGE_SCAN_STATUS='warn: --image-scan-script not provided (recommended: gh-runner-images scripts/scan-image.sh once merged)'
+        log "WARNING: no --image-scan-script; image layers are not scanned for secrets"
+        return 0
+    fi
+    local log_file="$WORK_DIR/image-scan.log"
+    log "scanning image layers for secrets before starting a VM: $ROOTFS_IMAGE"
+    IMAGE_SCAN_SHA256="$(sha256_file "$IMAGE_SCAN_SCRIPT")"
+    if "$IMAGE_SCAN_SCRIPT" "$ROOTFS_IMAGE" >"$log_file" 2>&1; then
+        IMAGE_SCAN_STATUS='pass'
+        log "image layer scan passed"
+    else
+        IMAGE_SCAN_STATUS='fail'
+        log "image layer scan FAILED for $ROOTFS_IMAGE (log: $log_file)"
+        write_provenance || log 'WARNING: could not write provenance for the failed image scan'
+        fail "image layer scan found secrets or failed for $ROOTFS_IMAGE; refusing to bake"
+    fi
+}
+
+# Run the 25-item checklist against the freshly captured candidate alias. The
+# preflight starts and deletes its own siblings; it never writes to the alias.
+run_candidate_preflight() {
+    if [[ -z "$PREFLIGHT_OUTPUT" ]]; then
+        if [[ -n "$PROVENANCE_OUTPUT" ]]; then
+            PREFLIGHT_OUTPUT="${PROVENANCE_OUTPUT%.json}.preflight.json"
+        else
+            PREFLIGHT_OUTPUT="$PWD/agentenv-github-x86-${CANDIDATE_ALIAS}.preflight.json"
+        fi
+    fi
+    rm -f "$PREFLIGHT_OUTPUT"
+    local -a args=(
+        "${CANDIDATE_SNAPSHOT_ID:-$CANDIDATE_ALIAS}"
+        --alias "$CANDIDATE_ALIAS"
+        --series "$SERIES_NUMBER"
+        --out "$PREFLIGHT_OUTPUT"
+        --siblings "$PREFLIGHT_SIBLINGS"
+        --measure-latency "$PREFLIGHT_LATENCY"
+        --single-capture
+        --image "$ROOTFS_IMAGE"
+        --server-config "$REPOSITORY_CONFIG"
+        --firecracker "$FIRECRACKER_BINARY"
+        --aenv "$AENV_CLI"
+    )
+    [[ -n "$PREFLIGHT_WAIVE" ]] && args+=(--waive "$PREFLIGHT_WAIVE" --waive-reason "$PREFLIGHT_WAIVE_REASON")
+    if [[ -n "$PREFLIGHT_WAIVE" ]]; then
+        log "preflight waivers (CLI): $PREFLIGHT_WAIVE; reason: $PREFLIGHT_WAIVE_REASON"
+    fi
+    (( PREFLIGHT_REQUIRE_VMGENID )) && args+=(--require-vmgenid)
+    [[ -n "$PREFLIGHT_WORK_DIR" ]] && args+=(--work-dir "$PREFLIGHT_WORK_DIR")
+    log "running golden preflight on $CANDIDATE_ALIAS (series github$SERIES_NUMBER, output $PREFLIGHT_OUTPUT)"
+    local rc=0
+    "$PREFLIGHT_SCRIPT" "${args[@]}" || rc=$?
+    return "$rc"
+}
+
+# The gate sits between capture and the first use of the candidate alias. A
+# FAIL (not waived) refuses publication: the freshly captured candidate is
+# deleted so no resolvable alias survives, and the provenance records why.
+enforce_preflight_gate() {
+    if (( SKIP_PREFLIGHT )); then
+        PREFLIGHT_STATUS='skipped'
+        PREFLIGHT_RESULT="$(jq -n --arg reason "$PREFLIGHT_WAIVE_REASON" \
+            '{gate:{status:"skipped",unwaivedFailures:[],waivedFailures:[],warnings:[]},status:"skipped",reason:"--skip-preflight with --i-know-this-publishes-an-unchecked-golden",waiverReason:$reason}')"
+        log "WARNING: preflight skipped by explicit acknowledgement; $CANDIDATE_ALIAS is unchecked"
+        return 0
+    fi
+    local rc=0 failed=''
+    run_candidate_preflight || rc=$?
+    if [[ -s "$PREFLIGHT_OUTPUT" ]] && jq -e . "$PREFLIGHT_OUTPUT" >/dev/null 2>&1; then
+        PREFLIGHT_RESULT="$(cat "$PREFLIGHT_OUTPUT")"
+        PREFLIGHT_STATUS="$(jq -r '.gate.status // "unknown"' "$PREFLIGHT_OUTPUT")"
+        if [[ ! -f "$PREFLIGHT_VALIDATOR" ]] || ! python3 "$PREFLIGHT_VALIDATOR" "$PREFLIGHT_OUTPUT" >/dev/null 2>&1; then
+            log "PREFLIGHT JSON FAILED SCHEMA VALIDATION: $PREFLIGHT_OUTPUT"
+            PREFLIGHT_STATUS='invalid'
+            rc=1
+        fi
+    else
+        PREFLIGHT_RESULT='{"error":"preflight did not write valid JSON","gate":{"status":"fail","unwaivedFailures":[]}}'
+        PREFLIGHT_STATUS='invalid'
+    fi
+    if (( rc != 0 )) || [[ "$PREFLIGHT_STATUS" != pass ]]; then
+        failed="$(jq -r '(.gate.unwaivedFailures // []) | map(tostring) | join(",")' <<<"$PREFLIGHT_RESULT" 2>/dev/null || true)"
+        log "PREFLIGHT GATE FAILED: rc=$rc status=$PREFLIGHT_STATUS failed items=${failed:-unknown}"
+        log "refusing to publish alias $CANDIDATE_ALIAS"
+        write_provenance || log 'WARNING: could not write failure provenance'
+        local delete_note='candidate deletion was not attempted'
+        if [[ -n "$CANDIDATE_SNAPSHOT_ID" ]]; then
+            if "$AENV_CLI" template delete "$CANDIDATE_SNAPSHOT_ID" >/dev/null 2>&1; then
+                log "deleted unvalidated candidate snapshot $CANDIDATE_SNAPSHOT_ID; no alias remains"
+                CANDIDATE_SNAPSHOT_ID=""
+                delete_note='candidate deleted; no alias remains'
+            else
+                log "WARNING: could not delete $CANDIDATE_SNAPSHOT_ID; it remains resolvable as $CANDIDATE_ALIAS"
+                delete_note="candidate remains resolvable as alias $CANDIDATE_ALIAS; remove it manually"
+            fi
+        fi
+        fail "preflight refused publication of $CANDIDATE_ALIAS (failed items: ${failed:-unknown}); $delete_note"
+    fi
+    log "preflight gate passed for $CANDIDATE_ALIAS"
+}
+
+# Optional post-publication evidence hook. The contract is intentionally
+# explicit and easy to adapt while the image/runner evidence API is being
+# built. A failure is a loud warning, never a bake failure; the digest and the
+# exact argument vector are appended to a retry file with no secret material.
+run_evidence_publish() {
+    if [[ -z "$EVIDENCE_PUBLISH_SCRIPT" ]]; then
+        EVIDENCE_PUBLISH_STATUS='skipped: --evidence-publish-script not provided'
+        return 0
+    fi
+    if (( SKIP_PREFLIGHT )); then
+        EVIDENCE_PUBLISH_STATUS='skipped: preflight was skipped'
+        return 0
+    fi
+    [[ -n "$PROVENANCE_OUTPUT" ]] || fail 'evidence publish needs the provenance path'
+    EVIDENCE_PUBLISH_SHA256="$(sha256_file "$EVIDENCE_PUBLISH_SCRIPT")"
+    local log_file="$WORK_DIR/evidence-publish.log" rc=0
+    local -a args=(
+        --digest "$ROOTFS_IMAGE"
+        --provenance "$PROVENANCE_OUTPUT"
+        --preflight "$PREFLIGHT_OUTPUT"
+        --alias "$CANDIDATE_ALIAS"
+        --snapshot-id "$CANDIDATE_SNAPSHOT_ID"
+        --kernel "$EXPECTED_KERNEL"
+        --firecracker "$FIRECRACKER_VERSION"
+    )
+    log "publishing evidence: $EVIDENCE_PUBLISH_SCRIPT ${args[*]}"
+    set +e
+    "$EVIDENCE_PUBLISH_SCRIPT" "${args[@]}" >"$log_file" 2>&1
+    rc=$?
+    set -e
+    if (( rc == 0 )); then
+        EVIDENCE_PUBLISH_STATUS='pass'
+        log 'evidence publish passed'
+        return 0
+    fi
+    EVIDENCE_PUBLISH_STATUS='warn'
+    log "WARNING: evidence publish FAILED (rc=$rc); bake still succeeds. Retry record: $EVIDENCE_RETRY_FILE"
+    log "WARNING: evidence output: $(tail -n 3 "$log_file" 2>/dev/null | tr '\n' ' ')"
+    if mkdir -p "$(dirname "$EVIDENCE_RETRY_FILE")" 2>/dev/null; then
+        if ! jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg digest "$ROOTFS_IMAGE"             --arg provenance "$PROVENANCE_OUTPUT" --arg preflight "$PREFLIGHT_OUTPUT"             --arg alias "$CANDIDATE_ALIAS" --arg snapshot "$CANDIDATE_SNAPSHOT_ID"             --arg kernel "$EXPECTED_KERNEL" --arg firecracker "$FIRECRACKER_VERSION"             --argjson rc "$rc"             '{at:$at,digest:$digest,args:["--digest",$digest,"--provenance",$provenance,"--preflight",$preflight,"--alias",$alias,"--snapshot-id",$snapshot,"--kernel",$kernel,"--firecracker",$firecracker],rc:$rc}'             >>"$EVIDENCE_RETRY_FILE"; then
+            log "WARNING: could not append the evidence retry record"
+        fi
+    else
+        log "WARNING: could not create the evidence retry directory"
+    fi
+    return 0
+}
+
+# Retire older family goldens and this bake's builder pack. The script is
+# dry-run by default; the bake passes --apply only after the preflight gate and
+# candidate validation succeeded. A failure is a loud warning, never a bake
+# failure.
+run_retirement() {
+    if [[ -z "$RETIREMENT_OUTPUT" ]]; then
+        if [[ -n "$PROVENANCE_OUTPUT" ]]; then
+            RETIREMENT_OUTPUT="${PROVENANCE_OUTPUT%.json}.retirement.json"
+        else
+            RETIREMENT_OUTPUT="$PWD/agentenv-github-x86-${CANDIDATE_ALIAS}.retirement.json"
+        fi
+    fi
+    if [[ ! -x "$RETIRE_SCRIPT" ]]; then
+        RETIREMENT_STATUS='skipped: retirement script not executable'
+        RETIREMENT_MANIFEST='{"status":"skipped","reason":"retirement script not executable"}'
+        log "WARNING: $RETIREMENT_STATUS ($RETIRE_SCRIPT)"
+        return 0
+    fi
+    local -a args=(
+        --series "$SERIES_NUMBER"
+        --published "$CANDIDATE_ALIAS"
+        --config "$REPOSITORY_CONFIG"
+        --aenv "$AENV_CLI"
+        --keep "$RETIRE_KEEP"
+        --apply
+        --manifest-out "$RETIREMENT_OUTPUT"
+    )
+    [[ -n "$PROTECTED_ALIASES" ]] && args+=(--protected-aliases "$PROTECTED_ALIASES")
+    [[ -n "$BUILDER_PACK_ALIAS" ]] && args+=(--builder-pack "$BUILDER_PACK_ALIAS")
+    log "retiring older goldens (keep=$RETIRE_KEEP, apply)"
+    local rc=0
+    set +e
+    "$RETIRE_SCRIPT" "${args[@]}" >"$WORK_DIR/retirement.log" 2>&1
+    rc=$?
+    set -e
+    if [[ -s "$RETIREMENT_OUTPUT" ]] && jq -e . "$RETIREMENT_OUTPUT" >/dev/null 2>&1; then
+        RETIREMENT_MANIFEST="$(cat "$RETIREMENT_OUTPUT")"
+        RETIREMENT_STATUS="$(jq -r '.status // "unknown"' "$RETIREMENT_OUTPUT")"
+    else
+        RETIREMENT_MANIFEST="$(jq -n --arg rc "$rc" '{status:"warn",reason:"retirement manifest missing",rc:($rc|tonumber)}')"
+        RETIREMENT_STATUS='warn'
+    fi
+    if (( rc != 0 )); then
+        log "WARNING: retirement step failed (rc=$rc); bake still succeeds: $(tail -n 3 "$WORK_DIR/retirement.log" 2>/dev/null | tr '\n' ' ')"
+        RETIREMENT_STATUS='warn'
+    fi
+    log "retirement status: $RETIREMENT_STATUS"
+    return 0
+}
+
 build_base_snapshot() {
     local output="$WORK_DIR/golden.json"
     local home="$WORK_DIR/preloop-home"
     mkdir -p "$home"
+    BUILDER_PACK_PREFIX="agentenv-github-x86-$(date +%s)-$$"
     log "running existing Preloop build-golden with AgentENV backend"
     PRELOOP_VM_BACKEND=agentenv \
     PRELOOP_AENV_BINARY="$AENV_CLI" \
     PRELOOP_HOME="$home" \
     PRELOOP_REQUIRE_BASE_DIGEST=1 \
     PRELOOP_RUNNER_BASE_IMAGE="$ROOTFS_IMAGE" \
-    PRELOOP_GOLDEN_NAME_PREFIX="agentenv-github-x86-$(date +%s)-$$" \
+    PRELOOP_GOLDEN_NAME_PREFIX="$BUILDER_PACK_PREFIX" \
     PRELOOP_RUNNER_CPUS="$CPUS" \
     PRELOOP_RUNNER_MEMORY_MIB="$MEMORY_MIB" \
     PRELOOP_RUNNER_STORAGE_GB="$STORAGE_GB" \
@@ -458,6 +766,14 @@ print(value["snapshot"])
 PY
 )" || fail 'could not read AgentENV snapshot descriptor from build-golden'
     log "build-golden published base snapshot: $BASE_SNAPSHOT"
+    local snapshots
+    snapshots="$("$AENV_CLI" snapshot ls --output json 2>/dev/null || true)"
+    BUILDER_PACK_ALIAS="$(jq -r --arg p "$BUILDER_PACK_PREFIX" '.[] | (.names // [])[] | select(startswith($p))' <<<"$snapshots" 2>/dev/null | head -1 || true)"
+    if [[ -n "$BUILDER_PACK_ALIAS" ]]; then
+        log "builder pack alias: $BUILDER_PACK_ALIAS"
+    else
+        log "WARNING: no builder-pack alias matched $BUILDER_PACK_PREFIX; retirement will skip it"
+    fi
 }
 
 guest_exec() {
@@ -817,13 +1133,41 @@ done
 printf '%s\n' '# GitHub x86 golden (AgentENV): root is mounted by pivot-init before systemd.' >/etc/fstab
 install -d /etc/cloud
 : >/etc/cloud/cloud-init.disabled
-MASKS='cloud-init-local.service cloud-init.service cloud-config.service cloud-final.service cloud-init-hotplugd.socket cloud-init-hotplugd.service hv-kvp-daemon.service hv-fcopy-daemon.service hv-vss-daemon.service walinuxagent.service nvmf-autoconnect.service chrony.service docker.socket docker.service containerd.service ssh.service ssh.socket'
-DISABLES='primer.service hosted-compute-agent.service'
+# Docker/containerd run in the captured parent: starting dockerd in the
+# snapshot removes ~1.2 s of docker-ready latency per fork, adds ~40 MB of
+# memory and <1 MB of rootfs, and costs one extra ~17 s at bake. They are not
+# masked. The checked-in bake's only docker/containerd mask was this script's
+# old MASKS list; the image may also mask them (owned by gh-runner-images), so
+# the settle unmask is unconditional and neutralizes either source.
+# SSH is disabled and stopped, never masked: a workflow inside a clone must be
+# able to `systemctl start ssh`. The image's own boot can create host keys
+# before this runs (22.04 ssh.service, 24.04 ssh.socket, 26.04 sshd-keygen);
+# the image fix removes those enablement symlinks, and this script fails below
+# if any host key exists. On 26.04 sshd.service is a real unit; it is optional on
+# other series.
+MASKS='cloud-init-local.service cloud-init.service cloud-config.service cloud-final.service cloud-init-hotplugd.socket cloud-init-hotplugd.service hv-kvp-daemon.service hv-fcopy-daemon.service hv-vss-daemon.service walinuxagent.service nvmf-autoconnect.service chrony.service'
+DISABLES='primer.service hosted-compute-agent.service ssh.service ssh.socket'
+UNMASK='docker.socket docker.service containerd.service ssh.service ssh.socket'
+if systemctl cat sshd.service >/dev/null 2>&1; then
+    DISABLES="$DISABLES sshd.service"
+    UNMASK="$UNMASK sshd.service"
+fi
+if systemctl cat sshd-keygen.service >/dev/null 2>&1; then
+    DISABLES="$DISABLES sshd-keygen.service"
+    UNMASK="$UNMASK sshd-keygen.service"
+fi
 for u in $MASKS; do systemctl mask "$u" >/dev/null 2>&1 || { say "FAIL: could not mask $u"; exit 1; }; done
+for u in $UNMASK; do systemctl unmask "$u" >/dev/null 2>&1 || { say "FAIL: could not unmask $u"; exit 1; }; done
 for u in $DISABLES; do systemctl disable "$u" >/dev/null 2>&1 || { say "FAIL: could not disable $u"; exit 1; }; done
 systemctl daemon-reload || { say "FAIL: daemon-reload"; exit 1; }
-say "masked and disabled units; daemon-reload done"
+say "masked, unmasked and disabled units; daemon-reload done"
 systemctl stop $MASKS $DISABLES >/dev/null 2>&1 || true
+SSH_HOST_KEYS=$(ls /etc/ssh/ssh_host_* 2>/dev/null | wc -l | tr -d ' ')
+if [ "$SSH_HOST_KEYS" != 0 ]; then
+    say "FAIL: /etc/ssh/ssh_host_* exists in the base clone at settle time ($SSH_HOST_KEYS files); the image still generates host keys at boot (22.04 ssh.service, 24.04 ssh.socket, 26.04 sshd-keygen). Do not publish this candidate."
+    exit 1
+fi
+say "no ssh host keys at settle time"
 STALE='dev-disk-by\x2dlabel-BOOT.device dev-disk-by\x2duuid-8973\x2d8468.device dev-disk-cloud-azure_resource\x2dpart1.device sys-devices-virtual-misc-vmbus\x21hv_kvp.device systemd-fsck@dev-disk-by\x2dlabel-BOOT.service systemd-fsck@dev-disk-by\x2duuid-8973\x2d8468.service systemd-fsck@dev-disk-cloud-azure_resource\x2dpart1.service mnt.mount boot.mount boot-efi.mount'
 systemctl stop $STALE >/dev/null 2>&1 || true
 systemctl reset-failed >/dev/null 2>&1 || true
@@ -842,26 +1186,74 @@ while [ "$i" -lt 150 ]; do
     i=$((i + 1))
     sleep 1
 done
+
+# Start the container engine in the parent before capture. The benchmarked
+# decision: a running dockerd removes ~1.2 s of docker-ready latency per fork,
+# with no resume penalty and a ~40.6 MB (+3.8%) memory layer; the one-off cost
+# is ~17 s at bake. The engine ID is baked in /var/lib/docker/engine-id and is
+# shared by every clone; that is documented, not fixed here.
+if ! systemctl start containerd.service docker.socket docker.service >/dev/null 2>&1; then
+    say "WARN: start containerd/docker returned nonzero; checking docker info"
+fi
+DOCKER_READY=false
+DOCKER_DRIVER=""
+DOCKER_CONTAINERS=0
+d=0
+while [ "$d" -lt 90 ]; do
+    if docker info >/dev/null 2>&1; then
+        DOCKER_DRIVER=$(docker info --format '{{.Driver}}' 2>/dev/null || true)
+        DOCKER_CONTAINERS=$(docker ps -a -q 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$DOCKER_DRIVER" = overlay2 ] && [ "$DOCKER_CONTAINERS" = 0 ]; then
+            DOCKER_READY=true
+            break
+        fi
+    fi
+    d=$((d + 1))
+    sleep 1
+done
+if [ "$DOCKER_READY" != true ]; then
+    say "FAIL: docker did not become healthy with 0 containers on overlay2 (driver=${DOCKER_DRIVER:-none} containers=$DOCKER_CONTAINERS)"
+fi
+# Let the jobs docker queued drain before the final settle verdict.
+j=0
+while [ "$j" -lt 30 ]; do
+    [ "$(jobs_n)" = 0 ] && break
+    j=$((j + 1))
+    sleep 1
+done
+
 SETTINGS_OK=true
 for u in $MASKS; do
     [ "$(systemctl is-enabled "$u" 2>/dev/null)" = masked ] || { SETTINGS_OK=false; say "not masked: $u"; }
 done
 for u in $DISABLES; do
-    [ "$(systemctl is-enabled "$u" 2>/dev/null)" = disabled ] || { SETTINGS_OK=false; say "not disabled: $u"; }
+    _en=$(systemctl is-enabled "$u" 2>/dev/null)
+    case "$u:$_en" in
+        sshd.service:alias|sshd.service:indirect) ;;
+        sshd-keygen.service:static|sshd-keygen.service:indirect) ;;
+        *:disabled) ;;
+        *) SETTINGS_OK=false; say "not disabled: $u ($_en)" ;;
+    esac
 done
+SSH_ACTIVE=false
+for u in ssh.service ssh.socket sshd.service; do
+    [ "$(systemctl is-active "$u" 2>/dev/null)" = active ] && SSH_ACTIVE=true
+done
+[ "$SSH_ACTIVE" = true ] && say "FAIL: an ssh unit is active at capture"
 A_STATE=$(state); A_JOBS=$(jobs_n); A_FAILED=$(failed_units)
 LOCAL_FS=$(systemctl is-active local-fs.target 2>/dev/null || true)
 EMERG=$(systemctl is-active emergency.target 2>/dev/null || true)
 ETH0=$(ip -br addr show eth0 2>/dev/null | awk '{ print $3 }')
 SETTLED=false
-if [ "$A_STATE" = running ] && [ -z "$A_FAILED" ] && [ "$A_JOBS" = 0 ] && [ "$SETTINGS_OK" = true ] && [ "$LOCAL_FS" = active ] && [ "$EMERG" != active ]; then
+if [ "$A_STATE" = running ] && [ -z "$A_FAILED" ] && [ "$A_JOBS" = 0 ] && [ "$SETTINGS_OK" = true ] && [ "$LOCAL_FS" = active ] && [ "$EMERG" != active ] && [ "$DOCKER_READY" = true ] && [ "$SSH_ACTIVE" = false ]; then
     SETTLED=true
 fi
 ELAPSED=$(( $(date +%s) - T0 ))
-JSON=$(printf '{"fstabSha256Before":"%s","before":{"state":"%s","jobs":%s,"failedUnits":"%s","emergencyActive":%s},"emergencyJobsCanceled":%s,"leftEmergencyByIsolate":%s,"maskedUnits":"%s","disabledUnits":"%s","after":{"state":"%s","jobs":%s,"failedUnits":"%s","localFsActive":%s,"emergencyActive":%s,"elapsedSeconds":%s,"eth0":"%s"},"settled":%s}' \
-    "$FSTAB_SHA_BEFORE" "$B_STATE" "$B_JOBS" "$B_FAILED" "$B_EMERGENCY" "$CANCELED" "$B_EMERGENCY" "$MASKS" "$DISABLES" \
+JSON=$(printf '{"fstabSha256Before":"%s","before":{"state":"%s","jobs":%s,"failedUnits":"%s","emergencyActive":%s},"emergencyJobsCanceled":%s,"leftEmergencyByIsolate":%s,"maskedUnits":"%s","unmaskedUnits":"%s","disabledUnits":"%s","after":{"state":"%s","jobs":%s,"failedUnits":"%s","localFsActive":%s,"emergencyActive":%s,"elapsedSeconds":%s,"eth0":"%s"},"docker":{"ready":%s,"driver":"%s","containers":%s},"sshActive":%s,"sshHostKeys":%s,"settled":%s}' \
+    "$FSTAB_SHA_BEFORE" "$B_STATE" "$B_JOBS" "$B_FAILED" "$B_EMERGENCY" "$CANCELED" "$B_EMERGENCY" "$MASKS" "$UNMASK" "$DISABLES" \
     "$A_STATE" "$A_JOBS" "$A_FAILED" "$([ "$LOCAL_FS" = active ] && echo true || echo false)" \
-    "$([ "$EMERG" = active ] && echo true || echo false)" "$ELAPSED" "$ETH0" "$SETTLED")
+    "$([ "$EMERG" = active ] && echo true || echo false)" "$ELAPSED" "$ETH0" \
+    "$DOCKER_READY" "$DOCKER_DRIVER" "$DOCKER_CONTAINERS" "$SSH_ACTIVE" "$SSH_HOST_KEYS" "$SETTLED")
 say "after: state=$A_STATE jobs=$A_JOBS failed=[$A_FAILED] settled=$SETTLED elapsed=${ELAPSED}s"
 echo "$JSON" >>"$LOG" 2>/dev/null || true
 echo "SYSTEMD_BOOT_JSON=$JSON"
@@ -1029,23 +1421,6 @@ capture_candidate() {
     log "published candidate snapshot: $CANDIDATE_SNAPSHOT_ID"
 }
 
-retire_old_candidates() {
-    local snapshots sandboxes record id alias in_use
-    snapshots="$("$AENV_CLI" snapshot ls --output json)" || fail 'could not enumerate snapshots for retention'
-    sandboxes="$("$AENV_CLI" ls --output json)" || fail 'could not enumerate sandboxes for retention safety'
-    while IFS= read -r record; do
-        id="$(jq -r '.snapshotID' <<<"$record")"; in_use=0
-        mapfile -t aliases < <(jq -r '.names[]?' <<<"$record")
-        for alias in "${aliases[@]}"; do
-            if [[ ",$PROTECTED_ALIASES," == *",$alias,"* ]] || jq -e --arg id "$id" --arg alias "$alias" 'any(.[]; (.templateID == $id) or (.alias == $alias))' <<<"$sandboxes" >/dev/null; then
-                in_use=1
-            fi
-        done
-        [[ "$in_use" -eq 0 ]] || { RETENTION_SKIPPED+=("$id:in-use"); continue; }
-        if "$AENV_CLI" template delete "$id" >/dev/null 2>&1; then RETENTION_DELETED+=("$id"); else RETENTION_SKIPPED+=("$id:delete-failed"); fi
-    done < <(jq -c --arg prefix "$FAMILY_PREFIX" --arg keep "$CANDIDATE_ALIAS" '.[] | select(any((.names // [])[]?; startswith($prefix))) | select(any((.names // [])[]?; . == $keep) | not) | select(all((.names // [])[]?; startswith($prefix)))' <<<"$snapshots")
-}
-
 guest_module_metadata_json() {
     jq -n --arg kernel "$GUEST_KERNEL_RELEASE" --arg dir "/lib/modules/$GUEST_KERNEL_RELEASE" \
         --arg builtin_sha256 "$MODULES_BUILTIN_SHA256" --arg modinfo_sha256 "$MODULES_BUILTIN_MODINFO_SHA256" \
@@ -1061,10 +1436,8 @@ guest_module_metadata_json() {
 
 write_provenance() {
     [[ -n "$PROVENANCE_OUTPUT" ]] || PROVENANCE_OUTPUT="$PWD/agentenv-github-x86-${CANDIDATE_ALIAS}.provenance.json"
-    local cfg_hash deleted skipped
+    local cfg_hash
     cfg_hash="$(sha256_file "$REPOSITORY_CONFIG")"
-    deleted="$(printf '%s\n' "${RETENTION_DELETED[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')"
-    skipped="$(printf '%s\n' "${RETENTION_SKIPPED[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')"
     mkdir -p "$(dirname "$PROVENANCE_OUTPUT")"
     jq -n --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg alias "$CANDIDATE_ALIAS" --arg id "$CANDIDATE_SNAPSHOT_ID" \
       --arg rootfs "$ROOTFS_IMAGE" --arg digest "$ROOTFS_DIGEST" --arg pin "$OFFICIAL_IMAGE_PIN" --arg toml "$OFFICIAL_IMAGE_TOML" \
@@ -1074,7 +1447,7 @@ write_provenance() {
       --arg config "$REPOSITORY_CONFIG" --arg config_sha256 "$cfg_hash" --arg family "$FAMILY_PREFIX" \
       --arg rootfs_source_label "$ROOTFS_SOURCE_LABEL" --arg rootfs_version_label "$ROOTFS_VERSION_LABEL" \
       --arg server_kernel "$SERVER_KERNEL_VERSION" --arg server_kernel_digest "$SERVER_KERNEL_DIGEST" --arg server_rootfs_digest "$SERVER_ROOTFS_DIGEST" \
-      --argjson deleted "$deleted" --argjson skipped "$skipped" --arg nested "$NESTED_AGENTENV" --arg kvm_access "$GUEST_KVM_ACCESS" --argjson kernel_server_verified "$KERNEL_SERVER_VERIFIED" --arg kernel_server_check "$KERNEL_SERVER_CHECK" \
+      --arg nested "$NESTED_AGENTENV" --arg kvm_access "$GUEST_KVM_ACCESS" --argjson kernel_server_verified "$KERNEL_SERVER_VERIFIED" --arg kernel_server_check "$KERNEL_SERVER_CHECK" \
       --arg rootfs_server_check "$ROOTFS_SERVER_CHECK" \
       --argjson guest_modules "$(guest_module_metadata_json)" \
       --arg ublk_probe "$UBLK_PROBE_CHECK" --arg ci_runtime "$CI_RUNTIME_SEEDED" \
@@ -1082,21 +1455,35 @@ write_provenance() {
       --argjson shape_base "$SHAPE_BASE" --argjson shape_candidate "$SHAPE_CANDIDATE" \
       --argjson parity_base "$PARITY_RESERVOIR_BASE" --argjson parity_candidate "$PARITY_RESERVOIR_CANDIDATE" \
       --argjson guest_systemd_boot "$(guest_systemd_boot_json)" \
-      '{schemaVersion:1,generatedAt:$generated_at,candidate:{alias:$alias,snapshotID:$id},rootfs:{image:$rootfs,digest:$digest,officialAmd64Pin:$pin,officialImageToml:$toml,officialImageTomlSha256:$toml_sha256,sourceLabel:$rootfs_source_label,versionLabel:$rootfs_version_label,serverRootfsDigestVerified:($rootfs_server_check == "verified"),serverRootfsDigestCheck:$rootfs_server_check},kernel:{image:$kernel,sha256:$kernel_sha256,expectedUnameRelease:$expected_kernel,serverKernelVersion:$server_kernel,serverKernelDigest:$server_kernel_digest,serverRootfsDigest:$server_rootfs_digest},firecracker:{binary:$firecracker,sha256:$firecracker_sha256,version:$firecracker_version},snapshotRepository:{backendDeclared:$backend,endpoint:$endpoint,bucket:$bucket,config:$config,configSha256:$config_sha256,backendEvidence:"operator-supplied active-config path; AgentENV API does not expose backend identity"},resources:{cpuCount:$cpus,memoryMiB:$memory_mib,storageGiB:$storage_gb,baseClone:$shape_base,candidateRestore:$shape_candidate,snapshotShapeEnforced:true},retention:{familyPrefix:$family,deletedSnapshotIDs:$deleted,skippedSnapshotIDs:$skipped,managedLayersGarbageCollected:false},validation:{coldBoot:true,restoredClone:true,serverKernelMetadataVerified:$kernel_server_verified,serverKernelMetadataCheck:$kernel_server_check,productionPoolSwitched:false,nestedAgentENV:$nested,guestKvmAccess:$kvm_access,guestModuleMetadata:$guest_modules,ublkAbiProbe:$ublk_probe,ciRuntimeSeeded:$ci_runtime,parityReservoir:{baseClone:$parity_base,candidateRestore:$parity_candidate},guestSystemdBoot:$guest_systemd_boot}}' > "$PROVENANCE_OUTPUT"
+      --argjson preflight "$PREFLIGHT_RESULT" --arg preflight_status "$PREFLIGHT_STATUS" --arg preflight_output "$PREFLIGHT_OUTPUT" \
+      --argjson retirement "$RETIREMENT_MANIFEST" --arg retirement_status "$RETIREMENT_STATUS" --arg retirement_output "$RETIREMENT_OUTPUT" \
+      --arg preflight_script "$PREFLIGHT_SCRIPT" --argjson preflight_require_vmgenid "$PREFLIGHT_REQUIRE_VMGENID" \
+      --argjson preflight_latency "$PREFLIGHT_LATENCY" --argjson preflight_siblings "$PREFLIGHT_SIBLINGS" \
+      --arg preflight_waive "$PREFLIGHT_WAIVE" --arg preflight_waive_reason "$PREFLIGHT_WAIVE_REASON" \
+      --arg image_scan_status "$IMAGE_SCAN_STATUS" --arg image_scan_script "$IMAGE_SCAN_SCRIPT" \
+      --arg image_scan_sha256 "$IMAGE_SCAN_SHA256" \
+      --arg evidence_status "$EVIDENCE_PUBLISH_STATUS" --arg evidence_script "$EVIDENCE_PUBLISH_SCRIPT" \
+      --arg evidence_sha256 "$EVIDENCE_PUBLISH_SHA256" --arg evidence_output "$EVIDENCE_PUBLISH_OUTPUT" \
+      --arg evidence_retry "$EVIDENCE_RETRY_FILE" \
+      '{schemaVersion:1,generatedAt:$generated_at,candidate:{alias:$alias,snapshotID:$id},rootfs:{image:$rootfs,digest:$digest,officialAmd64Pin:$pin,officialImageToml:$toml,officialImageTomlSha256:$toml_sha256,sourceLabel:$rootfs_source_label,versionLabel:$rootfs_version_label,serverRootfsDigestVerified:($rootfs_server_check == "verified"),serverRootfsDigestCheck:$rootfs_server_check},kernel:{image:$kernel,sha256:$kernel_sha256,expectedUnameRelease:$expected_kernel,serverKernelVersion:$server_kernel,serverKernelDigest:$server_kernel_digest,serverRootfsDigest:$server_rootfs_digest},firecracker:{binary:$firecracker,sha256:$firecracker_sha256,version:$firecracker_version},snapshotRepository:{backendDeclared:$backend,endpoint:$endpoint,bucket:$bucket,config:$config,configSha256:$config_sha256,backendEvidence:"operator-supplied active-config path; AgentENV API does not expose backend identity"},resources:{cpuCount:$cpus,memoryMiB:$memory_mib,storageGiB:$storage_gb,baseClone:$shape_base,candidateRestore:$shape_candidate,snapshotShapeEnforced:true},retention:{familyPrefix:$family,manifest:$retirement,managedLayersGarbageCollected:false},validation:{coldBoot:true,restoredClone:true,serverKernelMetadataVerified:$kernel_server_verified,serverKernelMetadataCheck:$kernel_server_check,productionPoolSwitched:false,nestedAgentENV:$nested,guestKvmAccess:$kvm_access,guestModuleMetadata:$guest_modules,ublkAbiProbe:$ublk_probe,ciRuntimeSeeded:$ci_runtime,parityReservoir:{baseClone:$parity_base,candidateRestore:$parity_candidate},guestSystemdBoot:$guest_systemd_boot},preflight:{status:$preflight_status,entrypoint:$preflight_script,output:$preflight_output,requireVmgenid:$preflight_require_vmgenid,latencyResumes:$preflight_latency,siblings:$preflight_siblings,waivers:($preflight_waive|split(",")|map(select(length>0)|tonumber)),waiverReason:$preflight_waive_reason,result:$preflight},retirement:{status:$retirement_status,manifest:$retirement,output:$retirement_output} ,imageScan:{status:$image_scan_status,script:$image_scan_script,scriptSha256:$image_scan_sha256},evidencePublish:{status:$evidence_status,script:$evidence_script,scriptSha256:$evidence_sha256,retryFile:$evidence_retry}}' > "$PROVENANCE_OUTPUT"
 
 }
 
 main() {
+    trap 'exit 130' INT TERM
     trap cleanup EXIT
     parse_args "$@"
+    validate_preflight_options
     require_cmd python3; require_cmd jq; require_cmd sha256sum; require_cmd awk; require_cmd sleep; require_cmd tar
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agentenv-github-x86.XXXXXX")"
     acquire_lock; prepare_credentials; read_official_pin; verify_rootfs_manifest; verify_host_and_r2; new_alias
+    run_image_scan
     build_base_snapshot
     BASE_CLONE="$("$AENV_CLI" start "$BASE_SNAPSHOT" --timeout "$TIMEOUT_SECS" -d | awk 'NF { v=$NF } END { print v }')"
     [[ -n "$BASE_CLONE" ]] || fail 'could not start build-golden snapshot clone'
     validate_clone "$BASE_CLONE" finalize
     capture_candidate
+    enforce_preflight_gate
     "$AENV_CLI" delete "$BASE_CLONE" >/dev/null 2>&1 || true; BASE_CLONE=""
     CANDIDATE_CLONE="$("$AENV_CLI" start "$CANDIDATE_ALIAS" --timeout "$TIMEOUT_SECS" -d | awk 'NF { v=$NF } END { print v }')"
     [[ -n "$CANDIDATE_CLONE" ]] || fail 'could not restore candidate alias'
@@ -1107,7 +1494,9 @@ main() {
     else
         fail 'candidate validated but temporary build-golden snapshot could not be deleted'
     fi
-    retire_old_candidates
+    run_retirement
+    write_provenance
+    run_evidence_publish
     write_provenance
     log "validated inactive candidate $CANDIDATE_ALIAS"
 }

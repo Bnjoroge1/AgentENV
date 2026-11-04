@@ -22,10 +22,10 @@ relying on `~`.
 
 The bake needs:
 
-- pinned guest kernel `/var/lib/aenv/deps/kernel/6.18.0-preloop2/vmlinux.bin`
+- pinned guest kernel `/var/lib/aenv/deps/kernel/6.18.0-preloop3/vmlinux.bin`
   with `modules.builtin`/`modules.builtin.modinfo` beside it. The current
   wrapper uses the built-in-metadata mode (`--modules-metadata-dir`, no
-  `--modules-dir`), and `--expected-kernel 6.18.0-preloop2` must equal both the
+  `--modules-dir`), and `--expected-kernel 6.18.0-preloop3` must equal both the
   kernel image directory name and the guest's `uname -r`;
 - Firecracker `/var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker`;
 - regctl and the AgentENV repository config that selects the authenticated
@@ -61,11 +61,14 @@ Everything lives under the operator's home directory on cpane, outside `/tmp`:
 | `~/aenv-bake/bin/regctl` | regctl v0.11.5, used for OCI manifest/config provenance |
 | `~/aenv-bake/bin/nested-kvm-probe` | static KVM ioctl probe |
 | `~/aenv-bake/bin/bpfprobe` | static eBPF probe (`kernel/bpfprobe.c`) |
+| `~/aenv-bake/bake-cpane/preflight/` | deployed `scripts/bake-cpane/preflight/` (gate entrypoint, guest scanner, schema) |
+| `~/aenv-bake/bake-cpane/retire-old-goldens.sh`, `retire_old_goldens.py` | family retention: dry-run by default, `--apply` after the gate; deletes this bake's builder pack |
+| `~/aenv-bake/bake-cpane/prune-orphan-layers.sh`, `prune_orphan_layers.py` | managed-layer orphan report (dry-run); no automatic GC |
 | `~/aenv-bake/runner-0.34.4/preloop-runner` | released runner bundle |
 | `~/bake-series.sh` | deployed `scripts/bake-cpane/bake-series.sh` |
 | `~/guest-verify.sh` | deployed `scripts/bake-cpane/guest-verify.sh` |
 | `~/aenv-bake-tmp/` | `TMPDIR` for bakes and the single-bake lock |
-| `~/aenv-golden-<series>-provenance.json` | provenance output per series |
+| `~/aenv-golden-<series>-<alias>.provenance.json` | provenance output per candidate alias |
 | `~/preloop-build/` | Preloop checkout/build (CLI, `official-image.toml`) |
 
 Deploy after changing a script in the repository:
@@ -74,7 +77,10 @@ Deploy after changing a script in the repository:
 scp scripts/bake-github-x86-golden.sh cpane:~/aenv-bake/
 scp scripts/bake-cpane/bake-series.sh cpane:~/bake-series.sh
 scp scripts/bake-cpane/guest-verify.sh cpane:~/guest-verify.sh
-ssh cpane 'chmod 0755 ~/aenv-bake/bake-github-x86-golden.sh ~/bake-series.sh ~/guest-verify.sh'
+scp scripts/bake-cpane/retire-old-goldens.sh scripts/bake-cpane/retire_old_goldens.py \
+    scripts/bake-cpane/prune-orphan-layers.sh scripts/bake-cpane/prune_orphan_layers.py \
+    scripts/bake-cpane/repo_inventory.py cpane:~/aenv-bake/bake-cpane/
+ssh cpane 'chmod 0755 ~/aenv-bake/bake-github-x86-golden.sh ~/bake-series.sh ~/guest-verify.sh ~/aenv-bake/bake-cpane/*.sh'
 ```
 
 This layout exists because the earlier tooling lived in `/tmp`: one reboot wiped
@@ -120,9 +126,9 @@ matters.
 
 ## Invocation
 
-The wrapper is the current invocation. It pins the kernel, Firecracker,
-regctl/probe paths and the resource tuple, keeps `TMPDIR` and the lock in
-`~/aenv-bake-tmp`, protects the rollback aliases, and passes
+The wrapper is the current invocation. It pins the kernel from `BAKE_KERNEL`,
+Firecracker, regctl/probe paths and the resource tuple, keeps `TMPDIR` and the
+lock in `~/aenv-bake-tmp`, protects the rollback aliases, and passes
 `--allow-non-dogfood`:
 
 ```bash
@@ -143,11 +149,20 @@ for hours.
 `bake-series.sh SERIES ROOTFS_REF@DIGEST ALIAS [EXTRA_PROTECTED]` accepts
 `22.04`, `24.04`, and `26.04`, derives the alias family
 `preloop-x86-github<series>-`, and writes the provenance to
-`$HOME/aenv-golden-<series>-provenance.json` — for a `sudo -i` run that is
+`$HOME/aenv-golden-<series>-<alias>.provenance.json` — for a `sudo -i` run that is
 `/root`, so copy it out or set `HOME` to the operator's. It passes
 `--cpus 4 --memory-mib 8192 --storage-gb 64`; that tuple is captured in the
 snapshot forever. Overrides: `BAKE_HOME`, `BAKE_TMPDIR`, `PRELOOP_BUILD`,
-`BAKE_RUNNER_BUNDLE`.
+`BAKE_RUNNER_BUNDLE`, `BAKE_KERNEL`.
+
+`BAKE_KERNEL` defaults to `6.18.0-preloop3` and names both the kernel image
+directory (`/var/lib/aenv/deps/kernel/$BAKE_KERNEL/vmlinux.bin`) and
+`--expected-kernel`. The supported kernel is the latest preloop release; use
+`BAKE_KERNEL` only to select a different installed release. The wrapper parses
+`preloopN` and adds `--require-vmgenid` when `N >= 3`, and the preflight also
+treats preloop3+ as requiring VMGenID even when run standalone. A captured
+snapshot keeps the kernel it was baked with; changing `BAKE_KERNEL` affects
+only the next bake.
 
 Every series is baked with `--rootfs-source-ref` set to the official 24.04 amd64
 pin, which the wrapper hardcodes. That flag is the provenance gate that
@@ -157,7 +172,9 @@ series is proven by the rootfs manifest's `ubuntu22-*`/`ubuntu26-*` version).
 
 Direct invocation of the underlying script is still supported and is the only
 way to change a pin the wrapper hardcodes; `--help` lists every flag, and every
-flag has an `AENV_GITHUB_X86_*` environment variable. The variables worth
+flag has an `AENV_GITHUB_X86_*` environment variable. Retention is configurable
+with `--retire-keep N` (default 1, meaning the published alias plus N-1 older
+family aliases) and `--retirement-output PATH`. The variables worth
 knowing:
 
 | Variable | Meaning |
@@ -170,7 +187,12 @@ knowing:
 | `AENV_GITHUB_X86_CPUS`, `AENV_GITHUB_X86_MEMORY_MIB`, `AENV_GITHUB_X86_STORAGE_GB` | captured resource tuple |
 | `AENV_GITHUB_X86_MODULES_DIR`, `AENV_GITHUB_X86_MODULES_METADATA_DIR`, `AENV_GITHUB_X86_ALLOW_NON_DOGFOOD` | full module tree, built-in metadata directory, skip the nested-AgentENV gate |
 | `AENV_GITHUB_X86_PROVENANCE_OUTPUT`, `AENV_GITHUB_X86_LOCK_FILE` | provenance JSON, single-bake lock (default `${TMPDIR:-/tmp}/agentenv-github-x86-golden.lock`) |
+| `AENV_GITHUB_X86_PREFLIGHT_{SCRIPT,VALIDATOR,OUTPUT,REQUIRE_VMGENID,LATENCY,SIBLINGS}` | preflight entrypoint/validator, JSON path, VMGenID enforcement, latency resumes, sibling count |
+| `AENV_GITHUB_X86_IMAGE_SCAN_SCRIPT`, `AENV_GITHUB_X86_EVIDENCE_PUBLISH_SCRIPT`, `AENV_GITHUB_X86_EVIDENCE_RETRY_FILE` | early image-layer scan, optional evidence hook, retry JSONL path |
+| `AENV_GITHUB_X86_RETIRE_SCRIPT`, `AENV_GITHUB_X86_RETIRE_KEEP`, `AENV_GITHUB_X86_RETIREMENT_OUTPUT` | retention entrypoint, number of family aliases to keep including the published one (default 1), manifest path |
 | `AENV_URL`, `AENV_API_KEY` | temporary `0600` aenv credentials; otherwise the existing `aenv auth` credentials are used |
+
+Waivers and `--skip-preflight` are CLI-only; no environment variable can set them.
 
 `PRELOOP_VM_BACKEND`, `PRELOOP_REQUIRE_BASE_DIGEST`, `PRELOOP_RUNNER_BASE_IMAGE`,
 `PRELOOP_GOLDEN_NAME_PREFIX`, and `PRELOOP_RUNNER_{CPUS,MEMORY_MIB,STORAGE_GB}`
@@ -178,7 +200,7 @@ are set by the script for `build-golden`; do not set them yourself.
 
 ## Expected cost
 
-Measured on cpane for the `6.18.0-preloop2` candidates:
+Measured on cpane for the historical `6.18.0-preloop2` p1 candidates:
 
 - The alias is named before `build-golden`, and the candidate snapshot appears
   11–13 minutes later; the restored validation clone starts about 3 minutes
@@ -255,15 +277,23 @@ Accepted warnings — everything else is a finding:
 
 | Warning | Why it is benign today |
 |---|---|
-| `identity.ssh-host-keys` | host keys are older than boot; the bake now masks `ssh.service`/`ssh.socket`, so this clears on the next bake |
 | `identity.listeners-agent` | the guest agent listens on `:49983` |
 | `docker.cgroup-delegation` | cgroup controllers are visible inside containers |
 | `runner.toolcache-python` | the toolcache python3 probe finds no runnable interpreter |
 | `system.nofile` | `ulimit -n` is 1024 |
 | `absence.users` | the image ships an extra login user `ubuntu` |
 
-Current baseline: `fails=0` and `warns=5` on 22.04, `warns=6` on 24.04 and
-26.04.
+`identity.ssh-host-keys` is **not** accepted anymore: baked host keys are a
+FAIL in `guest-verify.sh` and in preflight item 2, because they are a shared
+private key in every clone. The row used to be a WARN; the next image bake
+removes the keys.
+
+The last measured `guest-verify.sh` baseline (before the dockerd-in-parent and
+ssh-disable changes) was `fails=0` and `warns=4` on 22.04, `warns=5` on 24.04
+and 26.04; re-measure it on the next bake. The three 2026-11-04 candidates now report
+`fails=1` (`identity.ssh-host-keys`) because that check was raised from WARN to
+FAIL; they are inactive inspection candidates, not promotable (see
+[Current goldens](#current-goldens-retired-p1-candidates)).
 
 ### eBPF
 
@@ -273,12 +303,231 @@ was verified on all three current candidates. Use the static build; the prebuilt
 observer runs on 22.04 even though it carries weak `GLIBC_2.39` symbol
 references.
 
-## Current goldens
+## Pre-flight gate (25 items)
 
-The three candidates recorded on 2026-11-04 (the aliases carry the 20261103
-stamp) were baked with kernel `6.18.0-preloop2`, Firecracker 1.16.1-preloop1, and
-the released runner. All three are **inactive candidates**: production is not
-switched, and nothing in Preloop references these alias families.
+The bake now runs the 25-item checklist from
+`scripts/bake-cpane/preflight/run-preflight.sh` immediately after capture and
+before the candidate is used for validation; its siblings start from the
+resolved snapshot ID, not the alias. The full result is embedded in the bake
+provenance under `preflight.result`; `preflight.status` is `pass`, `fail`, or
+`skipped`. A FAIL is refused unless explicitly waived. The detailed table and
+the design are in
+[GitHub Ubuntu x86_64 golden bake § Pre-flight gate](./github-x86-golden-bake.md#pre-flight-gate);
+this section is the operator's summary.
+
+| Item | Check | Gate |
+|---|---|---|
+| 1 | machine-id empty, or unique after reseal | FAIL |
+| 2 | no SSH host keys at capture; ssh and ssh.socket disabled/masked | FAIL |
+| 3 | no /var/lib/systemd/random-seed at all | FAIL |
+| 4 | no runner registration; runner unconfigured | FAIL |
+| 5 | no credentials/private keys/PFX/history/journal hits; binary-safe, timeout/error fails | FAIL |
+| 6 | generic hostname and no network residue | FAIL |
+| 7 | `/tmp`, apt cache, swap | WARN |
+| 8 | ACPI + VMGenID in the kernel | FAIL for preloop3+ (or `--require-vmgenid`); WARN older |
+| 9 | dmesg/sysfs VMGenID evidence | FAIL for preloop3+ (or `--require-vmgenid`); WARN older |
+| 10 | rdrand/rdseed | FAIL |
+| 11 | virtio-rng state recorded | WARN until the entropy decision |
+| 12 | `clocksource=kvm-clock` | FAIL |
+| 13 | versions recorded (`/etc/preloop-bake.json`) | FAIL when absent |
+| 14 | full boot and >=30 s idle | FAIL |
+| 15 | no builder credentials in the VM | FAIL |
+| 16 | memory scan: real secret material | FAIL on any non-allowlisted hit or incomplete coverage |
+| 17 | no tenant data/job history | FAIL |
+| 18 | long-lived processes/connections; ssh unit state | WARN |
+| 19 | dockerd healthy in the captured parent (overlay2, images, 0 containers) | FAIL |
+| 20 | one capture, conditionally downgraded only when items 8/9 and 21 PASS | FAIL or recorded WARN |
+| 21 | per-clone reseal measured | FAIL |
+| 22 | clock within 1 s of host | FAIL |
+| 23 | resume latency/time-to-ready | FAIL when no resume is ready; WARN if skipped |
+| 24 | every host class | NA (one host class) |
+| 25 | cold-cache vs cached-start | NA |
+
+Severity policy: **FAIL blocks publication**, WARN and NA do not. Item 19 is a
+hard FAIL: the settle step unmasks and starts containerd/docker, waits for
+`docker info` (overlay2, zero containers), and fails before capture if it
+cannot, so a captured parent with an inactive/masked daemon is a failed bake.
+Item 11 remains WARN until the virtio-rng decision. Items 8/9
+are REQUIRED (FAIL when absent) for preloop3 and later; the preflight detects
+`preloopN` from the guest and the wrapper also passes `--require-vmgenid`.
+Only kernels older than preloop3 get the legacy WARN. Item 16's scanner allowlists only static SHA-256
+hashes of exact known false-positive values: libunistring/libgnutls fixtures and
+Go runtime rodata concatenations (the `gho_brew...` and base64-looking `AKIA...`
+strings). There is no prefix or substring allowlist; any non-allowlisted
+`gh[pous]_`, `AKIA`, private-key or other hit is FAIL, and short/incomplete
+kcore coverage is an infrastructure FAIL. Item 20 is not a blanket waiver: it
+becomes WARN only when
+items 8/9 PASS (required for preloop3+) and item 21 PASS in the same run; the
+reason and evidence item numbers are recorded in provenance
+(`conditionalWaivers`).
+
+Waivers are CLI-only (environment variables cannot weaken the gate), explicit and recorded:
+
+```bash
+--preflight-waive 19 --preflight-waive-reason "docker-parent policy does not apply to this series"
+```
+
+Items **1, 2, 3, 4, 5, 16 and 20 are non-waivable**. Item 21 is waivable only
+while the server does not advertise `[sandbox] clone_reseal`; once that
+capability is active, a failing measured reseal is refused even with a waiver.
+A waiver attempt on a protected item is rejected by the shell and by the
+preflight parser. Items 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21
+(while `clone_reseal` is absent), 22, 23, 24 and 25 may be waived explicitly,
+but an infrastructure/unproven failure is never waived and the refusal is
+recorded.
+
+A waived FAIL still appears as FAIL in the JSON with `"waived": true` and the
+reason; `gate.status` passes. `--skip-preflight` is refused without
+`--i-know-this-publishes-an-unchecked-golden`, and both are written to
+provenance. The image-layer hook is `--image-scan-script PATH`; it runs before
+the first VM, fails the bake early, and records `imageScan.status` (WARN when
+the script is absent until gh-runner-images ships `scan-image.sh`).
+
+### Run it standalone
+
+```bash
+~/aenv-bake/bake-cpane/preflight/run-preflight.sh \
+  preloop-x86-github24-parity-618-20261103 \
+  --series 24 --out ~/aenv-bake/bake-cpane/preflight/github24.preflight.json \
+  --measure-latency 10 --work-dir ~/aenv-bake/bake-cpane/preflight/work
+```
+
+The tooling is in the repository under `scripts/bake-cpane/preflight/`; the
+copy on cpane is a deploy. The bake defaults to
+`bake-cpane/preflight/run-preflight.sh` next to the script; when the deployed
+wrapper lives elsewhere (for example `~/aenv-bake/bake-github-x86-golden.sh`),
+set `AENV_GITHUB_X86_PREFLIGHT_SCRIPT=~/aenv-bake/bake-cpane/preflight/run-preflight.sh`
+so the gate uses the deployed copy. It starts and deletes its own siblings, runs
+the CRNG stream test immediately after start, then the memory scan as the first
+guest command (before any key file is read), and never writes to the snapshot or
+alias. Defaults: 3 siblings, 30 latency
+resumes. `--measure-latency 0` skips item 23. `--work-dir` creates a private 0700
+`run-*` child and only that child is removed; the supplied directory and its
+other contents are never deleted. `--keep-work` keeps the child.
+`--stream-bytes` pins the CRNG window (floor 32 MiB). Validate the output with
+`validate-preflight.py <json>`. Exit status is 0 pass, 1 runtime/error, 2
+gate/argument failure; the bake treats any non-zero as refusal.
+
+### Trust boundary
+
+The checks run inside the image under test, as root, and invoke image-supplied
+binaries (`ssh-keygen`, `docker`, `systemctl`, `grep`, …). A malicious image can
+lie to the gate; this is a hygiene measurement, not remote attestation. The
+harness scripts are uploaded into the ephemeral clone under `/tmp`; the
+snapshot, alias and host are never written. Treat a pass as necessary, not
+sufficient, and keep the image source and build provenance independent.
+
+### The offset-aware lesson
+
+DIFFER rows such as "first 32 bytes" and "uuid x5" are **false negatives** for a
+cloned CRNG: siblings sit at different offsets of one stream, so their first
+bytes differ even when the state was cloned. The gate therefore uses the
+offset-aware overlap search (`stream-overlap.sh`, 64 MiB default / 32 MiB
+floor per sibling, 8 KiB anchors every 64 KiB, both alignments, 128 KiB
+detection floor). A positive run proves a clone; **no positive run is
+UNPROVEN** and fails items 20/21 unless item 21 has independent reseed evidence
+and unique identity. `--stream-bytes` pins the window in the preflight and
+`PREFLIGHT_STREAM_BYTES` cannot lower it below 32 MiB. Never "fix" a red CRNG
+test by comparing first bytes.
+
+## Guest unit state at capture
+
+The source of truth for this section is `guest_systemd_settle_script` in the
+bake; the independent measured unit-state table is still being produced by the
+unit-state audit. (Placeholder: add that table when it lands; do not infer it
+from this prose.)
+
+- **Docker/containerd are running in the parent.** The settle script removes
+  them from the mask list, runs `systemctl unmask containerd.service
+  docker.socket docker.service` (this also neutralizes an image-side mask owned
+  by gh-runner-images), starts them, and polls `docker info` until the driver is
+  `overlay2`, at least one image is present, and `docker ps -a` is empty. It
+  fails the bake otherwise. This settle runs inside `validate_clone BASE
+  finalize`, which is called **before `capture_candidate`**; a docker failure
+  therefore aborts the bake before any candidate snapshot exists. This costs
+  about 17 s at bake and buys ~1.2 s of
+  docker-ready latency per fork; the measured trade was +40.6 MB memory layer
+  (+3.8%) and +0.95 MB rootfs, no resume penalty.
+- **The Docker engine ID is shared.** `/var/lib/docker/engine-id` is baked in
+  the rootfs, so every clone reports the same engine ID even though the daemon
+  is running. Documented; not fixed here.
+- **SSH is disabled, stopped and NOT masked.** `ssh.service`, `ssh.socket`, `sshd.service` and `sshd-keygen.service` (when
+  the series has them) are unmasked, stopped and disabled so
+  a workflow inside a clone can `systemctl start ssh`. The image's own golden
+  boot can still create host keys before the disable runs: 22.04 has
+  `ssh.service` enabled; 24.04 has `ssh.socket` enabled and creates keys on the
+  first connection; 26.04 runs `sshd-keygen.service` because
+  `ConditionFirstBoot=yes` fires when the image machine-id is truncated. The
+  image-side fix removes those enablement symlinks; the bake also FAILs at
+  settle time if any `/etc/ssh/ssh_host_*` exists, and `guest-verify.sh` FAILs
+  on any host key at capture regardless of mtime. Items 2/5 keep the
+  post-capture check, and item 18 records the unit states.
+- **The image-side source of the old docker/ssh masks.** The only
+  docker/containerd/ssh mask in this repository was the settle script's old
+  `MASKS` list; it is gone. If the image itself masks these units, that mask is
+  owned by gh-runner-images; the settle's unconditional unmask handles docker,
+  and ssh is explicitly disabled (not masked) after any image state. This
+  document does not claim what the current image contains.
+
+Evidence publish is an optional post-publication hook: after the gate passes and
+the candidate is validated, the bake calls
+`<path> --digest <image@digest> --provenance <json> --preflight <json>
+--alias <alias> --snapshot-id <id> --kernel <uname-r> --firecracker <version>`.
+A failure is a loud WARN, never a bake failure, and appends the digest plus the
+exact argument vector to `$HOME/aenv-bake/evidence-retry.jsonl` (no secrets).
+The provenance records status, script hash and retry path; the hook output stays
+in the transient work directory.
+It is skipped and recorded when absent.
+
+## Current goldens (retired p1 candidates)
+
+The three p1 candidates recorded on 2026-11-04 (aliases carry the 20261103
+stamp) were baked with `6.18.0-preloop2` and are **retired inspection/rollback
+candidates**. All three FAIL the fail-closed gate and are inactive inspection
+candidates; **no promotion is allowed from this set**. The 2026-11-04 audit
+listed items **1, 2, 3, 5, 8, 9, 11, 12, 16, 19, 20 and 21**. After the scanner
+allowlist fix, item 16 is PASS on the 24.04 candidate (the audit's `AKIA` and
+`gho_` hits were exact known false positives: a libunistring fixture and Go
+runtime rodata, not credentials), so the 24.04 real FAILs are **1, 2, 3, 5, 12,
+19, 20 and 21** (item 19 is a hard FAIL because docker is not running in the
+captured parent), item **11** a policy WARN (virtio-rng undecided), and
+items **8/9** WARN because preloop2 has no ACPI/VMGenID (they become FAIL for
+preloop3+ or with `--require-vmgenid`). Re-measure 22.04/26.04 with the corrected
+scanner before quoting their item-16 state. The historical audit JSON is under
+`~/golden-audit/*.preflight.json`; it is not the permanent verdict.
+
+The **next bake** — preloop3 (ACPI/VMGenID) + the gh-runner-images hygiene image
+(no host keys/snakeoil/random-seed) + a clone-reseal-capable server — is
+expected to pass the gate. Read the preflight result against this table; any
+other FAIL means do not publish.
+
+| Items | Expected result for the upcoming 24.04 bake |
+|---|---|
+| 1, 2, 3, 4, 5, 6, 10, 12, 13, 14, 15, 16, 17, 19, 21, 22 | **PASS** |
+| 8, 9 | **PASS** is mandatory for preloop3+; with `--require-vmgenid` a missing ACPI/VMGenID is FAIL, not WARN |
+| 20 | **PASS**, or the recorded **conditional WARN** only when 8/9/21 PASS in the same run; FAIL means not ready |
+| 7, 11, 18, 23 | **WARN allowed** (non-blocking); 11 is the undecided virtio-rng policy |
+| 24, 25 | **NA** (one host class; no cold-cache host) |
+
+Items 1/2/3/5/16/19/21 are the hard hygiene/identity rows and must PASS. Item 20
+never passes on a standalone run and must not FAIL for the bake when the
+conditional mitigation is complete. Items 24/25 are NA by nature and do not
+block. Any FAIL not listed here, or an item 20 FAIL, is a stop.
+
+Documented exceptions (not gate items):
+
+- the Docker engine ID is baked in `/var/lib/docker/engine-id` and is shared by
+  every clone;
+- ASLR and the optional user-space canary can show shared state in the parent;
+  this is informational, not a gate verdict;
+- a state-holding user-space PRNG in the parent can be cloned; that limitation
+  is documented, and the clone reseal + item 21 are the protection.
+
+Item 21 is measured and remains FAIL on a cloned CRNG. It may be waived only
+while the server has no `[sandbox] clone_reseal` capability; once that
+capability is active, a failing measured reseal is non-waivable. A waiver is
+recorded, but the current three candidates still cannot publish because items
+1/2/3/5/20 are non-waivable.
 
 | Series | Snapshot | Candidate alias | Image |
 |---|---|---|---|
@@ -286,11 +535,16 @@ switched, and nothing in Preloop references these alias families.
 | 24.04 | `01a19f47-2a8d-7dc1-b6e7-c72ebe3cca36` | `preloop-x86-github24-parity-618-20261103` | `ghcr.io/preloopdev/gh-runner-images:ubuntu24-parity-amd64-v20261103p1@sha256:729411ef05995821d19f8df0977c32397726f4a97a9eba0c2eb5aa7ab87872b9` |
 | 26.04 | `01a1a0e6-2764-7313-9a81-d6cf2a9ac732` | `preloop-x86-github26-parity-618-20261103` | `ghcr.io/preloopdev/gh-runner-images:ubuntu26-parity-amd64-v20261103p1@sha256:1f2a24deb526a6695a39c4f231b9d9718cf07c93e81aab0e9c5ba80fc15f7c70` |
 
-| Series | Verify | R2 | eBPF |
+| Series | Verify (pre-gate audit) | R2 | eBPF |
 |---|---|---|---|
 | 22.04 | fails=0 warns=5 | all referenced managed layers present (27/27) | pass |
 | 24.04 | fails=0 warns=6 | all referenced managed layers present (26/26) | pass |
 | 26.04 | fails=0 warns=6 | all referenced managed layers present (27/27) | pass |
+
+The Verify column is the 2026-11-04 pre-gate audit. It predates the
+`identity.ssh-host-keys` change from WARN to FAIL and the fail-closed item-16
+scanner; do not read it as the current verdict. All three candidates are
+non-promotable.
 
 The 22.04 image has 21 layers: the 20-layer base (`sha256:5740691b…`) plus the
 udev layer, which 22.04 alone needed because its base did not install udev
@@ -468,8 +722,10 @@ Do not assume any of the Preloop golden automation reaches these snapshots:
   aimed at the smolvm artifacts. The bake emits no SBOM and no package list, so
   freshness and CVE state of these snapshots are the operator's problem.
 - **Retention is the only automatic part.** The bake enumerates its alias family
-  and deletes older candidates through `aenv template delete`, skipping
-  protected aliases and snapshots referenced by live sandboxes.
+  and deletes older candidates through `retire-old-goldens.sh --apply`, skipping
+  protected aliases, live sandboxes, other series, and unknown names; it also
+  deletes this bake's builder pack. Layer orphan pruning is a dry-run report,
+  not an automatic GC.
 
 ## Switch-over (engine side)
 
@@ -505,7 +761,7 @@ environment files are the `engine.env.bak-*` copies beside `engine.env`.
 
 Verify after the cut-over with a real job (`aenv ls` must show the baked
 `cpuCount`/`memoryMB`/`diskSizeMB` for sandboxes started from the alias) and with
-`jq .validation.parityReservoir "$HOME/aenv-golden-<series>-provenance.json"` to
+`jq .validation.parityReservoir "$HOME/aenv-golden-<series>-<alias>.provenance.json"` to
 see which parity items the bake still reported as warnings.
 
 ## Known issues
@@ -517,5 +773,9 @@ see which parity items the bake still reported as warnings.
   `${{ runner.temp }}` is used in job-level `env`; `bake-github-x86-golden.yml`
   is fixed on the bake branch, `kernel-rebuild.yml` still carries it. They do not
   gate a bake; run the script by hand.
-- `guest-verify.sh` warns about host keys older than boot on goldens baked
-  before the sshd masks landed; rebake to clear it.
+- `guest-verify.sh` and preflight items 2/5 FAIL on any baked SSH host key.
+  The image's own boot can create them (22.04 `ssh.service` enabled, 24.04
+  `ssh.socket` enabled, 26.04 `sshd-keygen.service` first-boot condition); a
+  bake-time disable cannot prevent that boot. Wait for the gh-runner-images
+  enablement-symlink fix, then rebake. The bake settle also fails before capture
+  if `/etc/ssh/ssh_host_*` exists.

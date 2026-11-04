@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/preloopdev/AgentENV-private/scripts/bake-cpane/preflight/preflight.schema.json",
+  "title": "AgentENV golden pre-flight provenance",
+  "description": "The 25-item checklist result. The 2026-11-04 audit files under golden-audit/*.preflight.json are valid examples; run-preflight.sh adds gate/policy/waivers.",
+  "type": "object",
+  "required": ["series", "alias", "snapshotId", "imageDigest", "ranAt", "host", "items", "siblingTest", "measured"],
+  "properties": {
+    "series": {"type": "string", "pattern": "^github[0-9]{2}$"},
+    "alias": {"type": "string", "minLength": 1},
+    "snapshotId": {"type": ["string", "null"]},
+    "imageDigest": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-fA-F]{64}$"},
+    "ranAt": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "host": {
+      "type": "object",
+      "required": ["name", "cpu", "cpuThreads", "cpuFlagsRng", "microcode", "hostKernel", "firecracker", "cpuTemplate"],
+      "properties": {
+        "name": {"type": "string"},
+        "cpu": {"type": "string"},
+        "cpuThreads": {"type": "integer", "minimum": 1},
+        "cpuFlagsRng": {"type": "array", "items": {"type": "string"}},
+        "microcode": {"type": "string"},
+        "hostKernel": {"type": "string"},
+        "firecracker": {"type": "string"},
+        "firecrackerSha256": {"type": "string"},
+        "cpuTemplate": {"type": "string"},
+        "guestKernel": {"type": "string"},
+        "guestKernelSha256": {"type": "string"},
+        "virtualizationMode": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "items": {
+      "type": "object",
+      "required": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25"],
+      "patternProperties": {
+        "^(?:[1-9]|1[0-9]|2[0-5])$": {
+          "type": "object",
+          "required": ["section", "title", "status", "evidence", "method"],
+          "properties": {
+            "section": {"enum": ["BUILD", "SNAP", "COMPAT"]},
+            "title": {"type": "string", "minLength": 1},
+            "status": {"enum": ["PASS", "FAIL", "WARN", "NA"]},
+            "evidence": {"type": "string"},
+            "method": {"type": "string"},
+            "waived": {"type": "boolean"},
+            "waiverReason": {"type": "string"},
+            "waiverUnused": {"type": "boolean"}
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "siblingTest": {
+      "type": "object",
+      "required": ["urandom", "uuid5", "pySecrets", "openssl", "machineId", "hostname", "sshKeys", "mac", "ip", "dockerId"],
+      "additionalProperties": true
+    },
+    "measured": {
+      "type": "object",
+      "required": ["machineId", "bootId", "randomSeedSha256", "sshHostKeyFingerprints", "eth0Mac", "eth0Ipv4", "clocksource", "clockOffsetSeconds", "rootfsVersions", "memoryScan", "crngEvidence"],
+      "properties": {
+        "machineId": {"type": "string"},
+        "bootId": {"type": "string"},
+        "randomSeedSha256": {"type": "string"},
+        "sshHostKeyFingerprints": {"type": "array", "items": {"type": "string"}},
+        "snakeoilCertFingerprint": {"type": "string"},
+        "dotnetDevCertFingerprint": {"type": "string"},
+        "eth0Mac": {"type": "string"},
+        "eth0Ipv4": {"type": "string"},
+        "clocksource": {"type": "string"},
+        "clockOffsetSeconds": {"type": ["number", "null"]},
+        "rootfsVersions": {"type": "object"},
+        "bakeBuiltAt": {"type": "string"},
+        "longLivedDaemons": {"type": "string"},
+        "tmpResidue": {"type": "string"},
+        "memoryScan": {"type": "object"},
+        "crngEvidence": {"type": "string"},
+        "latency": {"type": ["object", "null"]},
+        "canary": {"type": ["object", "null"]},
+        "cloneResealConfig": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "gate": {
+      "type": "object",
+      "required": ["status", "unwaivedFailures", "waivedFailures", "warnings"],
+      "properties": {
+        "status": {"enum": ["pass", "fail"]},
+        "unwaivedFailures": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 25}},
+        "waivedFailures": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 25}},
+        "warnings": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 25}}
+      },
+      "additionalProperties": true
+    },
+    "policy": {"type": "object"},
+    "waivers": {"type": "array"},
+    "error": {"type": "string"}
+  },
+  "additionalProperties": true
+}

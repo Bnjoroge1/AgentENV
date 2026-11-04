@@ -39,6 +39,14 @@ BAKE_HOME=${BAKE_HOME:-$HOME/aenv-bake}
 BAKE_TMPDIR=${BAKE_TMPDIR:-$HOME/aenv-bake-tmp}
 PRELOOP_BUILD=${PRELOOP_BUILD:-$HOME/preloop-build}
 BAKE_RUNNER_BUNDLE=${BAKE_RUNNER_BUNDLE:-$BAKE_HOME/runner-0.34.4}
+# Guest kernel release. The supported kernel is the latest preloop release;
+# preloop3 is the current default (ACPI + VMGenID). A captured snapshot keeps
+# the kernel it was baked with, so this only selects the next bake.
+BAKE_KERNEL=${BAKE_KERNEL:-6.18.0-preloop3}
+VMGENID_ARGS=()
+if [[ "$BAKE_KERNEL" =~ preloop([0-9]+) ]] && (( BASH_REMATCH[1] >= 3 )); then
+    VMGENID_ARGS=(--require-vmgenid)
+fi
 
 case "$SERIES" in
     26.04) SHORT=26 ;;
@@ -64,9 +72,9 @@ exec env TMPDIR="$BAKE_TMPDIR" "$BAKE_HOME/bake-github-x86-golden.sh" \
     --aenv /usr/local/bin/aenv \
     --runner-bundle "$BAKE_RUNNER_BUNDLE" \
     --official-image-toml "$PRELOOP_BUILD/official-image.toml" \
-    --kernel-image /var/lib/aenv/deps/kernel/6.18.0-preloop2/vmlinux.bin \
-    --expected-kernel 6.18.0-preloop2 \
-    --modules-metadata-dir /var/lib/aenv/deps/kernel/6.18.0-preloop2 \
+    --kernel-image "/var/lib/aenv/deps/kernel/$BAKE_KERNEL/vmlinux.bin" \
+    --expected-kernel "$BAKE_KERNEL" \
+    --modules-metadata-dir "/var/lib/aenv/deps/kernel/$BAKE_KERNEL" \
     --firecracker-binary /var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker \
     --repository-config /var/lib/aenv/config/config.toml \
     --regctl "$BAKE_HOME/bin/regctl" \
@@ -76,6 +84,7 @@ exec env TMPDIR="$BAKE_TMPDIR" "$BAKE_HOME/bake-github-x86-golden.sh" \
     --candidate-alias "$ALIAS" \
     --family-prefix "preloop-x86-github${SHORT}-" \
     --protected-aliases "$PROTECTED" \
-    --provenance-output "$HOME/aenv-golden-${SERIES}-provenance.json" \
+    --provenance-output "$HOME/aenv-golden-${SERIES}-${ALIAS}.provenance.json" \
+    "${VMGENID_ARGS[@]}" \
     --cpus 4 --memory-mib 8192 --storage-gb 64 \
     --allow-non-dogfood
