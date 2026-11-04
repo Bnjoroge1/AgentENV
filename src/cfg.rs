@@ -422,6 +422,18 @@ pub struct SandboxConfig {
         parse_env = parse_trimmed_string
     )]
     pub access_token_hash_seed: Option<String>,
+    /// Reseal every snapshot-restored guest (fresh CRNG entropy, machine-id,
+    /// hostname, boot_id, clock) before it becomes reachable. Defaults to on;
+    /// turning it off is a debugging switch, and every clone then inherits the
+    /// captured entropy and identity.
+    #[config(default = true, env = "AENV_SANDBOX_CLONE_RESEAL")]
+    pub clone_reseal: bool,
+    /// Hard deadline for one clone reseal, in seconds. The reseal runs inside
+    /// sandbox readiness, which holds the drive-owner reconcile lock, so a
+    /// wedged guest must fail rather than hang every launch and fork. Must be
+    /// at least 1; zero would fail every snapshot start.
+    #[config(default = 10, env = "AENV_SANDBOX_CLONE_RESEAL_TIMEOUT_SECS")]
+    pub clone_reseal_timeout_secs: u64,
 }
 
 impl std::fmt::Debug for SandboxConfig {
@@ -431,6 +443,8 @@ impl std::fmt::Debug for SandboxConfig {
                 "access_token_hash_seed",
                 &self.access_token_hash_seed.as_ref().map(|_| "<redacted>"),
             )
+            .field("clone_reseal", &self.clone_reseal)
+            .field("clone_reseal_timeout_secs", &self.clone_reseal_timeout_secs)
             .finish()
     }
 }
@@ -1269,6 +1283,9 @@ impl AppConfig {
         self.validate_volume_limits()?;
         self.validate_drive_limits()?;
         self.validate_template_builder()?;
+        if self.sandbox.clone_reseal_timeout_secs == 0 {
+            bail!("sandbox.clone_reseal_timeout_secs must be greater than 0");
+        }
         Ok(())
     }
 
@@ -1916,8 +1933,24 @@ mod tests {
     fn sandbox_access_token_seed_is_redacted() {
         let config = SandboxConfig {
             access_token_hash_seed: Some("cluster-secret".to_string()),
+            clone_reseal: true,
+            clone_reseal_timeout_secs: 10,
         };
         assert!(!format!("{config:?}").contains("cluster-secret"));
+    }
+
+    #[test]
+    fn clone_reseal_timeout_must_be_at_least_one_second() {
+        // A zero deadline would make every snapshot start fail: the reseal
+        // checks the remaining budget before the first attempt.
+        let mut config = AppConfig::default();
+        config.sandbox.clone_reseal_timeout_secs = 1;
+        config.validate().unwrap();
+        config.sandbox.clone_reseal_timeout_secs = 0;
+        let error = config.validate().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("clone_reseal_timeout_secs must be greater than 0"));
     }
 
     #[test]

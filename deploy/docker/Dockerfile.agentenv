@@ -33,6 +33,10 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS build-deps
 
 COPY --from=planner /build/recipe.json recipe.json
+# build.rs compiles the guest clone-reseal helper from source, and cargo-chef
+# cooks the dependency layer by building the workspace skeleton, so the source
+# must be present in this layer.
+COPY guest/ guest/
 # Keep Cargo target artifacts in this image layer rather than a BuildKit cache
 # mount. Cache mounts are local to a builder and are not included in exported
 # external caches; persisting target here lets fresh CI runners reuse the

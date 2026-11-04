@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -43,6 +44,7 @@ use crate::sandbox::extra_drive::{prepare_extra_drives, DriveMount, ExtraDrivePr
 use crate::sandbox::guest_volumes;
 use crate::sandbox::network::{NetworkManager, SandboxNetworkPolicy, Slot};
 use crate::sandbox::process::Executor;
+use crate::sandbox::reseal::{self, ResealMode};
 use crate::sandbox::ublk::{
     OverlaybdConfig, OverlaybdRuntimeHandle, PackRecordingWindow, UblkBackend, UblkCreateSpec,
     UblkDeviceManager,
@@ -203,6 +205,9 @@ pub struct FirecrackerSandbox {
     captured_extra_drives: usize,
     current_rootfs_virtual_size: Option<u64>,
     live_snapshot_root: Option<Arc<PersistentSnapshotRootGuard>>,
+    /// Whether this launch restores a snapshot (a clone) or continues a paused
+    /// VM. Clone launches reseal the guest before it becomes reachable.
+    reseal_mode: ResealMode,
 }
 
 // ── SandboxBackend impl ──────────────────────────────────────────────────────
@@ -970,6 +975,20 @@ impl FirecrackerSandbox {
         Ok(sandbox)
     }
 
+    /// Mark this handle as continuing the same VM (paused-state resume) so the
+    /// readiness gate does not reseal it.
+    pub(crate) fn without_clone_reseal(mut self) -> Self {
+        self.reseal_mode = ResealMode::Skip;
+        self
+    }
+
+    /// Test-only accessor: the factory tests assert the mode the production
+    /// constructor/factory path produced.
+    #[cfg(test)]
+    pub(crate) fn reseal_mode(&self) -> ResealMode {
+        self.reseal_mode
+    }
+
     fn initial_guest_drive_mounts_for_snapshot_launch(
         snapshot_config: &FirecrackerSnapshotConfig,
         launch_config: &SandboxLaunchConfig,
@@ -1123,6 +1142,23 @@ impl FirecrackerSandbox {
     /// Wait for the sandbox to be fully ready.
     ///
     /// This should be called after `start_nowait()` if you want to interact with the sandbox.
+    ///
+    /// For a restored snapshot this is also the clone gate: the guest is
+    /// resealed here, and the caller cannot observe the sandbox as `Running`
+    /// until this returns (the orchestrator keeps it in `Creating`/`Resuming`
+    /// and publishes no proxy route), so no aenv-mediated API, exec, file or
+    /// proxy request reaches an unresealed clone. Direct network reachability
+    /// is a separate property: envd listens on the guest's interaction address
+    /// and the guest's own services keep listening from the snapshot, so
+    /// whether they are reachable depends on the sandbox's network policy.
+    /// A reseal failure fails the readiness call, and the launch rolls back.
+    ///
+    /// Ordering: the reseal runs AFTER `init`, not before it. A restored envd
+    /// still holds the SOURCE sandbox's access token until `init` installs this
+    /// clone's token, so an upload before `init` is rejected with 401 for any
+    /// source that had a token (secure v2 sandboxes and their snapshots/forks).
+    /// `init` does not expose the guest to traffic; it only sets env, workdir,
+    /// user and the token.
     #[tracing::instrument(skip(self))]
     pub(crate) async fn wait_for_ready(&self) -> Result<()> {
         let Some(envd_instance) = self.envd_instance.as_ref() else {
@@ -1153,13 +1189,37 @@ impl FirecrackerSandbox {
                 .notify_sandbox_ready(device_key)
                 .await;
         }
-        envd_instance
-            .init(
-                self.launch.common().env_vars.clone(),
-                self.launch.common().default_workdir.clone(),
-                self.launch.common().default_user.clone(),
+        // `init` then the clone reseal, in that order, through one function so
+        // the ordering cannot drift. A hung envd must not pin launch forever:
+        // readiness holds the drive-owner reconcile lock, so every guest call
+        // here is bounded.
+        let reseal = self.clone_reseal_plan()?;
+        let init = async {
+            tokio::time::timeout(
+                self.runtime_policy.envd_timeout,
+                envd_instance.init(
+                    self.launch.common().env_vars.clone(),
+                    self.launch.common().default_workdir.clone(),
+                    self.launch.common().default_user.clone(),
+                ),
             )
-            .await?;
+            .await
+            .context("timed out waiting for envd init")?
+        };
+        let report = reseal::init_then_reseal(
+            envd_instance,
+            init,
+            reseal.as_ref().map(|(plan, deadline)| (plan, *deadline)),
+        )
+        .await
+        .with_context(|| format!("sandbox {} failed the init-then-reseal handshake", self.id))?;
+        if let Some(report) = report {
+            debug!(
+                attempts = report.attempts,
+                elapsed_ms = report.elapsed.as_millis() as u64,
+                "clone reseal applied before readiness"
+            );
+        }
 
         // The snapshot already carries mount state for its existing drives,
         // and init mounts fresh drives except read-only volumes. Only the
@@ -1177,6 +1237,29 @@ impl FirecrackerSandbox {
         }
 
         Ok(())
+    }
+
+    /// Build the reseal for this launch, or `None` when it is not required.
+    ///
+    /// Runs only for a launch that restored a snapshot (`ResealMode::Clone`)
+    /// and while the deployment knob is on. A returned plan is mandatory: a
+    /// failure to apply it is fatal, because a clone with inherited CRNG state
+    /// or identity must never start.
+    fn clone_reseal_plan(&self) -> Result<Option<(reseal::ResealPlan, Duration)>> {
+        if !self
+            .reseal_mode
+            .required(ConfigManager::global_config().sandbox.clone_reseal)
+        {
+            debug!(mode = ?self.reseal_mode, "skipping clone reseal");
+            return Ok(None);
+        }
+        let plan = reseal::ResealPlan::generate(&self.id).context("build clone reseal plan")?;
+        let deadline = Duration::from_secs(
+            ConfigManager::global_config()
+                .sandbox
+                .clone_reseal_timeout_secs,
+        );
+        Ok(Some((plan, deadline)))
     }
 
     async fn set_volume_freeze(
@@ -1730,6 +1813,13 @@ impl FirecrackerSandbox {
         let current_custom_extension_params = launch.common().custom_extension_params.clone();
         debug!(work_dir = %work_dir.path().display(), "sandbox work directory prepared");
 
+        // A resume launch restores a snapshot; a fresh boot seeds its own
+        // kernel state. Paused-state resumes opt out in the factory.
+        let reseal_mode = match launch {
+            LaunchMode::Fresh(_) => ResealMode::Skip,
+            LaunchMode::Resume(_) => ResealMode::Clone,
+        };
+
         Ok(Self {
             id,
             runtime_policy,
@@ -1748,6 +1838,7 @@ impl FirecrackerSandbox {
             initial_guest_drive_mounts: Vec::new(),
             captured_extra_drives: 0,
             live_snapshot_root: None,
+            reseal_mode,
         })
     }
 
@@ -3928,6 +4019,139 @@ mod tests {
             sandbox.initial_guest_drive_mounts.is_empty(),
             "a captured read-only volume must not be mounted again in the child"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_runs_envd_init_before_any_reseal_upload() -> Result<()> {
+        // Drives the production readiness path, not just the reseal seam: a
+        // restored envd still holds the source token until `init`, so an upload
+        // that reached `/files` first would be rejected with 401. If the call
+        // site ever moves the reseal before init (or drops init), this records
+        // `/files` first and fails.
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let init_events = events.clone();
+        let files_events = events.clone();
+        let app = Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/init",
+                post(move || {
+                    let events = init_events.clone();
+                    async move {
+                        events.lock().unwrap().push("init");
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/files",
+                post(move || {
+                    let events = files_events.clone();
+                    async move {
+                        events.lock().unwrap().push("files");
+                        (StatusCode::UNAUTHORIZED, "clone token not installed yet")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let snapshot = FirecrackerSnapshotConfig {
+            common: fresh_config().common,
+            vm_state_path: "snapshot/vm_state.bin".into(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: "snapshot/mem_image.json".into(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            },
+            mem_virtual_size: 4096,
+            managed_snapshot_root: None,
+            pack_recording: false,
+            memory_startup_pack: None,
+        };
+        let clone_token =
+            SandboxAccessTokenGenerator::new("wait-for-ready-ordering")?.generate(SandboxId::new());
+        let mut sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
+            snapshot,
+            SandboxId::new(),
+            Some(clone_token.clone()),
+        )?;
+        sandbox.envd_instance = Some(EnvdInstance::new(
+            format!("http://{address}"),
+            Some(clone_token),
+        ));
+
+        let error = sandbox
+            .wait_for_ready()
+            .await
+            .expect_err("a stub guest that rejects the reseal upload fails readiness");
+        server.abort();
+
+        let events = events.lock().unwrap().clone();
+        assert_eq!(
+            events.first(),
+            Some(&"init"),
+            "envd init must run before any reseal upload: {events:?}"
+        );
+        assert!(
+            events.contains(&"files"),
+            "the reseal attempted its upload: {events:?}"
+        );
+        assert!(
+            format!("{error:#}").contains("init-then-reseal handshake"),
+            "readiness fails closed: {error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_restores_reseal_but_paused_resumes_and_cold_boots_do_not() -> Result<()> {
+        let snapshot = FirecrackerSnapshotConfig {
+            common: fresh_config().common,
+            vm_state_path: "snapshot/vm_state.bin".into(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: "snapshot/mem_image.json".into(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            },
+            mem_virtual_size: 4096,
+            managed_snapshot_root: None,
+            pack_recording: false,
+            memory_startup_pack: None,
+        };
+
+        // Template/golden start, snapshot start and fork children all build
+        // their backend from a captured snapshot config.
+        let clone = FirecrackerSandbox::from_snapshot_config_with_override(
+            snapshot.clone(),
+            SandboxId::new(),
+            None,
+        )?;
+        assert_eq!(clone.reseal_mode, ResealMode::Clone);
+        assert!(clone.reseal_mode.required(true));
+
+        // A paused-state resume continues the same VM.
+        let resumed = FirecrackerSandbox::from_snapshot_config_with_override(
+            snapshot,
+            SandboxId::new(),
+            None,
+        )?
+        .without_clone_reseal();
+        assert_eq!(resumed.reseal_mode, ResealMode::Skip);
+        assert!(!resumed.reseal_mode.required(true));
+
+        // A cold boot seeds its own kernel state.
+        let fresh = FirecrackerSandbox::new(fresh_config())?;
+        assert_eq!(fresh.reseal_mode, ResealMode::Skip);
         Ok(())
     }
 

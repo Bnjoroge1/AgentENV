@@ -336,6 +336,10 @@ Sandbox control communication settings.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `access_token_hash_seed` | string | auto-generated | Optional override for the secret used to derive sandbox envd and traffic access tokens. When unset, normal server startup creates and reuses `$AENV_HOME/secrets/sandbox-access-token-hash-seed`. Configure an explicit shared value for clustered deployments. |
+| `clone_reseal` | boolean | `true` | Reseal every sandbox restored from a snapshot before it becomes reachable: fresh host entropy for the guest CRNG, a new machine-id, hostname and boot_id, and the host clock. Environment variable: `AENV_SANDBOX_CLONE_RESEAL`. Read at startup: changing it needs a server restart. |
+| `clone_reseal_timeout_secs` | integer | `10` | Hard deadline for one clone reseal (seconds, must be at least 1). The reseal runs inside sandbox readiness, which holds the drive-owner reconcile lock, so a wedged guest fails the start instead of stalling launches. Environment variable: `AENV_SANDBOX_CLONE_RESEAL_TIMEOUT_SECS`. |
+
+`clone_reseal` is a debugging switch. With it off, every sandbox restored from one snapshot shares that snapshot's CRNG stream, machine-id, hostname and boot_id; see [Clone Reseal](../concepts/snapshots/clone-reseal.md). It does not change the snapshot format. In-server latency is not benchmarked yet; the development numbers are guest round trips measured through the CLI.
 
 The managed seed is node-local persistent state and must be included in backups of `$AENV_HOME`. AgentENV refuses to generate a replacement when persisted secure or private-ingress sandboxes exist. An explicit environment or TOML value takes precedence over the managed file; changing that effective value invalidates existing sandbox access tokens.
 

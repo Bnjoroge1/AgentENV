@@ -217,6 +217,12 @@ poll_ms = 3
 # AgentENV creates a node-local seed under $AENV_HOME/secrets. Configure the
 # same explicit value on every node when cross-node sandbox recovery is required.
 # access_token_hash_seed = "replace-with-a-secret"
+# Reseal every sandbox restored from a snapshot (template/golden start, snapshot
+# start, fork child) before it becomes reachable: fresh host entropy for the guest
+# CRNG, a new machine-id, hostname and boot_id, and the host clock. Leave on.
+# clone_reseal = true
+# Hard deadline for one reseal, in seconds.
+# clone_reseal_timeout_secs = 10
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).
 max_size_mb = 262144

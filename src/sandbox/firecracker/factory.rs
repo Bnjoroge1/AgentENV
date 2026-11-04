@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::config::FirecrackerSandboxConfig;
+use super::config::{FirecrackerSandboxConfig, FirecrackerSnapshotConfig};
 use super::sandbox::{FirecrackerPausedState, FirecrackerSandbox};
 use crate::cfg::ConfigManager;
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
@@ -41,6 +41,37 @@ impl FirecrackerSandboxFactory {
 impl Default for FirecrackerSandboxFactory {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl FirecrackerSandboxFactory {
+    /// Build the backend for a paused-state resume after checking the runtime
+    /// that produced the VM state.
+    ///
+    /// The runtime check is passed in so the paused-resume wiring (including
+    /// the reseal opt-out below) can be tested without a real Firecracker
+    /// executable; the production caller passes [`super::runtime::resolve`].
+    fn paused_state_sandbox_with(
+        &self,
+        sandbox_id: SandboxId,
+        state: &dyn PausedSandboxState,
+        envd_access_token: Option<EnvdAccessToken>,
+        resolve_runtime: impl FnOnce(&FirecrackerSnapshotConfig) -> Result<()>,
+    ) -> Result<FirecrackerSandbox> {
+        let paused_state = state
+            .downcast_ref::<FirecrackerPausedState>()
+            .context("The provided PausedSandboxState is not a Firecracker paused state")?;
+        // Fail before constructing a runtime handle: failed-launch stop cleanup
+        // must not release a paused sandbox's retained managed-drive leases.
+        resolve_runtime(paused_state.snapshot_config())?;
+        let sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_state.snapshot_config().clone(),
+            sandbox_id,
+            envd_access_token,
+        )?;
+        // Resuming a paused sandbox continues the same VM: its CRNG state,
+        // machine-id and boot_id are already its own, so nothing is resealed.
+        Ok(sandbox.without_clone_reseal())
     }
 }
 
@@ -169,24 +200,18 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         state: &dyn PausedSandboxState,
         envd_access_token: Option<EnvdAccessToken>,
     ) -> Result<Box<dyn SandboxBackend>> {
-        let paused_state = state
-            .downcast_ref::<FirecrackerPausedState>()
-            .context("The provided PausedSandboxState is not a Firecracker paused state")?;
-        // Fail before constructing a runtime handle: failed-launch stop cleanup
-        // must not release a paused sandbox's retained managed-drive leases.
-        super::runtime::resolve(
-            ConfigManager::global_config(),
-            paused_state
-                .snapshot_config()
-                .common
-                .firecracker_runtime
-                .as_ref(),
-            true,
-        )?;
-        let sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
-            paused_state.snapshot_config().clone(),
+        let sandbox = self.paused_state_sandbox_with(
             sandbox_id,
+            state,
             envd_access_token,
+            |snapshot_config| {
+                super::runtime::resolve(
+                    ConfigManager::global_config(),
+                    snapshot_config.common.firecracker_runtime.as_ref(),
+                    true,
+                )
+                .map(|_| ())
+            },
         )?;
         Ok(Box::new(sandbox))
     }
@@ -197,6 +222,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use crate::sandbox::reseal::ResealMode;
     use crate::sandbox::{PausedSandboxState, RuntimeArtifactSet};
 
     #[derive(Debug)]
@@ -266,5 +292,48 @@ mod tests {
             Ok(_) => panic!("wrong snapshot type should fail"),
             Err(err) => assert!(err.to_string().contains("not a Firecracker paused state")),
         }
+    }
+
+    #[test]
+    fn paused_state_resume_opts_out_of_clone_reseal_through_the_factory() -> Result<()> {
+        // The production factory (not a direct `without_clone_reseal()` call)
+        // must mark a paused-state resume Skip: deleting that call would
+        // reseal a VM that is only continuing its own state.
+        let factory = FirecrackerSandboxFactory::new();
+        let snapshot = FirecrackerSnapshotConfig {
+            common: FirecrackerSandboxConfig::new(
+                "firecracker".into(),
+                "vmlinux.bin".into(),
+                "0.1.0".to_string(),
+                "user-image.json".into(),
+            )
+            .common,
+            vm_state_path: "snapshot/vm_state.bin".into(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: "snapshot/mem_image.json".into(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            },
+            mem_virtual_size: 4096,
+            managed_snapshot_root: None,
+            pack_recording: false,
+            memory_startup_pack: None,
+        };
+        let state: Arc<dyn PausedSandboxState> = Arc::new(FirecrackerPausedState::new(snapshot));
+
+        let mut runtime_checked = false;
+        let sandbox =
+            factory.paused_state_sandbox_with(SandboxId::new(), state.as_ref(), None, |_| {
+                runtime_checked = true;
+                Ok(())
+            })?;
+
+        assert!(runtime_checked, "the runtime is checked before the build");
+        assert_eq!(sandbox.reseal_mode(), ResealMode::Skip);
+        assert!(
+            !sandbox.reseal_mode().required(true),
+            "a paused resume must never reseal"
+        );
+        Ok(())
     }
 }

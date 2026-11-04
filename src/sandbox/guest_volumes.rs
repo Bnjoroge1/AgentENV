@@ -1,6 +1,7 @@
 //! Guest-side volume filesystem operations run through envd.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -8,6 +9,15 @@ use crate::sandbox::envd::EnvdInstance;
 use crate::sandbox::process::Executor;
 use crate::types::ExtraDrive;
 
+/// Per-call bound for the mount execs issued while the orchestrator holds the
+/// drive-owner reconcile lock (`wait_for_ready`). A mount is normally a single
+/// syscall; this trips on a wedged envd or a device that never settles, not on
+/// slow work. The reseal's own guest calls use a tighter 5 s bound.
+const MOUNT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Mount the drives a snapshot restore does not already carry, bounding every
+/// guest call: launch readiness holds the drive-owner reconcile lock, so a hung
+/// exec must fail instead of stalling every other launch and fork.
 pub(super) async fn mount_initial_guest_drives(
     envd: EnvdInstance,
     drives: Vec<(usize, ExtraDrive)>,
@@ -48,6 +58,7 @@ async fn mount_initial_guest_drives_inner(
                 envd.clone(),
                 "/agentenv/bin/busybox".to_owned(),
                 vec!["umount".to_owned(), "-l".to_owned(), stage.clone()],
+                Some(MOUNT_CALL_TIMEOUT),
             )
             .await;
         } else {
@@ -58,25 +69,30 @@ async fn mount_initial_guest_drives_inner(
 }
 
 async fn create_guest_directory(envd: &EnvdInstance, path: &str) -> Result<()> {
-    Executor::new(envd.clone())
-        .with_root_user()
-        .create_dir_all(path)
-        .await
+    tokio::time::timeout(
+        MOUNT_CALL_TIMEOUT,
+        Executor::new(envd.clone())
+            .with_root_user()
+            .create_dir_all(path),
+    )
+    .await
+    .with_context(|| format!("creating guest directory {path} timed out"))?
 }
 
 async fn run_guest_command(
     envd: EnvdInstance,
     command: String,
     args: Vec<String>,
+    timeout: Option<Duration>,
 ) -> Result<crate::sandbox::process::ProcessOutput> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut opts = crate::sandbox::ProcessOpts::default().with_cwd("/");
+    if let Some(timeout) = timeout {
+        opts = opts.with_timeout(timeout);
+    }
     Executor::new(envd)
         .with_root_user()
-        .run_command_with_opts(
-            &command,
-            &args,
-            &crate::sandbox::ProcessOpts::default().with_cwd("/"),
-        )
+        .run_command_with_opts(&command, &args, &opts)
         .await
 }
 
@@ -86,6 +102,7 @@ pub(super) async fn sync_writable_volume_filesystems(envd: EnvdInstance) -> Resu
             envd,
             "/agentenv/bin/busybox".to_owned(),
             vec!["sync".to_owned()],
+            None,
         ))
     })
     .await
@@ -161,6 +178,7 @@ async fn mount_guest_path_with_options(
         envd.clone(),
         "/agentenv/bin/busybox".to_owned(),
         args.clone(),
+        Some(MOUNT_CALL_TIMEOUT),
     )
     .await?;
     if output.exit_code == 0 {
@@ -173,9 +191,16 @@ async fn mount_guest_path_with_options(
         envd.clone(),
         "/agentenv/bin/busybox".to_owned(),
         vec!["umount".to_owned(), "-l".to_owned(), target.to_owned()],
+        Some(MOUNT_CALL_TIMEOUT),
     )
     .await;
-    let retry = run_guest_command(envd, "/agentenv/bin/busybox".to_owned(), args).await?;
+    let retry = run_guest_command(
+        envd,
+        "/agentenv/bin/busybox".to_owned(),
+        args,
+        Some(MOUNT_CALL_TIMEOUT),
+    )
+    .await?;
     if retry.exit_code == 0 {
         return Ok(());
     }

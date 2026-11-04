@@ -31,3 +31,4 @@ Where to Go Next:
 - [Manage Snapshots](./manage.md) — list, inspect, and delete snapshots.
 - [Rootfs as an OCI Image](./use.md) — publish or export only the captured root filesystem.
 - [Optional P2P Visibility](./p2p.md) — accelerate committed snapshot artifact distribution between nodes.
+- [Clone Reseal](./clone-reseal.md) — how a restored clone gets its own entropy and identity.

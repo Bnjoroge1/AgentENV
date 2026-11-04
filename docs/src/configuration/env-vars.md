@@ -26,6 +26,8 @@ These variables are consumed by the repository's Docker Compose and Kubernetes h
 | `AENV_CUSTOM_EXTENSION_URL` | unset | Override `[custom_extension].url`, the HTTP base URL of the custom extension service |
 | `AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED` | auto-generated under `$AENV_HOME/secrets` | Optional runtime override for the secret used to derive sandbox envd and traffic access tokens. Configure the same value on every runtime node in clustered deployments. |
 | `AENV_SANDBOX_PROXY_DOMAINS` | from config | Comma-separated DNS domains that enable server-side host-based sandbox proxy URLs like `{port}-{sandboxID}.{domain}` and populate the sandbox response `domain` field. Empty or unset keeps `[sandbox_proxy].domains`. |
+| `AENV_SANDBOX_CLONE_RESEAL` | `true` | Override `[sandbox].clone_reseal`. Reseals every sandbox restored from a snapshot before it becomes reachable; `false` is a debugging switch that lets clones share the snapshot's entropy and identity. Read at startup. |
+| `AENV_SANDBOX_CLONE_RESEAL_TIMEOUT_SECS` | `10` | Override `[sandbox].clone_reseal_timeout_secs`, the hard deadline for one clone reseal. |
 | `AENV_HOME_PATH` | `/var/lib/aenv` | Override the base directory from which AgentENV derives local state, caches, logs, generated configs, and downloaded dependencies. Component-specific path settings remain available as advanced overrides. |
 | `AENV_RUNTIME_PATH` | `/run/aenv` | Override the transient runtime directory used for network namespace mount points and the default ublk daemon socket. |
 | `AENV_DEPS_PATH` | `$AENV_HOME/deps` | Override root directory for auto-downloaded runtime assets (Firecracker, kernel, tools drive). |

@@ -5217,7 +5217,7 @@ async fn create_sandbox_records_failed_create_when_launch_wait_ready_fails() -> 
         },
     );
     let orchestrator =
-        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
 
     let err = orchestrator
         .create_sandbox(create_request(
@@ -5238,6 +5238,11 @@ async fn create_sandbox_records_failed_create_when_launch_wait_ready_fails() -> 
     assert!(
         orchestrator.list_sandboxes().await?.is_empty(),
         "failed readiness must clean up in-memory handle and metadata"
+    );
+    assert_eq!(
+        behavior.stop_calls(),
+        1,
+        "a failed launch is stopped once, releasing its drive reservations"
     );
 
     Ok(())

@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock,
 };
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, trace};
@@ -25,6 +26,10 @@ use futures::{FutureExt, StreamExt};
 mod user;
 
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Bound for one file upload to the guest. The helper is under a megabyte over
+/// vsock, so this only trips on a wedged envd, never on throughput.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Bootstrap addresses can be reused across sandbox runtime generations. Do not
 // retain connections that may belong to the previous VM assigned the same IP.
@@ -107,6 +112,47 @@ impl EnvdInstance {
         .context("failed to connect filesystem client")?;
         trace!("connected to envd filesystem client");
         Ok(client)
+    }
+
+    /// Upload `contents` to `remote_path` in the guest as root.
+    ///
+    /// envd writes the file with its own mode (0644) and answers successful
+    /// multipart uploads with a text/plain body, so only the status is
+    /// checked. Callers that need an executable or a private file adjust the
+    /// mode afterwards. Takes `Bytes` so a large static payload is not copied
+    /// per call, and bounds the whole request: this runs on the launch path,
+    /// which holds the drive-owner reconcile lock.
+    #[tracing::instrument(skip(self, contents), fields(bytes = contents.len()))]
+    pub(crate) async fn upload_file(
+        &self,
+        remote_path: &str,
+        contents: Cow<'static, [u8]>,
+    ) -> Result<()> {
+        self.ensure_live()?;
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(contents).file_name("upload"),
+        );
+        let mut request = self
+            .config
+            .client
+            .post(format!("{}/files", self.config.base_path))
+            .query(&[("path", remote_path), ("username", "root")])
+            .multipart(form);
+        if let Some(token) = self.access_token.as_ref() {
+            request = request.header("X-Access-Token", token.expose());
+        }
+        let send = request.send();
+        let response = tokio::time::timeout(UPLOAD_TIMEOUT, send)
+            .await
+            .with_context(|| format!("upload {remote_path} to the sandbox timed out"))?
+            .with_context(|| format!("upload {remote_path} to the sandbox"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!("uploading {remote_path} to the sandbox failed with {status}: {body}");
+        }
+        Ok(())
     }
 
     #[tracing::instrument(skip(self))]
@@ -355,6 +401,7 @@ fn is_log_filename(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use axum::extract::{Query, State};
@@ -402,6 +449,163 @@ mod tests {
         assert_eq!(sample.disk_total, 20000000000);
         envd.invalidate();
         assert!(envd.metrics().await.is_err());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_file_posts_the_bytes_as_root_with_the_access_token() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (sender, mut receiver) = mpsc::channel(1);
+        let app = Router::new()
+            .route(
+                "/files",
+                post(
+                    |State(sender): State<mpsc::Sender<(HeaderMap, String, Vec<u8>)>>,
+                     Query(query): Query<HashMap<String, String>>,
+                     headers: HeaderMap,
+                     mut multipart: axum::extract::Multipart| async move {
+                        let mut uploaded = Vec::new();
+                        while let Some(field) = multipart.next_field().await.unwrap() {
+                            uploaded = field.bytes().await.unwrap().to_vec();
+                        }
+                        sender
+                            .send((
+                                headers,
+                                format!("{}|{}", query["path"], query["username"]),
+                                uploaded,
+                            ))
+                            .await
+                            .unwrap();
+                        // envd answers a successful multipart upload with a
+                        // text/plain JSON body, not application/json.
+                        (StatusCode::OK, Json(serde_json::json!({})))
+                    },
+                ),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
+            .with_state(sender);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let token = crate::sandbox::SandboxAccessTokenGenerator::new("envd-upload-test-seed")?
+            .generate(crate::types::SandboxId::new());
+        let envd = EnvdInstance::new(format!("http://{address}"), Some(token.clone()));
+        let payload = vec![0x7f; 1024 * 1024];
+
+        envd.upload_file("/run/aenv/reseal-helper", Cow::Owned(payload.clone()))
+            .await?;
+
+        let (headers, query, uploaded) = receiver.recv().await.expect("captured upload");
+        assert_eq!(headers["x-access-token"], token.expose());
+        assert_eq!(query, "/run/aenv/reseal-helper|root");
+        assert_eq!(uploaded, payload, "the multipart body carries the bytes");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restored_envd_rejects_the_clone_token_until_init() -> Result<()> {
+        // Model upstream envd: the mux authenticates with whatever token is
+        // installed, and `init` installs the clone's token. A restored guest
+        // still holds the SOURCE sandbox's token, so an upload before `init`
+        // is rejected with 401 -- the reason the reseal runs after init.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let source_token = crate::sandbox::SandboxAccessTokenGenerator::new("source-seed")?
+            .generate(crate::types::SandboxId::new());
+        let clone_token = crate::sandbox::SandboxAccessTokenGenerator::new("clone-seed")?
+            .generate(crate::types::SandboxId::new());
+        let installed = Arc::new(Mutex::new(source_token.expose().to_owned()));
+        let installed_for_init = installed.clone();
+        let clone_for_init = clone_token.clone();
+        let installed_for_files = installed.clone();
+        let app = Router::new()
+            .route(
+                "/init",
+                post(move |headers: HeaderMap| {
+                    let installed = installed_for_init.clone();
+                    let clone_token = clone_for_init.clone();
+                    async move {
+                        if headers["x-access-token"] != clone_token.expose() {
+                            return StatusCode::UNAUTHORIZED;
+                        }
+                        *installed.lock().unwrap() = clone_token.expose().to_owned();
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/files",
+                post(move |headers: HeaderMap| {
+                    let installed = installed_for_files.clone();
+                    async move {
+                        let expected = installed.lock().unwrap().clone();
+                        if headers
+                            .get("x-access-token")
+                            .map(|value| value.to_str().unwrap_or_default())
+                            != Some(expected.as_str())
+                        {
+                            return (StatusCode::UNAUTHORIZED, "invalid token".to_string());
+                        }
+                        (StatusCode::OK, "{}".to_string())
+                    }
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let envd = EnvdInstance::new(format!("http://{address}"), Some(clone_token.clone()));
+
+        // The old order: upload (the reseal helper) before init.
+        let error = envd
+            .upload_file("/run/aenv/reseal-helper.1", Cow::Borrowed(b"helper"))
+            .await
+            .expect_err("a restored envd rejects the clone token before init");
+        assert!(
+            error.to_string().contains("401"),
+            "the failure surfaces the rejection: {error}"
+        );
+
+        // The fixed order: init installs the clone token, then the upload works.
+        envd.init(None, None, None).await?;
+        envd.upload_file("/run/aenv/reseal-helper.1", Cow::Borrowed(b"helper"))
+            .await?;
+
+        // A different token is still rejected after init.
+        let other = crate::sandbox::SandboxAccessTokenGenerator::new("other-seed")?
+            .generate(crate::types::SandboxId::new());
+        let other_envd = EnvdInstance::new(format!("http://{address}"), Some(other));
+        assert!(other_envd
+            .upload_file("/run/aenv/x", Cow::Borrowed(b"x"))
+            .await
+            .is_err());
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_file_reports_a_non_success_status() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let app = Router::new().route(
+            "/files",
+            post(|_multipart: axum::extract::Multipart| async move {
+                (StatusCode::INSUFFICIENT_STORAGE, "no space")
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let envd = EnvdInstance::new(format!("http://{address}"), None);
+
+        let error = envd
+            .upload_file("/run/aenv/reseal-helper", Cow::Borrowed(b"x"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("507"),
+            "error names the status: {error}"
+        );
         server.abort();
         Ok(())
     }

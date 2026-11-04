@@ -10,6 +10,7 @@ mod metrics;
 pub mod mock;
 mod network;
 mod process;
+mod reseal;
 mod runtime_versions;
 mod tools_image;
 mod ublk;

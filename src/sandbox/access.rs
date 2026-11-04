@@ -237,6 +237,8 @@ mod tests {
             home_path: temp.path().to_owned(),
             sandbox: crate::cfg::SandboxConfig {
                 access_token_hash_seed: Some("configured-seed".to_owned()),
+                clone_reseal: true,
+                clone_reseal_timeout_secs: 10,
             },
             ..Default::default()
         };

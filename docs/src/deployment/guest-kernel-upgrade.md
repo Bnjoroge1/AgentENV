@@ -209,6 +209,37 @@ Items 1–2 need a host with `/dev/kvm` and no sandbox. Items 3, 5, 6, and 8 run
 - **D7: known-untested.** CPU templates are rejected on cpane by Firecracker (`T2` and `C3`: "The current CPU model is not permitted to apply the CPU template"); `reboot -f` and `poweroff -f` pass, orderly `systemctl poweroff` and shutdown on a supported host remain unverified.
 - **D8: restart window and rollback.** `[kernel] version` is process-global: restarting with it set changes every new cold boot on that host, with no canary and no per-sandbox choice. Paused sandboxes and existing snapshots keep the kernel they captured. Before the restart, keep the previous kernel image, a golden captured with it, and the Firecracker binary that captured it; rollback is reverting the setting and restarting. Plan a maintenance window and a fresh cold-start probe after the restart.
 
+## Restored-clone entropy and VMGenID
+
+A restored snapshot continues the captured kernel state, so a guest that is
+cloned from a golden inherits the golden's CRNG stream. AgentENV reseals every
+clone from userspace before it becomes reachable (fresh host entropy,
+machine-id, hostname, boot_id and clock; see
+[Clone Reseal](../concepts/snapshots/clone-reseal.md)). That works on any guest
+kernel, including every kernel already baked into an existing snapshot, and
+needs no config change here.
+
+The kernel-side complement is the VMGenID device. Firecracker always exposes an
+ACPI VMGenID device on x86_64, and a guest kernel that has the driver probes it
+at resume and reseeds the CRNG itself, which also covers the milliseconds
+between resume and the userspace reseal. The preloop2 6.18 build has
+`CONFIG_VMGENID=y` but `# CONFIG_ACPI is not set`, so the driver never probes:
+`/sys/firmware/acpi` does not exist, `dmesg` has no `vmgenid` line, and the
+kernel does nothing on restore.
+
+Enabling the device therefore means building the guest kernel with `CONFIG_ACPI`
+(and the minimal dependency chain `CONFIG_VMGENID` selects through
+`drivers/virt/Kconfig`), not touching `pci=off`: ACPI tables are parsed without
+PCI, and the shipped boot arguments in `config/default.toml` do not pass
+`acpi=off`. `CONFIG_PTP_1588_CLOCK_VMCLOCK` is the same kind of optional
+addition for the VMClock ACPI device, which lets the guest derive wall time from
+host-provided clock data across a restore.
+
+Rollout: a kernel change applies to new cold boots only. Every golden has to be
+re-baked to carry the new kernel in its snapshot, while existing snapshots keep
+working on the kernel they were captured with and stay protected by the
+userspace reseal.
+
 ## Rebuilding and publishing the golden
 
 In this page, the golden is a cold-booted sandbox that you snapshot and then clone from.
@@ -316,5 +347,6 @@ The workflow requires a self-hosted `agentenv-bake` x86_64 runner with `/dev/kvm
 - [Persistence Artifact Inventory](../internals/persistence-artifact-inventory.md)
 - [Sandbox Internals and Testing](../internals/sandbox-testing.md)
 - [Snapshots](../concepts/snapshots/index.md)
+- [Clone Reseal](../concepts/snapshots/clone-reseal.md)
 - [Guest Kernel Parity Candidates](guest-kernel-parity-candidates.md)
 - [PVM Deployment](./pvm.md)

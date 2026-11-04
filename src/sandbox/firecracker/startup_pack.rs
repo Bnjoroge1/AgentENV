@@ -92,6 +92,22 @@ async fn boot_and_wait(
     budget_secs: u64,
 ) -> Option<PathBuf> {
     let phase_t0 = std::time::Instant::now();
+    // Deliberately NOT resealed, unlike every sandbox aenv hands out. This VM is
+    // a throwaway recorder, not a clone a tenant can reach:
+    //   * the recorder is armed before `snapshot/load` so the trace captures
+    //     load-time first-touch reads; a reseal after `start_nowait` would add
+    //     the helper's own faults to the trace and corrupt the startup pack,
+    //   * it gets a fresh `SandboxId` and is never registered with the
+    //     orchestrator, so it has no route, no metadata and no control-plane
+    //     entry; `pack_recording` also suppresses the custom-extension hooks,
+    //   * it restores into its own network slot/netns (see `start_resume`),
+    //     with no proxy route published,
+    //   * its only output is the page-order trace (`memory-startup.trace`,
+    //     offsets, not contents), and `boot_and_wait` stops it and removes
+    //     partial files on every exit path,
+    //   * its lifetime is bounded by `record_budget_secs`.
+    // It does inherit the source's CRNG and identity for that window, but it is
+    // the same tenant's captured state and serves nothing.
     let mut recording_vm = match FirecrackerSandbox::from_snapshot_config(&config) {
         Ok(vm) => vm,
         Err(error) => {

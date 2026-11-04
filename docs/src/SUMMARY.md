@@ -55,6 +55,7 @@
   - [Manage Snapshots](./concepts/snapshots/manage.md)
   - [Rootfs as an OCI Image](./concepts/snapshots/use.md)
   - [Optional P2P Visibility](./concepts/snapshots/p2p.md)
+  - [Clone Reseal](./concepts/snapshots/clone-reseal.md)
 - [Volumes](./concepts/volumes/index.md)
   - [Create and Mount Volumes](./concepts/volumes/create-and-mount.md)
   - [Manage Volumes](./concepts/volumes/manage.md)
