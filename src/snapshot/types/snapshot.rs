@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cfg::{AppConfig, SnapshotRepositoryBackendKind};
 use crate::types::CustomExtensionParams;
 use crate::types::VolumeMode;
 use crate::virtualization::VirtualizationMode;
@@ -450,6 +451,39 @@ impl SnapshotRecord {
         self.resources = resources;
         self.updated_at_unix_ms = now_unix_ms;
         self.committed = Some(committed);
+    }
+
+    /// Stable identity of the snapshot repository configured in `config`.
+    ///
+    /// Rendered as `<backend>:<locator>` so a portable snapshot reference can
+    /// be compared against the store this node would actually read:
+    /// `posix:<snapshot store>` or `oss:<bucket>[/<prefix>]`. Returns `None`
+    /// when the configured backend has no locator in `config`.
+    pub(crate) fn configured_repository_identity(config: &AppConfig) -> Option<String> {
+        match config.snapshot.repository_backend {
+            SnapshotRepositoryBackendKind::PosixFs => {
+                let backend = config.backend.posix_fs.as_ref()?;
+                let store = backend.snapshot_store.to_string_lossy();
+                let store = store.trim_end_matches('/');
+                let store = if store.is_empty() { "/" } else { store };
+                Some(format!("posix:{store}"))
+            }
+            SnapshotRepositoryBackendKind::Oss => {
+                let backend = config.backend.oss.as_ref()?;
+                let bucket = backend.bucket.trim();
+                let prefix = backend
+                    .prefix
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('/');
+                if prefix.is_empty() {
+                    Some(format!("oss:{bucket}"))
+                } else {
+                    Some(format!("oss:{bucket}/{prefix}"))
+                }
+            }
+        }
     }
 
     /// Returns the published rootfs OCI image reference, if source-registry
@@ -941,5 +975,67 @@ mod tests {
 
         assert_eq!(reason.message, "boom");
         assert_eq!(reason.step.as_deref(), Some("resolve image"));
+    }
+
+    #[test]
+    fn repository_identity_renders_posix_store() {
+        let mut config = crate::cfg::AppConfig::default();
+        config.snapshot.repository_backend = crate::cfg::SnapshotRepositoryBackendKind::PosixFs;
+        config.backend.posix_fs = Some(crate::cfg::PosixFsBackendConfig {
+            snapshot_store: "/srv/snapshots/".into(),
+        });
+
+        assert_eq!(
+            SnapshotRecord::configured_repository_identity(&config).as_deref(),
+            Some("posix:/srv/snapshots")
+        );
+    }
+
+    #[test]
+    fn repository_identity_renders_oss_bucket_and_prefix() {
+        let mut config = crate::cfg::AppConfig::default();
+        config.snapshot.repository_backend = crate::cfg::SnapshotRepositoryBackendKind::Oss;
+        config.backend.oss = Some(crate::cfg::OssBackendConfig {
+            endpoint: "https://oss.example".to_string(),
+            bucket: "bucket".to_string(),
+            prefix: Some("/snapshots/prefix/".to_string()),
+            credential_process: None,
+            access_key_id: None,
+            access_key_secret: None,
+            security_token: None,
+            region: None,
+            addressing_style: None,
+            cache_max_size_gb: None,
+        });
+
+        assert_eq!(
+            SnapshotRecord::configured_repository_identity(&config).as_deref(),
+            Some("oss:bucket/snapshots/prefix")
+        );
+
+        config.backend.oss.as_mut().unwrap().prefix = None;
+        assert_eq!(
+            SnapshotRecord::configured_repository_identity(&config).as_deref(),
+            Some("oss:bucket")
+        );
+    }
+
+    #[test]
+    fn repository_identity_is_absent_without_locator() {
+        let mut config = crate::cfg::AppConfig::default();
+        config.snapshot.repository_backend = crate::cfg::SnapshotRepositoryBackendKind::PosixFs;
+        config.backend.posix_fs = None;
+
+        assert_eq!(
+            SnapshotRecord::configured_repository_identity(&config),
+            None
+        );
+
+        config.snapshot.repository_backend = crate::cfg::SnapshotRepositoryBackendKind::Oss;
+        config.backend.oss = None;
+        assert_eq!(
+            SnapshotRecord::configured_repository_identity(&config),
+            None
+        );
     }
 }

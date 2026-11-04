@@ -23,6 +23,31 @@ A snapshot preserves:
 - CPU, memory, and disk settings, together with command context such as
   environment variables, working directory, user, and startup commands.
 
+## Repository Identity
+
+Committed snapshot records live in a snapshot repository. Each node selects one
+repository in its configuration, and the API renders that choice as an opaque
+identity string:
+
+- `snapshot.repository_backend = "posix_fs"` with
+  `backend.posix_fs.snapshot_store`, rendered as `posix:/srv/snapshots`.
+- `snapshot.repository_backend = "oss"` with `backend.oss.bucket` and
+  `backend.oss.prefix`, rendered as `oss:bucket/prefix` (or `oss:bucket` when no
+  prefix is configured).
+
+Snapshot responses report this identity as `repository`. When a snapshot was
+captured from a sandbox, `sourceSandboxID` names that sandbox; template
+snapshots have no source sandbox, so the field is omitted. `repository` is
+omitted only when the configured backend has no locator to report.
+
+Today each node uses the single repository from its configuration; the server
+does not resolve a snapshot from another node's repository. A snapshot is
+therefore only resolvable on a node whose configured repository matches the
+identity reported for it. `POST /sandboxes` and `POST /sandboxes-cold`
+accept an optional `repository` field: when it is present and does not match
+the node's configured identity, the request fails with `400` naming both
+values, so a portable base reference cannot silently read a different store.
+
 ---
 
 Where to Go Next:
