@@ -9,10 +9,13 @@ drift beyond the window, short overlap), kcore coverage/short reads, waiver
 protection and per-run work directories.
 """
 import argparse
+import base64
 import importlib.util
+import json
 import os
 import random
 import struct
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -81,28 +84,138 @@ check("identity duplicate FAILs", rp.item20_verdict(True, True, [], False, ["mac
 check("unproven standalone FAILs", rp.item20_verdict(False, False, [{"overlap": None}], False, [], True, "x")[0] == "FAIL")
 check("clean standalone still FAILs (no attestation)", rp.item20_verdict(False, False, [], False, [], False, "x")[0] == "FAIL")
 
-# ---- item 21 reseal -------------------------------------------------------
+# ---- item 21 reseal attestation ------------------------------------------
+def attestation_line(nonce, machine_id, boot_id, bits=512, attempt=1):
+    payload = {
+        "version": 1,
+        "nonce": nonce,
+        "machine_id": machine_id,
+        "boot_id": boot_id,
+        "entropy_bits": bits,
+        "attempt": attempt,
+        "timestamp": "2026-11-04T00:00:00Z",
+    }
+    return base64.b64encode(json.dumps(payload).encode()).decode()
+
+
+def with_attestation(entry, nonce, machine_id=None, boot_id=None, bits=512):
+    entry = dict(entry)
+    entry["RESEAL_ATTESTATION"] = attestation_line(
+        nonce,
+        machine_id if machine_id is not None else entry["MACHINE_ID"],
+        boot_id if boot_id is not None else entry["BOOT_ID"],
+        bits,
+    )
+    return entry
+
+
+# Disjoint 32 MiB windows: the cloned-CRNG-with-drift shape is unproven, so
+# only the per-clone attestation can justify item 21 PASS.
+sib_a = {"MACHINE_ID": "machine-a", "BOOT_ID": "boot-a", "HOSTNAME": "host-a"}
+sib_b = {"MACHINE_ID": "machine-b", "BOOT_ID": "boot-b", "HOSTNAME": "host-b"}
+sib_c = {"MACHINE_ID": "machine-c", "BOOT_ID": "boot-c", "HOSTNAME": "host-c"}
+att_a = with_attestation(sib_a, "0" * 32)
+att_b = with_attestation(sib_b, "1" * 32)
+att_c = with_attestation(sib_c, "2" * 32)
+att_ok, att_detail = rp.attestation_verdict([att_a, att_b, att_c])
+check("distinct attestations with live identity verify", att_ok, att_detail)
+
+# One inherited file (identical nonce and parent identity on every sibling):
+# this is exactly the N1 construction.
+parent = {"MACHINE_ID": "parent-machine", "BOOT_ID": "parent-boot"}
+inherited = [with_attestation(parent, "f" * 32, "parent-machine", "parent-boot")] * 3
+inh_ok, inh_detail = rp.attestation_verdict(inherited)
+check("an inherited identical attestation is rejected", not inh_ok, inh_detail)
+check("inherited nonce is named in the detail", "not distinct" in inh_detail, inh_detail)
+
+# The full N1 construction through the real verdicts: disjoint streams (no
+# positive overlap), unique identity, the parent's dmesg line, VMGenID live and
+# clone_reseal=true. The inherited attestation is the only reseed evidence, and
+# it must not let item 21 pass or item 20 take its conditional WARN.
+n1_item21 = rp.item21_verdict(
+    True, "", [], True, False, True, False, inh_detail, True, 0.0,
+    "3 sibling pairs; largest identical run=0 B", True, True, "true (config)",
+)[0]
+n1_item20 = rp.item20_verdict(
+    True, rp.mitigation_holds(True, "PASS", "PASS", n1_item21),
+    [{"overlap": None}], False, [], True, "3 sibling pairs; largest identical run=0 B",
+)[0]
+check("N1: inherited reseed evidence cannot publish a cloned CRNG",
+      n1_item21 == "FAIL" and n1_item20 == "FAIL", (n1_item21, n1_item20))
+
+missing_ok, missing_detail = rp.attestation_verdict([att_a, att_b, dict(sib_c)])
+check("a sibling missing the attestation fails closed", not missing_ok, missing_detail)
+
+wrong_id_ok, _ = rp.attestation_verdict(
+    [with_attestation(sib_a, "3" * 32, "another-machine"), att_b, att_c]
+)
+check("an attestation for another clone's machine-id is rejected", not wrong_id_ok)
+
+wrong_boot_ok, _ = rp.attestation_verdict(
+    [with_attestation(sib_a, "4" * 32, sib_a["MACHINE_ID"], "another-boot"), att_b, att_c]
+)
+check("an attestation for another clone's boot_id is rejected", not wrong_boot_ok)
+
+weak_ok, weak_detail = rp.attestation_verdict(
+    [with_attestation(sib_a, "5" * 32, bits=511), att_b, att_c]
+)
+check("credited entropy below 512 bits is rejected", not weak_ok, weak_detail)
+
+malformed = dict(att_a)
+malformed["RESEAL_ATTESTATION"] = "not-base64!"
+check("a malformed attestation fails closed", not rp.attestation_verdict([malformed, att_b, att_c])[0])
+
 check("partial identity FAILs item 21",
-      rp.item21_verdict(True, "", ["machine-id"], True, False, True, True, True, 0.0,
+      rp.item21_verdict(True, "", ["machine-id"], True, False, True, True, "", True, 0.0,
                         "x", False, True, "cfg")[0] == "FAIL")
 check("CRNG overlap FAILs item 21",
-      rp.item21_verdict(True, "", [], True, True, False, True, True, 0.0,
+      rp.item21_verdict(True, "", [], True, True, False, True, "", True, 0.0,
                         "x", False, True, "cfg")[0] == "FAIL")
-check("unproven without reseed evidence FAILs item 21",
-      rp.item21_verdict(True, "", [], True, False, True, False, True, 0.0,
+check("unproven without attestation FAILs item 21",
+      rp.item21_verdict(True, "", [], True, False, True, False, "missing", True, 0.0,
                         "x", False, False, "cfg")[0] == "FAIL")
-check("unproven with dmesg reseed evidence PASSes item 21",
-      rp.item21_verdict(True, "", [], True, False, True, True, True, 0.0,
-                        "x", True, False, "cfg")[0] == "PASS")
-check("unproven with VMGenID evidence PASSes item 21",
-      rp.item21_verdict(True, "", [], True, False, True, True, True, 0.0,
-                        "x", False, True, "cfg")[0] == "PASS")
+# The N1 regression: the inherited dmesg line and VMGenID are supporting
+# evidence only; neither can substitute for the per-clone attestation.
+check("unproven with only dmesg reseed evidence FAILs item 21",
+      rp.item21_verdict(True, "", [], True, False, True, False, "missing", True, 0.0,
+                        "x", True, False, "cfg")[0] == "FAIL")
+check("unproven with only VMGenID evidence FAILs item 21",
+      rp.item21_verdict(True, "", [], True, False, True, False, "missing", True, 0.0,
+                        "x", False, True, "cfg")[0] == "FAIL")
+status21, evidence21, infra21 = rp.item21_verdict(
+    True, "", [], True, False, True, True, att_detail, True, 0.0,
+    "x", False, False, "true (config)",
+)
+check("unproven with a verified per-clone attestation PASSes item 21",
+      status21 == "PASS" and "per-clone attestation" in evidence21, evidence21)
+check("dmesg/VMGenID stay supporting detail in the evidence",
+      "supporting visual evidence only" in evidence21, evidence21)
+check("attestation PASS is not an infrastructure failure", not infra21)
 check("missing sibling is infrastructure FAIL",
-      rp.item21_verdict(False, "missing", [], True, False, True, True, True, 0.0,
+      rp.item21_verdict(False, "missing", [], True, False, True, True, "", True, 0.0,
                         "x", False, False, "cfg")[2])
 check("incomplete stream is infrastructure FAIL",
-      rp.item21_verdict(True, "", [], False, False, True, True, True, 0.0,
+      rp.item21_verdict(True, "", [], False, False, True, True, "", True, 0.0,
                         "x", False, False, "cfg")[2])
+
+# Item 20 may use the conditional WARN only when the attestation-backed item 21
+# and items 8/9 PASS in the same run.
+mitigation = rp.mitigation_holds(True, "PASS", "PASS", status21)
+status20, _, reason20 = rp.item20_verdict(
+    True, mitigation, [{"overlap": None}], False, [], True, "disjoint"
+)
+check("attested reseal allows the item 20 conditional WARN", status20 == "WARN", status20)
+check("attested conditional WARN is recorded", bool(reason20))
+status20_no_vmgenid, _, _ = rp.item20_verdict(
+    True, rp.mitigation_holds(True, "WARN", "PASS", status21),
+    [{"overlap": None}], False, [], True, "disjoint",
+)
+check("item 20 stays FAIL without items 8/9 PASS", status20_no_vmgenid == "FAIL", status20_no_vmgenid)
+status20_inherited, _, _ = rp.item20_verdict(
+    True, rp.mitigation_holds(True, "PASS", "PASS", "FAIL"),
+    [{"overlap": None}], False, [], True, "disjoint",
+)
+check("item 20 stays FAIL when item 21 did not pass", status20_inherited == "FAIL", status20_inherited)
 
 # ---- item 2 ssh -----------------------------------------------------------
 check("ssh PASS with no keys and disabled units",
@@ -115,6 +228,53 @@ check("missing ssh socket KV FAILs",
       rp.ssh_verdict("PASS", "", "", "disabled", "unknown")[0] == "FAIL")
 check("host keys FAIL regardless of guest NOTE",
       rp.ssh_verdict("PASS", "", "/etc/ssh/ssh_host_rsa_key", "disabled", "disabled")[0] == "FAIL")
+
+# N2 regression: execute the REAL item-2 block from preflight-guest.sh with
+# stubbed systemctl/ls (no host keys, both units disabled) and feed its actual
+# output to the real parser. A hand-written "PASS" would mask a guest NOTE.
+guest_source = (HERE / "preflight-guest.sh").read_text()
+_start = guest_source.index("# ---- 2. ssh host keys")
+_end = guest_source.index("# ---- 3. random-seed")
+guest_item2 = guest_source[_start:_end]
+guest_prelude = r"""
+set -u
+emit() { printf 'CHECK %s %s - %s\n' "$1" "$2" "$(printf '%s' "$3" | tr '\n' ' ')"; }
+kv() { printf 'KV %s %s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ')"; }
+flat() { tr '\n' ',' | sed 's/,$//'; }
+kv_count() { printf '%s' "$2" | awk -F, 'NF { print NF; next } { print 0 }'; }
+ls() { :; }
+systemctl() { case "$1" in is-enabled) echo disabled ;; *) echo inactive ;; esac; }
+"""
+real_item2 = subprocess.run(
+    ["sh", "-c", guest_prelude + guest_item2],
+    capture_output=True, text=True, timeout=60,
+)
+real_lines = [line for line in real_item2.stdout.splitlines() if line.startswith("CHECK 2 ")]
+check("the real guest item-2 block reports", bool(real_lines), real_item2.stderr)
+check(
+    "the real clean-path guest line is PASS, not NOTE",
+    bool(real_lines) and all(" PASS " in line for line in real_lines),
+    real_lines,
+)
+real_checks, real_kv, real_ended, real_malformed = rp.parse_guest_output(
+    real_item2.stdout + "PREFLIGHT_END\n"
+)
+real_status, real_detail = rp.guest_primary(real_checks, 2)
+check("the real guest line parses to a verdict", real_status in ("PASS", "FAIL", "WARN"), real_status)
+real_verdict, real_evidence = rp.ssh_verdict(
+    real_status,
+    real_detail,
+    real_kv.get("ssh_host_key_files", ""),
+    real_kv.get("ssh_enabled", ""),
+    real_kv.get("ssh_socket_enabled", ""),
+)
+check(
+    "item 2 PASSes on the real clean-path guest output",
+    real_status == "PASS" and real_verdict == "PASS",
+    f"status={real_status} verdict={real_verdict} evidence={real_evidence}",
+)
+check("the real item-2 output has the end sentinel and no malformed lines",
+      real_ended and not real_malformed, real_malformed)
 
 # ---- item 19 docker -------------------------------------------------------
 check("healthy captured dockerd PASSes", rp.docker_verdict("overlay2 systemd 28", "overlay2", 3, 0)[0] == "PASS")
@@ -187,14 +347,14 @@ check("partial coverage FAILs as infrastructure", rp.memory_verdict(partial)[0] 
 check("missing scan FAILs", rp.memory_verdict(None)[0] == "FAIL")
 
 # ---- waivers --------------------------------------------------------------
-for item in (1, 2, 3, 4, 5, 16, 20):
+for item in (1, 2, 3, 4, 5, 16, 19, 20):
     try:
         rp.parse_waivers(str(item))
         rejected = False
     except argparse.ArgumentTypeError:
         rejected = True
     check(f"item {item} waiver is rejected", rejected)
-check("item 19 waiver is accepted", rp.parse_waivers("19") == [19])
+check("item 6 waiver is accepted", rp.parse_waivers("6") == [6])
 check("item 21 waiver is accepted while clone_reseal is absent", rp.parse_waivers("21") == [21])
 
 # finish() refuses a waiver on an infrastructure failure even for a waivable item.
@@ -249,8 +409,39 @@ check("malformed CHECK is detected", parsed[3] != [])
 parsed = rp.parse_guest_output("CHECK 1 PASS - ok\nKV x y\nPREFLIGHT_END\n")
 check("well-formed guest output is accepted", parsed[2] and not parsed[3])
 
+# ---- reseal config provenance (file only) --------------------------------
+with tempfile.TemporaryDirectory() as td:
+    configured = Path(td) / "configured.toml"
+    configured.write_text("[sandbox]\nclone_reseal = false\n")
+    check("config file records its value and source",
+          rp.read_reseal_config(str(configured)) == ("false", "[sandbox] clone_reseal"),
+          rp.read_reseal_config(str(configured)))
+    fallback = Path(td) / "fallback.toml"
+    fallback.write_text("[other]\nclone_reseal = true\n")
+    check("text fallback records its real source",
+          rp.read_reseal_config(str(fallback)) == ("true", "clone_reseal (text fallback)"),
+          rp.read_reseal_config(str(fallback)))
+    absent = Path(td) / "absent.toml"
+    absent.write_text("[sandbox]\nname = 'x'\n")
+    check("absent key is unset and says so",
+          rp.read_reseal_config(str(absent)) == ("unset", "[sandbox] clone_reseal absent"),
+          rp.read_reseal_config(str(absent)))
+    check("no config path is unset", rp.read_reseal_config("")[0] == "unset")
+    previous = os.environ.get("AENV_SANDBOX_CLONE_RESEAL")
+    os.environ["AENV_SANDBOX_CLONE_RESEAL"] = "true"
+    try:
+        check("the environment cannot set clone_reseal",
+              rp.read_reseal_config(str(absent))[0] == "unset")
+    finally:
+        if previous is None:
+            os.environ.pop("AENV_SANDBOX_CLONE_RESEAL", None)
+        else:
+            os.environ["AENV_SANDBOX_CLONE_RESEAL"] = previous
+
 # ---- validator gate consistency ------------------------------------------
-import json
+check("validator and preflight protected sets agree and include 19",
+      set(rp.NON_WAIVABLE) == set(validator.PROTECTED_ITEMS) and 19 in rp.NON_WAIVABLE,
+      (sorted(rp.NON_WAIVABLE), sorted(validator.PROTECTED_ITEMS)))
 
 args_v = SimpleNamespace(
     series="github24", require_vmgenid=False, waive_reason="",
@@ -301,6 +492,16 @@ with tempfile.TemporaryDirectory() as td:
     with open(path, "w") as fh:
         json.dump(protected, fh)
     check("validator rejects a protected-item waiver", bool(validator.validate(path)))
+
+    docker_waived = json.loads(json.dumps(good))
+    docker_waived["items"]["19"]["status"] = "FAIL"
+    docker_waived["items"]["19"]["waived"] = True
+    docker_waived["gate"]["waivedFailures"] = [19]
+    docker_waived["gate"]["unwaivedFailures"] = []
+    path = os.path.join(td, "docker-waived.json")
+    with open(path, "w") as fh:
+        json.dump(docker_waived, fh)
+    check("validator rejects an item 19 waiver", bool(validator.validate(path)))
 
     docker_fail = json.loads(json.dumps(good))
     docker_fail["items"]["19"]["status"] = "FAIL"

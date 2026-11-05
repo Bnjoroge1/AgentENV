@@ -9,9 +9,13 @@ The detection floor is MIN_OVERLAP bytes. Anchors are ANCHOR bytes long and are
 taken every STRIDE bytes from each side, and both alignments are searched:
   - A ahead of B: B's shared suffix is a substring of A;
   - B ahead of A: A's shared suffix is a substring of B.
-A shared region of at least MIN_OVERLAP bytes always contains a full anchor at
-a STRIDE boundary, so it cannot be missed by the grid. A pair with no anchor
-hit is still not proof of independence; it is reported unproven.
+An anchor on the grid starts at a multiple of STRIDE. A shared region of length
+L can begin just after a stride boundary, so the first grid anchor inside it
+starts up to STRIDE-1 bytes in and then needs ANCHOR bytes. A shared region of
+at least MIN_OVERLAP + STRIDE - 1 bytes (196607 with the defaults) therefore
+always contains a full anchor and cannot be missed by the grid. A shorter
+shared run can be missed, so it is reported unproven (fail-closed), never as
+independence.
 """
 import json
 import sys

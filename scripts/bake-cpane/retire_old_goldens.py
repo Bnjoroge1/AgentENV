@@ -9,9 +9,11 @@ the newest (keep-1) older family candidates. DELETE the rest one at a time with
 `aenv template delete <alias>` and record alias, snapshot id, record key,
 artifacts prefix, referenced layer count/bytes and the result. Never touches
 aliases outside the exact family, unknown names, protected aliases, non-golden
-template records, or snapshots with a sandbox. Builder-pack cleanup uses the
-exact name passed by the bake; legacy bake artifacts need the explicit
---include-legacy-bake-artifacts flag.
+template records, or snapshots with a sandbox (running or paused).
+
+`--apply` is refused without `--i-understand`: the bake passes it only after the
+pre-flight gate and candidate validation succeeded, and a standalone operator
+must acknowledge that no bake window or pre-flight gate covers the deletion.
 """
 import argparse
 import json
@@ -80,6 +82,13 @@ def artifact_stats(inventory):
 
 
 def in_use(aenv):
+    """Aliases and snapshot IDs with a sandbox, in any state.
+
+    `aenv ls` calls GET /v2/sandboxes with no state filter. That endpoint
+    returns running AND paused sandboxes when no state is requested (see
+    `src/api/impls/sandbox.rs`), so every listed entry is refused regardless of
+    state; `states` records what the server exposed in the manifest.
+    """
     out = subprocess.run([aenv, "ls", "--output", "json"], capture_output=True, text=True, timeout=120)
     if out.returncode != 0:
         raise SystemExit(
@@ -90,8 +99,11 @@ def in_use(aenv):
         sandboxes = json.loads(out.stdout)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"aenv ls returned invalid JSON; refusing retirement: {exc}")
-    aliases, snapshots = set(), set()
+    aliases, snapshots, states = set(), set(), []
     for sandbox in sandboxes:
+        state = sandbox.get("state")
+        if isinstance(state, str) and state and state not in states:
+            states.append(state)
         for key in ("alias", "templateAlias", "templateID", "snapshotID", "snapshotId"):
             value = sandbox.get(key)
             if isinstance(value, str):
@@ -100,7 +112,7 @@ def in_use(aenv):
         for key in ("names", "aliases"):
             for value in sandbox.get(key) or []:
                 aliases.add(value)
-    return aliases, snapshots
+    return aliases, snapshots, sorted(states)
 
 
 def parse_protected(values):
@@ -123,7 +135,7 @@ def plan(args):
     protected = parse_protected(args.protected_aliases)
     for alias in args.active_alias:
         protected.add(alias)
-    running_aliases, running_snapshots = in_use(args.aenv)
+    running_aliases, running_snapshots, sandbox_states = in_use(args.aenv)
 
     candidates, kept, skipped, refused = [], [], [], []
     for name, info in aliases.items():
@@ -250,6 +262,7 @@ def plan(args):
         "deleted": [],
         "refused": refused,
         "skipped": skipped,
+        "sandboxStates": sandbox_states,
         "legacy": legacy,
         "legacyDeleted": bool(args.include_legacy_bake_artifacts),
         "unknown": unknown,
@@ -276,10 +289,23 @@ def main():
     parser.add_argument("--builder-pack", default="")
     parser.add_argument("--include-legacy-bake-artifacts", action="store_true")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--i-understand",
+        action="store_true",
+        help="required with --apply: acknowledge that no pre-flight gate covers this deletion",
+    )
     parser.add_argument("--manifest-out", default="")
     args = parser.parse_args()
     if args.keep < 1:
         parser.error("--keep must be at least 1")
+    if args.apply and not args.i_understand:
+        print(json.dumps({
+            "status": "refused",
+            "reason": "apply-requires-acknowledgement",
+            "detail": "--apply deletes aliases and records; pass --i-understand only in the "
+                      "bake (after its gate) or after verifying the target inventory by hand",
+        }, indent=2))
+        return 2
     temp_inventory = None
     if not args.inventory:
         import tempfile

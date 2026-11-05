@@ -44,7 +44,19 @@
  *   clock_delta_ms=<signed>
  *   machine_id=<id>
  *   ...
+ *   attestation=/run/aenv/reseal-status.json
  *   reseal ok machine_id=<id> hostname=<name> boot_id=<uuid>
+ *
+ * The attestation is the per-clone proof the pre-flight uses for its
+ * independent-reseed exception. The parent of a candidate is itself restored,
+ * so its dmesg "crng reseeded" line is captured into every clone's memory and
+ * cannot distinguish a clone that resealed from one that inherited the line.
+ * This file is written only by a helper that completed every read-back in this
+ * clone, and it carries a nonce drawn from the CRNG *after* the reseed plus the
+ * identity this run applied. The pre-flight requires it on every sibling, with
+ * identity matching each sibling's live values, distinct nonces and >=512
+ * credited bits; without all of that, independence stays UNPROVEN. It is
+ * replaced atomically on every restore and never contains the seed.
  */
 
 #define _GNU_SOURCE
@@ -75,12 +87,17 @@
 #define BOOT_ID_PROC_PATH "/proc/sys/kernel/random/boot_id"
 #define RESEAL_DIR "/run/aenv"
 #define BOOT_ID_FILE RESEAL_DIR "/boot-id"
+#define RESEAL_STATUS_PATH RESEAL_DIR "/reseal-status.json"
 
 /* RNDADDENTROPY credits up to this many bits per call; more is ignored. */
 #define MAX_CREDIT_BITS 8192
 
 /* Host-supplied seed bytes read from --seed-file and credited in full. */
 #define SEED_BYTES 64
+
+/* Attestation schema version and nonce length (32 hex characters). */
+#define ATTEST_VERSION 1
+#define ATTEST_NONCE_BYTES 16
 
 static void fail(const char *fmt, ...)
 {
@@ -240,7 +257,7 @@ static int read_file(const char *path, char *buf, size_t len)
  * RNDRESEEDCRNG replaces the ChaCha20 key immediately instead of waiting for
  * the next unlocked reseed threshold.
  */
-static void reseed_crng(const uint8_t *entropy, size_t len)
+static int reseed_crng(const uint8_t *entropy, size_t len)
 {
 	struct rand_pool_info *info;
 	size_t credited;
@@ -272,6 +289,7 @@ static void reseed_crng(const uint8_t *entropy, size_t len)
 	free(info);
 	bits = (int)credited;
 	printf("entropy_bits=%d\n", bits);
+	return bits;
 }
 
 /*
@@ -482,10 +500,179 @@ static void reseal_clock(long long clock_ns)
 	printf("clock_delta_ms=%lld\n", delta_ms);
 }
 
+static int is_lower_hex(const char *value, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		char c = value[i];
+
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+			return 0;
+	}
+	return 1;
+}
+
+static int is_lower_uuid(const char *value)
+{
+	size_t i;
+
+	if (strlen(value) != 36)
+		return 0;
+	for (i = 0; i < 36; i++) {
+		if (i == 8 || i == 13 || i == 18 || i == 23) {
+			if (value[i] != '-')
+				return 0;
+		} else if (!is_lower_hex(value + i, 1)) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/*
+ * Draw the attestation nonce from the guest CRNG *after* RNDRESEEDCRNG. This
+ * is what proves the file belongs to a run that reseeded this clone rather
+ * than one inherited from the captured parent: a clone that did not reseed
+ * either has no file, the parent's nonce (identical across siblings), or a
+ * file whose identity does not match its live machine-id/boot_id.
+ */
+static void read_entropy(uint8_t *buffer, size_t len)
+{
+	size_t got = 0;
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		fail("cannot open /dev/urandom for the attestation nonce");
+	while (got < len) {
+		ssize_t n = read(fd, buffer + got, len - got);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			fail("cannot read /dev/urandom for the attestation nonce");
+		}
+		if (n == 0) {
+			close(fd);
+			fail("/dev/urandom returned no bytes for the attestation nonce");
+		}
+		got += (size_t)n;
+	}
+	close(fd);
+}
+
+static void attestation_timestamp(char *out, size_t len)
+{
+	struct timespec now;
+	struct tm utc;
+
+	if (clock_gettime(CLOCK_REALTIME, &now) != 0)
+		fail("clock_gettime failed for the attestation timestamp");
+	if (gmtime_r(&now.tv_sec, &utc) == NULL)
+		fail("gmtime_r failed for the attestation timestamp");
+	if (strftime(out, len, "%Y-%m-%dT%H:%M:%SZ", &utc) == 0)
+		fail("attestation timestamp did not fit");
+}
+
+/*
+ * Write the per-clone reseal attestation.
+ *
+ * Called only after every read-back above succeeded, so the file is proof that
+ * THIS clone applied the identity and drew its nonce from a reseeded CRNG. It
+ * contains no seed material: the nonce is CRNG output, and the identity fields
+ * are already world-readable in the guest. The file is 0600 inside the
+ * host-created 0700 /run/aenv. A per-attempt temp plus rename means a killed
+ * helper can never leave a half-written attestation or a stale one that the
+ * pre-flight might accept. Unlinking the previous file at startup means a
+ * failed restore leaves none, which also fails closed.
+ */
+static void write_attestation(const char *machine_id, const char *boot_id,
+			      int entropy_bits, int attempt)
+{
+	uint8_t nonce_bytes[ATTEST_NONCE_BYTES];
+	char nonce[ATTEST_NONCE_BYTES * 2 + 1];
+	char timestamp[32];
+	char payload[512];
+	char tmp[PATH_MAX];
+	size_t written = 0;
+	size_t payload_len;
+	size_t i;
+	int fd;
+	int n;
+
+	read_entropy(nonce_bytes, sizeof(nonce_bytes));
+	for (i = 0; i < sizeof(nonce_bytes); i++)
+		snprintf(nonce + i * 2, 3, "%02x",
+			 (unsigned)nonce_bytes[i]);
+	nonce[sizeof(nonce) - 1] = '\0';
+	explicit_bzero(nonce_bytes, sizeof(nonce_bytes));
+
+	attestation_timestamp(timestamp, sizeof(timestamp));
+	if (mkdir(RESEAL_DIR, 0755) != 0 && errno != EEXIST)
+		fail("cannot create %s", RESEAL_DIR);
+	n = snprintf(payload, sizeof(payload),
+		     "{\"version\":%d,\"nonce\":\"%s\",\"machine_id\":\"%s\","
+		     "\"boot_id\":\"%s\",\"entropy_bits\":%d,\"attempt\":%d,"
+		     "\"timestamp\":\"%s\"}\n",
+		     ATTEST_VERSION, nonce, machine_id, boot_id, entropy_bits,
+		     attempt, timestamp);
+	if (n < 0 || (size_t)n >= sizeof(payload))
+		fail("attestation payload is too long");
+	payload_len = (size_t)n;
+	n = snprintf(tmp, sizeof(tmp), "%s.%d.tmp", RESEAL_STATUS_PATH, attempt);
+	if (n < 0 || (size_t)n >= sizeof(tmp))
+		fail("attestation temp path is too long");
+
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+		  0600);
+	if (fd < 0)
+		fail("cannot create %s", tmp);
+	while (written < payload_len) {
+		ssize_t count = write(fd, payload + written, payload_len - written);
+
+		if (count < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			unlink(tmp);
+			fail("cannot write %s", tmp);
+		}
+		if (count == 0) {
+			close(fd);
+			unlink(tmp);
+			fail("short write to %s", tmp);
+		}
+		written += (size_t)count;
+	}
+	if (fchmod(fd, 0600) != 0 || fsync(fd) != 0) {
+		close(fd);
+		unlink(tmp);
+		fail("cannot flush %s", tmp);
+	}
+	if (close(fd) != 0) {
+		unlink(tmp);
+		fail("cannot close %s", tmp);
+	}
+	if (rename(tmp, RESEAL_STATUS_PATH) != 0) {
+		unlink(tmp);
+		fail("cannot rename %s into place", tmp);
+	}
+	printf("attestation=%s\n", RESEAL_STATUS_PATH);
+}
+
+static void clear_previous_attestation(void)
+{
+	if (unlink(RESEAL_STATUS_PATH) != 0 && errno != ENOENT)
+		fail("cannot remove a previous attestation at %s",
+		     RESEAL_STATUS_PATH);
+}
+
 static void usage(void)
 {
 	fputs("usage: aenv-reseal-helper --seed-file <path> --machine-id <hex32> "
-	      "--hostname <name> --boot-id <uuid> --clock-ns <unix ns>\n",
+	      "--hostname <name> --boot-id <uuid> --clock-ns <unix ns> "
+	      "--attempt <n>\n",
 	      stderr);
 	exit(2);
 }
@@ -496,8 +683,11 @@ int main(int argc, char **argv)
 	const char *machine_id = NULL;
 	const char *hostname = NULL;
 	const char *boot_id = NULL;
+	char *end = NULL;
+	long attempt = 0;
 	long long clock_ns = 0;
 	uint8_t seed[SEED_BYTES];
+	int entropy_bits;
 	size_t i;
 
 	for (i = 1; i < (size_t)argc; i++) {
@@ -515,23 +705,30 @@ int main(int argc, char **argv)
 			boot_id = argv[++i];
 		else if (strcmp(arg, "--clock-ns") == 0)
 			clock_ns = strtoll(argv[++i], NULL, 10);
+		else if (strcmp(arg, "--attempt") == 0)
+			attempt = strtol(argv[++i], &end, 10);
 		else
 			usage();
 	}
 	if (seed_file == NULL || machine_id == NULL || hostname == NULL ||
-	    boot_id == NULL || clock_ns == 0)
+	    boot_id == NULL || clock_ns == 0 || attempt < 1 || attempt > 99)
 		usage();
-	if (strlen(machine_id) != 32)
+	if (end != NULL && *end != '\0')
+		usage();
+	if (strlen(machine_id) != 32 || !is_lower_hex(machine_id, 32))
 		usage();
 	if (strlen(hostname) == 0 || strlen(hostname) > 63)
 		usage();
-	if (strlen(boot_id) != 36)
+	if (!is_lower_uuid(boot_id))
 		usage();
 
 	/* Security-critical first: consume the seed and stop the shared CRNG
-	 * stream before anything else runs. */
+	 * stream before anything else runs. Remove any inherited attestation
+	 * before the attempt so a failed restore never leaves the parent's
+	 * proof (or a half-written file) for the pre-flight to read. */
 	read_seed(seed_file, seed, sizeof(seed));
-	reseed_crng(seed, sizeof(seed));
+	clear_previous_attestation();
+	entropy_bits = reseed_crng(seed, sizeof(seed));
 	explicit_bzero(seed, sizeof(seed));
 	reseal_clock(clock_ns);
 	reseal_identity(machine_id, hostname);
@@ -540,8 +737,11 @@ int main(int argc, char **argv)
 
 	/*
 	 * Every value above was read back and compared before this line, so it
-	 * echoes what the guest actually reports, not what was requested.
+	 * echoes what the guest actually reports, not what was requested. The
+	 * attestation is written last: it exists only for a clone that applied
+	 * all of it.
 	 */
+	write_attestation(machine_id, boot_id, entropy_bits, (int)attempt);
 	printf("reseal ok machine_id=%s hostname=%s boot_id=%s\n", machine_id,
 	       hostname, boot_id);
 	return 0;

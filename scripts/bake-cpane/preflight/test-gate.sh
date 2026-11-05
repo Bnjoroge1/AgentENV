@@ -77,7 +77,7 @@ case "$mode" in
         exit 2
         ;;
     waived)
-        jq -n --arg reason "$reason" '{gate:{status:"pass",unwaivedFailures:[],waivedFailures:[19],warnings:[]},waivers:[{items:[19],reason:$reason}]}' >"$out"
+        jq -n --arg reason "$reason" '{gate:{status:"pass",unwaivedFailures:[],waivedFailures:[6],warnings:[]},waivers:[{items:[6],reason:$reason}]}' >"$out"
         exit 0
         ;;
     invalid)
@@ -157,14 +157,14 @@ pass "invalid preflight JSON blocks publication"
 # ---- 3. waived failure passes and the waiver is forwarded/recorded --------
 : >"$calls"
 printf 'waived\n' >"$MOCK_MODE"
-PREFLIGHT_WAIVE="19"
-PREFLIGHT_WAIVE_REASON="docker parent policy not applicable to this test"
+PREFLIGHT_WAIVE="6"
+PREFLIGHT_WAIVE_REASON="generic hostname policy not applicable to this test"
 CANDIDATE_SNAPSHOT_ID=""
 capture_candidate >/dev/null
 ( enforce_preflight_gate ) >"$tmp/waived.out" 2>&1 || { cat "$tmp/waived.out" >&2; fail_test "waived preflight did not pass"; }
-grep -q "preflight target=01a1a83e-a6a2-7261-905a-8bb6a4b463cf alias=preloop-x86-github24-gate-test waive=19 reason=docker parent policy not applicable to this test" "$calls" \
+grep -q "preflight target=01a1a83e-a6a2-7261-905a-8bb6a4b463cf alias=preloop-x86-github24-gate-test waive=6 reason=generic hostname policy not applicable to this test" "$calls" \
     || fail_test "waiver was not forwarded to run-preflight.sh"
-jq -e '.waivers[0].items == [19] and .waivers[0].reason == "docker parent policy not applicable to this test"' \
+jq -e '.waivers[0].items == [6] and .waivers[0].reason == "generic hostname policy not applicable to this test"' \
     "$PREFLIGHT_OUTPUT" >/dev/null || fail_test "waiver was not recorded in the preflight JSON"
 if grep -q "deleted 01a1a83e-a6a2-7261-905a-8bb6a4b463cf" "$calls"; then
     fail_test "waived candidate was deleted"
@@ -209,6 +209,17 @@ rc=$?
 set -e
 [[ "$rc" -ne 0 ]] || fail_test "--preflight-waive without a reason was accepted"
 pass "--preflight-waive requires a recorded reason"
+
+# Item 19 is a hard gate: the shell refuses its waiver before any VM exists.
+set +e
+( PREFLIGHT_WAIVE=19; PREFLIGHT_WAIVE_REASON="docker parent policy"; validate_preflight_options ) \
+    >"$tmp/waive19.out" 2>&1
+rc=$?
+set -e
+[[ "$rc" -ne 0 ]] || fail_test "item 19 waiver was accepted by the bake"
+grep -q 'protected items 1,2,3,4,5,16,19,20' "$tmp/waive19.out" \
+    || fail_test "item 19 refusal message missing"
+pass "item 19 waiver is refused (hard gate)"
 
 # ---- 7. image scan hook: fail early, pass, and absent ---------------------
 scan_fail="$tmp/scan-fail.sh"
@@ -406,6 +417,7 @@ WORK_DIR="$tmp/retire-work"; mkdir -p "$WORK_DIR"
 run_retirement >/dev/null
 [[ "$RETIREMENT_STATUS" == ok ]] || fail_test "retirement status was not recorded as ok"
 grep -q -- '--apply' "$calls" || fail_test "retirement did not run with --apply"
+grep -q -- '--i-understand' "$calls" || fail_test "retirement did not acknowledge --apply"
 grep -q -- '--keep 2' "$calls" || fail_test "retirement keep was not forwarded"
 grep -q -- '--protected-aliases protected-a' "$calls" || fail_test "protected aliases were not forwarded"
 grep -q -- '--builder-pack agentenv-github-x86-1-2-builder-pack-abc' "$calls" || fail_test "builder pack was not forwarded"

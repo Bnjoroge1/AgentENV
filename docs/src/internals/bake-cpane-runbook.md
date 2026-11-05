@@ -62,8 +62,8 @@ Everything lives under the operator's home directory on cpane, outside `/tmp`:
 | `~/aenv-bake/bin/nested-kvm-probe` | static KVM ioctl probe |
 | `~/aenv-bake/bin/bpfprobe` | static eBPF probe (`kernel/bpfprobe.c`) |
 | `~/aenv-bake/bake-cpane/preflight/` | deployed `scripts/bake-cpane/preflight/` (gate entrypoint, guest scanner, schema) |
-| `~/aenv-bake/bake-cpane/retire-old-goldens.sh`, `retire_old_goldens.py` | family retention: dry-run by default, `--apply` after the gate; deletes this bake's builder pack |
-| `~/aenv-bake/bake-cpane/prune-orphan-layers.sh`, `prune_orphan_layers.py` | managed-layer orphan report (dry-run); no automatic GC |
+| `~/aenv-bake/bake-cpane/retire-old-goldens.sh`, `retire_old_goldens.py` | family retention: dry-run by default, `--apply --i-understand` after the gate; deletes this bake's builder pack |
+| `~/aenv-bake/bake-cpane/prune-orphan-layers.sh`, `prune_orphan_layers.py` | managed-layer orphan report (dry-run); no automatic GC; `--apply` refuses a live bake and belongs outside a bake window |
 | `~/aenv-bake/runner-0.34.4/preloop-runner` | released runner bundle |
 | `~/bake-series.sh` | deployed `scripts/bake-cpane/bake-series.sh` |
 | `~/guest-verify.sh` | deployed `scripts/bake-cpane/guest-verify.sh` |
@@ -115,9 +115,18 @@ Before starting, check `df -h /`, `free -g`, and that no other bake is running:
 pgrep -af bake-github-x86-golden.sh
 ```
 
-The wrapper deletes a stale lock before it starts, so the lock file is not a
-concurrency guard — the `pgrep` is. Two bakes on this host share the cache, the
-thin pool, and the uplink, and will starve each other.
+The lock is the concurrency guard, not the `pgrep`: the bake takes an exclusive
+`flock` on `${TMPDIR}/agentenv-github-x86-golden.lock` (or an atomic `mkdir` of
+`<lock>.d` with a pid file where `flock` is unavailable). A leftover file from a
+killed bake is stale and does not block; the wrapper never deletes the lock.
+Still run the `pgrep`: two bakes on this host share the cache, the thin pool,
+and the uplink, and will starve each other.
+
+Never run `prune-orphan-layers.sh --apply` in a bake window. It takes the same
+exclusive lock for its whole inventory+delete run (and refuses if a live bake
+holds it), but the lock cannot make a layer upload/commit atomic: a blob
+uploaded while prune lists the bucket may be classified orphan before its
+record is committed. Run prune between bakes, with no bake queued.
 
 The historic "builder disk + 20 GiB" rule (148 GiB free for the 128 GiB builder)
 belongs to the older 128 GiB-storage invocation. The current wrapper captures
@@ -364,14 +373,14 @@ reason and evidence item numbers are recorded in provenance
 Waivers are CLI-only (environment variables cannot weaken the gate), explicit and recorded:
 
 ```bash
---preflight-waive 19 --preflight-waive-reason "docker-parent policy does not apply to this series"
+--preflight-waive 6 --preflight-waive-reason "netplan residue accepted for this series"
 ```
 
-Items **1, 2, 3, 4, 5, 16 and 20 are non-waivable**. Item 21 is waivable only
+Items **1, 2, 3, 4, 5, 16, 19 and 20 are non-waivable**. Item 21 is waivable only
 while the server does not advertise `[sandbox] clone_reseal`; once that
 capability is active, a failing measured reseal is refused even with a waiver.
 A waiver attempt on a protected item is rejected by the shell and by the
-preflight parser. Items 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21
+preflight parser. Items 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 21
 (while `clone_reseal` is absent), 22, 23, 24 and 25 may be waived explicitly,
 but an infrastructure/unproven failure is never waived and the refusal is
 recorded.
@@ -505,7 +514,7 @@ other FAIL means do not publish.
 |---|---|
 | 1, 2, 3, 4, 5, 6, 10, 12, 13, 14, 15, 16, 17, 19, 21, 22 | **PASS** |
 | 8, 9 | **PASS** is mandatory for preloop3+; with `--require-vmgenid` a missing ACPI/VMGenID is FAIL, not WARN |
-| 20 | **PASS**, or the recorded **conditional WARN** only when 8/9/21 PASS in the same run; FAIL means not ready |
+| 20 | the recorded **conditional WARN** only when 8/9/21 PASS in the same run; the code never returns PASS and FAIL means not ready |
 | 7, 11, 18, 23 | **WARN allowed** (non-blocking); 11 is the undecided virtio-rng policy |
 | 24, 25 | **NA** (one host class; no cold-cache host) |
 
@@ -523,11 +532,20 @@ Documented exceptions (not gate items):
 - a state-holding user-space PRNG in the parent can be cloned; that limitation
   is documented, and the clone reseal + item 21 are the protection.
 
-Item 21 is measured and remains FAIL on a cloned CRNG. It may be waived only
-while the server has no `[sandbox] clone_reseal` capability; once that
+Item 21 is measured and remains FAIL on a cloned CRNG. When the stream test
+finds no positive overlap (the normal branch for a working reseal), the
+independent-reseed exception applies only if **every** sibling carries the
+reseal helper's attestation at `/run/aenv/reseal-status.json`: its
+`machine_id`/`boot_id` must equal that sibling's live values, its nonce must be
+a distinct 32-hex value on every sibling, and it must credit at least 512
+bits. An inherited file, a missing file, a mismatched identity or a duplicate
+nonce keeps the item FAIL/UNPROVEN. dmesg `crng reseeded` and VMGenID stay in
+the evidence as supporting detail only; the candidate's parent is itself a
+resume, so its dmesg line is captured into every clone. Item 21 may be waived
+only while the server has no `[sandbox] clone_reseal` capability; once that
 capability is active, a failing measured reseal is non-waivable. A waiver is
 recorded, but the current three candidates still cannot publish because items
-1/2/3/5/20 are non-waivable.
+1/2/3/4/5/16/19/20 are non-waivable.
 
 | Series | Snapshot | Candidate alias | Image |
 |---|---|---|---|
@@ -722,8 +740,10 @@ Do not assume any of the Preloop golden automation reaches these snapshots:
   aimed at the smolvm artifacts. The bake emits no SBOM and no package list, so
   freshness and CVE state of these snapshots are the operator's problem.
 - **Retention is the only automatic part.** The bake enumerates its alias family
-  and deletes older candidates through `retire-old-goldens.sh --apply`, skipping
-  protected aliases, live sandboxes, other series, and unknown names; it also
+  and deletes older candidates through `retire-old-goldens.sh --apply
+  --i-understand`, skipping
+  protected aliases, sandboxes in any state (running or paused), other series,
+  and unknown names; it also
   deletes this bake's builder pack. Layer orphan pruning is a dry-run report,
   not an automatic GC.
 

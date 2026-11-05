@@ -65,8 +65,11 @@ PROTECTED="preloop-x86-24-04-16g"
 [ -n "$EXTRA" ] && PROTECTED="$PROTECTED,$EXTRA"
 
 mkdir -p "$BAKE_TMPDIR"
-# A killed bake leaves the lock behind; the script refuses to start otherwise.
-rm -f "$BAKE_TMPDIR/agentenv-github-x86-golden.lock"
+# Never delete the lock: acquiring it is the bake's atomic exclusion (flock, or
+# an atomic mkdir on hosts without flock). Unlinking a lock another bake holds
+# would let a second bake acquire a fresh inode and run concurrently. A stale
+# lock file from a killed bake is harmless; flock ignores it once no process
+# holds it.
 exec env TMPDIR="$BAKE_TMPDIR" "$BAKE_HOME/bake-github-x86-golden.sh" \
     --preloop "$PRELOOP_BUILD/target/release/preloop" \
     --aenv /usr/local/bin/aenv \

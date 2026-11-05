@@ -157,8 +157,10 @@ impl ResealPlan {
     /// Helper arguments for one attempt. Every value here is public: hex, a
     /// DNS-safe hostname, or a UUID. The seed is not an argument; it goes
     /// through the per-attempt seed file. The clock is passed in because a
-    /// retry after a long first attempt must not set a stale time.
-    fn helper_args(&self, seed_path: &str, clock_unix_nanos: u128) -> Vec<String> {
+    /// retry after a long first attempt must not set a stale time. `attempt`
+    /// is recorded in the guest's per-clone attestation, which the pre-flight
+    /// uses instead of the snapshot-inherited dmesg line.
+    fn helper_args(&self, seed_path: &str, clock_unix_nanos: u128, attempt: usize) -> Vec<String> {
         vec![
             "--seed-file".to_string(),
             seed_path.to_string(),
@@ -170,6 +172,8 @@ impl ResealPlan {
             self.boot_id.clone(),
             "--clock-ns".to_string(),
             clock_unix_nanos.to_string(),
+            "--attempt".to_string(),
+            attempt.to_string(),
         ]
     }
 
@@ -320,7 +324,7 @@ pub(crate) async fn run(
         // retry copying a stale host time.
         let attempt_result = match ResealPlan::clock_now() {
             Ok(clock) => {
-                let args = plan.helper_args(&seed_path, clock);
+                let args = plan.helper_args(&seed_path, clock, attempt);
                 match tokio::time::timeout(
                     remaining.min(CALL_TIMEOUT * 3),
                     attempt_once(channel, &helper_path, &seed_path, helper, &seed[..], &args),
@@ -632,6 +636,10 @@ mod tests {
         let clock: u128 = pairs["--clock-ns"].parse().unwrap();
         assert!(clock > 1_700_000_000_000_000_000);
         assert!(clock <= before_call, "attempt clock is host-now");
+        assert_eq!(
+            pairs["--attempt"], "1",
+            "the attestation records the attempt"
+        );
         assert!(
             !args.iter().any(|arg| arg.contains(&hex(&seeds[0]))),
             "the seed is never visible in the helper's command line"
@@ -803,6 +811,20 @@ mod tests {
         let runs = channel.runs.lock().unwrap().clone();
         assert_eq!(runs[0][1], "/run/aenv/reseal-seed.1");
         assert_eq!(runs[1][1], "/run/aenv/reseal-seed.2");
+        assert!(
+            runs[0]
+                .windows(2)
+                .any(|pair| pair[0] == "--attempt" && pair[1] == "1"),
+            "first attempt is numbered: {:?}",
+            runs[0]
+        );
+        assert!(
+            runs[1]
+                .windows(2)
+                .any(|pair| pair[0] == "--attempt" && pair[1] == "2"),
+            "retry is numbered: {:?}",
+            runs[1]
+        );
     }
 
     #[tokio::test]

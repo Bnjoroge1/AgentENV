@@ -324,7 +324,7 @@ cleanup() {
         fi
     fi
     [[ -n "$CREDENTIALS_DIR" ]] && rm -rf "$CREDENTIALS_DIR"
-    [[ -n "$LOCK_DIR" ]] && rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
+    [[ -n "$LOCK_DIR" ]] && { rm -f "$LOCK_DIR/pid"; rmdir "$LOCK_DIR" >/dev/null 2>&1 || true; }
     [[ -n "$WORK_DIR" ]] && rm -rf "$WORK_DIR"
     exit "$status"
 }
@@ -475,11 +475,26 @@ PY
 acquire_lock() {
     mkdir -p "$(dirname "$LOCK_FILE")"
     if command -v flock >/dev/null 2>&1; then
+        # Atomic and stale-safe: the kernel releases the lock when the holder
+        # exits, so a leftover file never blocks the next bake and unlinking it
+        # is never needed (and must never happen while a hold is live).
         exec 9>"$LOCK_FILE"
         flock -n 9 || fail "another bake holds $LOCK_FILE"
     else
+        # Atomic mkdir fallback. Record the owner so a stale directory can be
+        # told apart from a running bake instead of blocking forever silently.
         LOCK_DIR="${LOCK_FILE}.d"
-        mkdir "$LOCK_DIR" 2>/dev/null || fail "another bake holds $LOCK_FILE"
+        if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+            local holder=''
+            if [[ -r "$LOCK_DIR/pid" ]]; then
+                holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+            fi
+            if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
+                fail "another bake (pid $holder) holds $LOCK_DIR"
+            fi
+            fail "stale bake lock $LOCK_DIR exists; confirm no bake is running, then remove it"
+        fi
+        printf '%s\n' "$$" >"$LOCK_DIR/pid"
     fi
 }
 
@@ -515,10 +530,10 @@ validate_preflight_options() {
             '--preflight-waive requires --preflight-waive-reason (recorded in provenance)'
         [[ "$PREFLIGHT_WAIVE" =~ ^([1-9]|1[0-9]|2[0-5])(,([1-9]|1[0-9]|2[0-5]))*$ ]] || fail \
             '--preflight-waive takes comma-separated checklist item numbers 1-25'
-        _protected=' 1 2 3 4 5 16 20 '
+        _protected=' 1 2 3 4 5 16 19 20 '
         for _item in ${PREFLIGHT_WAIVE//,/ }; do
             case "$_protected" in
-                *" $_item "*) fail "--preflight-waive $_item is not permitted: protected items 1,2,3,4,5,16,20 are non-waivable" ;;
+                *" $_item "*) fail "--preflight-waive $_item is not permitted: protected items 1,2,3,4,5,16,19,20 are non-waivable" ;;
             esac
         done
     fi
@@ -711,6 +726,7 @@ run_retirement() {
         --aenv "$AENV_CLI"
         --keep "$RETIRE_KEEP"
         --apply
+        --i-understand
         --manifest-out "$RETIREMENT_OUTPUT"
     )
     [[ -n "$PROTECTED_ALIASES" ]] && args+=(--protected-aliases "$PROTECTED_ALIASES")

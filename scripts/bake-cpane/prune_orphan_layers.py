@@ -3,9 +3,17 @@
 
     prune_orphan_layers.py --inventory inv.json [--apply]
 
-Dry-run by default. Refuses to run with an unparsable record, a missing record
-body, or while the bake lock exists. Never deletes aliases or records. Layer
-deletion uses boto3 with the server config, or a test command with
+Dry-run by default. Refuses to run with an unparsable or null-bodied record, an
+alias whose record is missing, or while a live bake holds the bake lock.
+
+`--apply` takes the bake lock atomically for the whole inventory+delete window,
+so a bake cannot start mid-run and a live bake makes it refuse. The lock is an
+exclusive flock on the bake's own lock file (the same lock the bake acquires);
+a leftover file from a killed bake is stale and does not block. Run prune
+outside a bake window: holding the lock only prevents the race, it does not make
+the upload/commit window atomic, so do not start a bake while prune runs.
+
+Layer deletion uses boto3 with the server config, or a test command with
 --delete-layer-command.
 """
 import argparse
@@ -19,6 +27,108 @@ DEFAULT_LOCKS = (
     os.path.join(os.environ.get("TMPDIR", "/tmp"), "agentenv-github-x86-golden.lock"),
     os.path.expanduser("~/aenv-bake-tmp/agentenv-github-x86-golden.lock"),
 )
+
+
+class LockBusy(Exception):
+    """A live bake owns a lock, or the lock state cannot be proven stale."""
+
+
+def _lock_dir_state(path):
+    """Return (busy, lock_dir) for the mkdir fallback lock next to `path`."""
+    lock_dir = path + ".d"
+    if not os.path.isdir(lock_dir):
+        return False, None
+    try:
+        with open(os.path.join(lock_dir, "pid")) as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        # An owner-less directory cannot be proven stale.
+        return True, lock_dir
+    if pid <= 0:
+        return True, lock_dir
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False, lock_dir
+    except OSError:
+        return True, lock_dir
+    return True, lock_dir
+
+
+def _clear_stale_lock_dir(lock_dir):
+    pid_path = os.path.join(lock_dir, "pid")
+    try:
+        with open(pid_path) as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+    try:
+        os.unlink(pid_path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    try:
+        os.rmdir(lock_dir)
+    except OSError:
+        return False
+    return True
+
+
+def _raise_if_busy(path, acquire=False):
+    if os.path.isfile(path):
+        import fcntl
+
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            raise LockBusy(path) from None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise LockBusy(path) from None
+        os.close(fd)
+    busy, lock_dir = _lock_dir_state(path)
+    if busy:
+        raise LockBusy(path)
+    if acquire and lock_dir and not _clear_stale_lock_dir(lock_dir):
+        raise LockBusy(path)
+
+
+def acquire_guard(locks):
+    """Take every bake lock exclusively; refuse if a live bake holds one."""
+    import fcntl
+
+    handles = []
+    for path in locks:
+        _raise_if_busy(path, acquire=True)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise LockBusy(path) from None
+        handles.append((path, fd))
+    return handles
+
+
+def refuse(reason, **extra):
+    payload = {"status": "refused", "reason": reason}
+    payload.update(extra)
+    print(json.dumps(payload, indent=2))
+    return 2
 
 
 def collect_digests(value, out):
@@ -45,10 +155,19 @@ def main():
     args = parser.parse_args()
 
     locks = args.lock_file or list(DEFAULT_LOCKS)
-    existing = [path for path in locks if os.path.exists(path)]
-    if existing:
-        print(json.dumps({"status": "refused", "reason": "bake-in-progress", "locks": existing}, indent=2))
-        return 2
+    held_locks = []
+    if args.apply:
+        try:
+            held_locks = acquire_guard(locks)
+        except LockBusy as exc:
+            return refuse("bake-in-progress", locks=[str(exc)])
+    else:
+        for path in locks:
+            try:
+                _raise_if_busy(path)
+            except LockBusy as exc:
+                return refuse("bake-in-progress", locks=[str(exc)])
+    # `held_locks` keeps the open fds (and therefore the flocks) until exit.
     temp_inventory = None
     if not args.inventory:
         import tempfile
@@ -76,13 +195,32 @@ def main():
             except OSError:
                 pass
     records = inventory.get("records", [])
-    bad = [record.get("id") for record in records if record.get("parseError") or "body" not in record]
+    missing_records = inventory.get("aliasesMissingRecords") or []
+    if missing_records:
+        return refuse("aliases-missing-records", aliases=missing_records)
+    bad = []
+    for record in records:
+        if not isinstance(record, dict):
+            bad.append("<non-object record>")
+            continue
+        # A null (or non-object) body silently yields no references and would
+        # classify every layer that record owns as an orphan. Fail closed.
+        if record.get("parseError") or not isinstance(record.get("body"), dict):
+            bad.append(record.get("id"))
     if bad:
-        print(json.dumps({"status": "refused", "reason": "unparsable-record", "records": bad}, indent=2))
-        return 2
+        return refuse("unparsable-record", records=bad)
     refs = set()
     record_layers = inventory.get("recordLayers")
     if record_layers is not None:
+        if not isinstance(record_layers, dict):
+            return refuse("invalid-layer-map")
+        unmapped = sorted(
+            record.get("id")
+            for record in records
+            if isinstance(record, dict) and record.get("id") not in record_layers
+        )
+        if unmapped:
+            return refuse("records-without-layer-map", records=unmapped)
         for digests in record_layers.values():
             refs.update(digests)
     else:
@@ -94,6 +232,7 @@ def main():
     manifest = {
         "status": "ok",
         "dryRun": not args.apply,
+        "bakeLocksHeld": [path for path, _ in held_locks],
         "layerObjects": len(layers),
         "layerBytes": sum(int(layer.get("size", 0)) for layer in layers),
         "orphanCount": len(orphans),

@@ -83,7 +83,7 @@ if [ "$_ssh_enabled" = enabled ] || [ "$_ssh_enabled" = enabled-runtime ] \
     || [ "$_ssh_socket" = enabled ] || [ "$_ssh_socket" = enabled-runtime ]; then
     emit 2 FAIL "ssh service or socket is enabled (ssh=${_ssh_enabled:-?} socket=${_ssh_socket:-?})"
 else
-    emit 2 NOTE "sshd unit state: ssh=$(systemctl is-enabled ssh 2>/dev/null || echo n/a)/$(systemctl is-active ssh 2>/dev/null || echo n/a) socket=$(systemctl is-enabled ssh.socket 2>/dev/null || echo n/a)"
+    emit 2 PASS "sshd unit state: ssh=${_ssh_enabled:-n/a}/${_ssh_active:-n/a} socket=${_ssh_socket:-n/a}"
 fi
 
 # ---- 3. random-seed ------------------------------------------------------

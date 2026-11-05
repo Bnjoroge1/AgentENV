@@ -249,13 +249,21 @@ Notes on the conditional items:
   capturing from a VM that never did work is a later bake redesign.
 - **21 (reseal).** This is measured, never read from a config flag. It passes
   only when every sibling reported, all machine-id/boot_id/hostname values are
-  distinct, the CRNG test is complete, the clock is within 1 s, and either a
-  positive CRNG run is absent with independent reseed evidence (dmesg
-  `crng reseeded` or items 8/9 PASS with VMGenID required) or no clone is
-  seen. A positive CRNG run, partial identity, a missing sibling, or an
-  unproven stream is FAIL. Item 21 is waivable only while the server has no
-  `[sandbox] clone_reseal` capability; once active, a failing measured reseal is
-  non-waivable. Item 20 stays FAIL rather than taking its conditional WARN.
+  distinct, the CRNG test is complete, the clock is within 1 s, and the
+  independent-reseed exception is proven per clone. When no positive CRNG run
+  is found (UNPROVEN, the normal branch for a working reseal), every sibling
+  must carry `/run/aenv/reseal-status.json`, written by the reseal helper after
+  its read-backs pass: `machine_id`/`boot_id` must equal that sibling's live
+  values, the nonces must be distinct 32-hex values on every sibling, and the
+  credited entropy must be at least 512 bits. A missing/inherited file, an
+  identity mismatch or a duplicate nonce keeps item 21 FAIL. The candidate's
+  parent is itself a resume, so the dmesg `crng reseeded` line is captured into
+  every clone and is supporting evidence only; VMGenID (items 8/9) is recorded
+  the same way. A positive CRNG run, partial identity, a missing sibling, or an
+  unproven stream without an attestation is FAIL. Item 21 is waivable only
+  while the server has no `[sandbox] clone_reseal` capability; once active, a
+  failing measured reseal is non-waivable. Item 20 stays FAIL rather than
+  taking its conditional WARN.
 - **16 (memory scan).** The scanner builds its patterns from fragments, never
   copies a match into a scanner buffer, excludes its own PFNs, and allowlists
   only static SHA-256 hashes of exact known false positives (libunistring
@@ -283,14 +291,14 @@ written to both the preflight JSON and the bake provenance:
 
 ```bash
 scripts/bake-github-x86-golden.sh ... \
-  --preflight-waive 19 \
-  --preflight-waive-reason "docker-parent policy does not apply to this series"
+  --preflight-waive 6 \
+  --preflight-waive-reason "netplan residue accepted for this series"
 ```
 
 Waivers are CLI-only (environment variables cannot weaken the gate), logged,
 applied only at the gate, and never change the measured item status: a waived
 FAIL remains FAIL in `items` with `"waived": true` and `waiverReason`. Items
-**1, 2, 3, 4, 5, 16 and 20 are non-waivable**. Item 21 is waivable only while
+**1, 2, 3, 4, 5, 16, 19 and 20 are non-waivable**. Item 21 is waivable only while
 the server does not advertise `[sandbox] clone_reseal`; once active, a failing
 measured reseal is refused even with a waiver. An infrastructure/unproven
 failure is refused even for a waivable item and recorded in `waiverRefusals`. `--skip-preflight` is refused unless it is paired with
@@ -340,10 +348,14 @@ test is the offset-aware overlap search in
 `scripts/bake-cpane/preflight/stream-overlap.sh`: read 64 MiB (floor 32 MiB)
 of `/dev/urandom` from each sibling and search both alignments with 8 KiB
 anchors every 64 KiB. The detection floor is 128 KiB: a shorter run is not
-evidence of anything. A positive shared run proves a cloned CRNG. **No positive
-run is UNPROVEN, never independence**; items 20/21 fail unless item 21 has
-independent reseed evidence (a dmesg `crng reseeded` line, or items 8/9 PASS
-under `--require-vmgenid`) and every identity field is unique. The bake pins the
+evidence of anything; the grid can miss a shared run below 196607 bytes
+(128 KiB + 64 KiB - 1), which is why those are UNPROVEN rather than
+independent. A positive shared run proves a cloned CRNG. **No positive
+run is UNPROVEN, never independence**; items 20/21 fail unless item 21 has a
+verified per-clone reseal attestation (identity match, distinct nonces, >=512
+credited bits) and every identity field is unique. The dmesg `crng reseeded`
+line and VMGenID are supporting evidence only, because the candidate's parent
+is itself a resume. The bake pins the
 window with `--stream-bytes`; `PREFLIGHT_STREAM_BYTES` cannot go below 32 MiB.
 Provenance records `measured.streamTest` (window, anchors, stride, floor,
 coverage and per-pair offsets/runs). First-byte equality is informational only.

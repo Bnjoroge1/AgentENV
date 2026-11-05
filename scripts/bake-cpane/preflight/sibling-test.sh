@@ -29,6 +29,15 @@ echo "DBUS_MACHINE_ID=$(cat /var/lib/dbus/machine-id 2>/dev/null || true)"
 echo "HOSTNAME=$(cat /etc/hostname 2>/dev/null || true)"
 echo "HOSTNAMECTL=$(hostnamectl --static 2>/dev/null || true)"
 echo "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+# Per-clone reseal attestation written by guest/reseal-helper.c after a
+# successful reseed. Emitted base64 so the host parses the JSON; an absent or
+# unreadable file is an empty value and the pre-flight fails closed.
+_attest=/run/aenv/reseal-status.json
+if [ -r "$_attest" ]; then
+    echo "RESEAL_ATTESTATION=$(base64 <"$_attest" | tr -d '\n')"
+else
+    echo "RESEAL_ATTESTATION="
+fi
 echo "RANDOM_SEED_SHA=$(sha256sum /var/lib/systemd/random-seed 2>/dev/null | awk '{print $1}' || true)"
 echo "SSH_FPS=$(for k in /etc/ssh/ssh_host_*_key.pub; do [ -e "$k" ] && ssh-keygen -lf "$k" 2>/dev/null | awk '{print $2}'; done | tr '\n' ',')"
 echo "ETH0_MAC=$(cat /sys/class/net/eth0/address 2>/dev/null || true)"

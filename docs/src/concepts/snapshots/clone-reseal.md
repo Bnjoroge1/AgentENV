@@ -89,6 +89,18 @@ root-owned directory with no group/other access) before it opens the seed.
 4. **Sets the clock.** `CLOCK_REALTIME` is set from the host at the moment of
    the restore, so a snapshot parked for days does not leave the guest behind or
    ahead.
+5. **Writes the per-clone attestation.** Only after every read-back above
+   passed, the helper draws a 16-byte nonce from the guest CRNG *after* the
+   reseed and writes `/run/aenv/reseal-status.json` (0600 in the root-only
+   tmpfs): the nonce, the machine-id and boot_id it applied, the credited
+   entropy bits, the attempt number and a UTC timestamp. It writes a
+   per-attempt temp and renames it into place, so a killed helper leaves no
+   half-written file; it unlinks the previous file at startup, so an inherited
+   attestation from the captured parent never survives a restore. The seed is
+   never in it. The pre-flight uses this file (identity match, distinct nonces,
+   at least 512 credited bits on every sibling) as the only per-clone
+   independent-reseed evidence, because the parent's dmesg line is captured
+   into every clone.
 
 Every step except the `/etc/hosts` refresh is fatal (that one is best effort), and every applied value is read back and compared
 (machine-id, dbus machine-id, `/etc/hostname`, the kernel hostname, boot_id, and

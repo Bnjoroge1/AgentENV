@@ -12,11 +12,18 @@ provenance in the same shape as the 2026-11-04 audit files:
   series, alias, snapshotId, imageDigest, ranAt, host, items{1..25},
   siblingTest, measured
 
+When the overlap test is UNPROVEN, the independent-reseed exception for item 21
+comes only from the reseal helper's per-clone attestation
+(`/run/aenv/reseal-status.json` on every sibling), never from the
+snapshot-inherited dmesg line.
+
 A FAIL is a gate failure unless the item is explicitly waived with
 --waive/--waive-reason. WARN and NA never block. Exit status: 0 pass, 2 gate
 failure, 1 usage/runtime error (the JSON is still written when possible).
 """
 import argparse
+import base64
+import binascii
 import csv
 import hashlib
 import json
@@ -143,10 +150,12 @@ def normalize_series(value):
     return f"github{match.group(1)}"
 
 
-NON_WAIVABLE = {1, 2, 3, 4, 5, 16, 20}
+NON_WAIVABLE = {1, 2, 3, 4, 5, 16, 19, 20}
 # Item 21 is waivable only while the server does not advertise clone_reseal.
 # Once the capability is active, a failing measured reseal is non-waivable.
 RESEAL_ACTIVE_VALUES = {"true", "env:true"}
+MIN_ATTESTATION_BITS = 512
+NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def parse_waivers(value):
@@ -403,6 +412,71 @@ def sibling_complete(sibling_data, errors):
     )
 
 
+def parse_attestation(encoded):
+    """Decode one sibling's base64 reseal-status.json; None means fail closed."""
+    if not encoded:
+        return None
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        data = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return None
+    return data
+
+
+def attestation_verdict(sibling_data):
+    """Return (ok, detail) for the per-clone independent-reseed exception.
+
+    The exception applies only when EVERY sibling carries an attestation that
+    was written by its own reseal: the file exists, its machine_id/boot_id
+    match that sibling's live values, its nonce is a distinct 32-hex value, and
+    it credits at least MIN_ATTESTATION_BITS. The candidate's parent is itself
+    a resume, so an inherited file (or a stale dmesg line) cannot satisfy these
+    checks. Any missing/malformed/unreadable file keeps independence UNPROVEN.
+    """
+    if not sibling_data:
+        return False, "no sibling attestations"
+    problems = []
+    nonces = []
+    for index, entry in enumerate(sibling_data, 1):
+        attestation = parse_attestation(entry.get("RESEAL_ATTESTATION", ""))
+        if attestation is None:
+            problems.append(f"sibling {index}: attestation missing or unreadable")
+            continue
+        machine_id = str(attestation.get("machine_id") or "").strip()
+        boot_id = str(attestation.get("boot_id") or "").strip()
+        current_machine_id = entry.get("MACHINE_ID", "").strip()
+        current_boot_id = entry.get("BOOT_ID", "").strip()
+        if machine_id != current_machine_id:
+            problems.append(f"sibling {index}: attestation machine_id is not this clone's")
+        if boot_id != current_boot_id:
+            problems.append(f"sibling {index}: attestation boot_id is not this clone's")
+        nonce = str(attestation.get("nonce") or "")
+        if not NONCE_RE.fullmatch(nonce):
+            problems.append(f"sibling {index}: attestation nonce is malformed")
+        try:
+            bits = int(attestation.get("entropy_bits"))
+        except (TypeError, ValueError):
+            bits = 0
+        if bits < MIN_ATTESTATION_BITS:
+            problems.append(
+                f"sibling {index}: credited {bits} bits (need >= {MIN_ATTESTATION_BITS})"
+            )
+        nonces.append(nonce)
+    if len(nonces) == len(sibling_data) and len(set(nonces)) != len(nonces):
+        problems.append("attestation nonces are not distinct across siblings")
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"per-clone attestation verified on {len(sibling_data)} siblings "
+        f"(live machine_id/boot_id match, distinct nonces, "
+        f"entropy_bits >= {MIN_ATTESTATION_BITS})",
+    )
+
+
 def run_sibling_tests(aenv, siblings, script, timeout=180):
     remote = f"/tmp/aenv-preflight-sibling-test.{os.getpid()}.sh"
 
@@ -648,7 +722,8 @@ def item21_verdict(
     stream_complete,
     crng_cloned,
     stream_unproven,
-    reseed_evidence,
+    attestation_ok,
+    attestation_detail,
     clock_ok,
     clock_offset,
     overlap_detail,
@@ -656,7 +731,17 @@ def item21_verdict(
     vmgenid_live,
     reseal_config,
 ):
-    """Item 21: measured reseal; never WARN/NA and never waivable."""
+    """Item 21: measured reseal; never WARN/NA and never waivable.
+
+    The independent-reseed exception is decided by the per-clone attestation
+    written by the reseal helper, never by the snapshot-inherited dmesg line.
+    dmesg/VMGenID stay in the evidence as supporting detail only.
+    """
+    supporting = (
+        f"supporting visual evidence only: dmesg_reseed="
+        f"{'present' if dmesg_reseed else 'absent'}, "
+        f"vmgenid_live={'yes' if vmgenid_live else 'no'}"
+    )
     if not sibling_ok:
         return "FAIL", sibling_detail, True
     if not stream_complete:
@@ -667,20 +752,27 @@ def item21_verdict(
         return "FAIL", f"CRNG streams overlap ({overlap_detail})", False
     if not clock_ok:
         return "FAIL", "clock is not within 1 s of the host", False
-    if stream_unproven and not reseed_evidence:
+    if stream_unproven and not attestation_ok:
         return (
             "FAIL",
             f"no positive CRNG overlap found, but independence is UNPROVEN: "
-            f"{overlap_detail}; no dmesg CRNG-reseed evidence and VMGenID is not "
-            "live under --require-vmgenid",
+            f"{overlap_detail}; per-clone reseal attestation: {attestation_detail}; "
+            f"{supporting}",
+            False,
+        )
+    if not attestation_ok:
+        return (
+            "FAIL",
+            f"independent reseed is unproven: {attestation_detail}; "
+            f"{overlap_detail}; {supporting}",
             False,
         )
     return (
         "PASS",
         f"siblings have unique machine-id, boot_id and hostname; {overlap_detail}; "
         f"clock offset {clock_offset:.3f}s; "
-        f"reseedEvidence={'dmesg' if dmesg_reseed else 'vmgenid'}; "
-        f"config={reseal_config}",
+        f"per-clone reseal attestation: {attestation_detail}; "
+        f"{supporting}; config={reseal_config}",
         False,
     )
 
@@ -993,8 +1085,11 @@ def main(argv=None):
             if not script.exists():
                 raise RuntimeFailure(f"missing preflight tool: {script}")
 
+        # Always start from the resolved snapshot ID: an alias can be re-pointed
+        # between resolution and the sibling burst, and the gate must measure
+        # the snapshot it validated.
         for _ in range(args.siblings):
-            siblings.append(aenv.start(args.target))
+            siblings.append(aenv.start(target["snapshot_id"]))
         print(f"started {len(siblings)} siblings: {' '.join(siblings)}", file=sys.stderr)
 
         # The CRNG test must run before anything else consumes entropy: the
@@ -1263,10 +1358,14 @@ def main(argv=None):
         set_item(doc, 19, status, evidence)
 
         # 21 is computed first because item 20's conditional mitigation consumes
-        # its verdict. No positive overlap is unproven unless independent reseed
-        # evidence (dmesg crng reseed, or VMGenID live under --require-vmgenid)
-        # and all identity fields are unique.
-        reseal_config = read_reseal_config(args.server_config)
+        # its verdict. No positive overlap is unproven unless the per-clone
+        # attestation proves an independent reseed: the candidate's parent is
+        # itself a resume, so its dmesg line is inherited by every clone and is
+        # supporting detail only. Identity must be unique in every sibling too.
+        reseal_config, reseal_config_source = read_reseal_config(args.server_config)
+        attestation_ok, attestation_detail = attestation_verdict(sibling_data)
+        if not sibling_ok:
+            attestation_ok, attestation_detail = False, "sibling test incomplete"
         clock_ok = clock_offset is not None and abs(clock_offset) <= 1.0
         dmesg_reseed = "reseed" in kv.get("dmesg_reseed", "").lower()
         vmgenid_live = (
@@ -1274,7 +1373,6 @@ def main(argv=None):
             and doc["items"]["8"]["status"] == "PASS"
             and doc["items"]["9"]["status"] == "PASS"
         )
-        reseed_evidence = dmesg_reseed or vmgenid_live
         status21, evidence21, infra21 = item21_verdict(
             sibling_ok,
             sibling_detail,
@@ -1282,13 +1380,14 @@ def main(argv=None):
             stream_complete,
             crng_cloned,
             stream_unproven,
-            reseed_evidence,
+            attestation_ok,
+            attestation_detail,
             clock_ok,
             clock_offset,
             overlap_detail,
             dmesg_reseed,
             vmgenid_live,
-            reseal_config,
+            f"{reseal_config} ({reseal_config_source})",
         )
         if infra21:
             set_infra_fail(doc, 21, evidence21)
@@ -1439,6 +1538,8 @@ def main(argv=None):
             "latency": latency_measured,
             "canary": canary_result,
             "cloneResealConfig": reseal_config,
+            "cloneResealConfigSource": reseal_config_source,
+            "cloneResealAttestation": attestation_detail,
             "waivers": {},
         }
         if waivers:
@@ -1509,30 +1610,34 @@ def main(argv=None):
 
 
 def read_reseal_config(path):
+    """Return (value, source) for `[sandbox].clone_reseal`, from the file only.
+
+    The environment is never consulted: item 21's waivability is policy input,
+    and accepting `AENV_SANDBOX_CLONE_RESEAL` would let the caller weaken the
+    gate. `value` is `true`, `false` or `unset`; `source` says where it came
+    from so the provenance records the real origin instead of a guess.
+    """
     if not path:
-        return "not provided"
+        return "unset", "no --server-config"
     try:
         text = Path(path).read_text()
-    except OSError:
-        return "unreadable"
+    except OSError as exc:
+        return "unset", f"config unreadable: {exc.__class__.__name__}"
     try:
         import tomllib
 
         data = tomllib.loads(text)
         value = (data.get("sandbox") or {}).get("clone_reseal")
         if isinstance(value, bool):
-            return "true" if value else "false"
+            return ("true" if value else "false"), "[sandbox] clone_reseal"
     except (ImportError, ValueError):
         pass
-    # Fallback for a partial config the bake has not parsed; the value is only
-    # recorded for item 21, never trusted as proof of reseal.
+    # A partial config (or a Python without tomllib): the key is only ever
+    # recorded for waivability, never trusted as proof that a reseal happened.
     match = re.search(r"^\s*clone_reseal\s*=\s*(true|false)\b", text, re.M)
     if match:
-        return match.group(1)
-    env = os.environ.get("AENV_SANDBOX_CLONE_RESEAL")
-    if env is not None:
-        return f"env:{env}"
-    return "unset (default true once clone_reseal lands)"
+        return match.group(1), "clone_reseal (text fallback)"
+    return "unset", "[sandbox] clone_reseal absent"
 
 
 def run_canary(aenv, sandbox, work, tag, series):

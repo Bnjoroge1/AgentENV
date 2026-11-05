@@ -15,6 +15,9 @@ from pathlib import Path
 
 SECTIONS = {"BUILD", "SNAP", "COMPAT"}
 STATUSES = {"PASS", "FAIL", "WARN", "NA"}
+# Must stay identical to run_preflight.NON_WAIVABLE (checked by the test suite);
+# item 19 is a hard gate and item 21 is added only while clone_reseal is active.
+PROTECTED_ITEMS = frozenset({1, 2, 3, 4, 5, 16, 19, 20})
 SERIES_RE = re.compile(r"^github[0-9]{2}$")
 TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
@@ -130,7 +133,7 @@ def validate(path):
                 failing = []
                 measured = doc.get("measured") if isinstance(doc.get("measured"), dict) else {}
                 reseal_active = str(measured.get("cloneResealConfig", "")).strip().lower() in {"true", "env:true"}
-                protected = {1, 2, 3, 4, 5, 16, 20} | ({21} if reseal_active else set())
+                protected = set(PROTECTED_ITEMS) | ({21} if reseal_active else set())
                 for number in range(1, 26):
                     entry = items.get(str(number))
                     if not isinstance(entry, dict):
