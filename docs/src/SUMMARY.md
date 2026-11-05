@@ -97,6 +97,7 @@
 - [Distributed Control Plane](./internals/services.md)
 - [GitHub x86_64 Golden Bake](./internals/github-x86-golden-bake.md)
 - [Rebaking the GitHub Golden on cpane](./internals/bake-cpane-runbook.md)
+- [Publishing Golden Evidence](./internals/golden-evidence-publishing.md)
 - [Golden Image Lifecycle and Guarantees](./internals/golden-operations.md)
 - [P2P Artifact Transport](./internals/p2p-design.md)
 - [Sandbox Load & Chaos Testing](./internals/load-testing.md)
