@@ -500,6 +500,10 @@ mod tests {
             disk_size_mib: None,
             public: None,
             spawn_count: None,
+            kernel_version: None,
+            kernel_image_digest: None,
+            kernel_is_default: None,
+            build_source: None,
             created_at: None,
             updated_at: None,
         }

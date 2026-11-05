@@ -87,13 +87,29 @@ pub struct Template {
     pub public: Option<bool>,
     #[serde(default, rename = "spawnCount")]
     pub spawn_count: Option<u64>,
-    #[serde(default, rename = "kernelVersion", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "kernelVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub kernel_version: Option<String>,
-    #[serde(default, rename = "kernelImageDigest", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "kernelImageDigest",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub kernel_image_digest: Option<String>,
-    #[serde(default, rename = "kernelIsDefault", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "kernelIsDefault",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub kernel_is_default: Option<bool>,
-    #[serde(default, rename = "buildSource", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "buildSource",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub build_source: Option<serde_json::Value>,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<String>,
