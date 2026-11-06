@@ -102,6 +102,7 @@ version = "0.2.4"
 dependencies = [
  "aes-gcm",
  "agentenv-observability",
+ "agentenv-test-support",
  "agentenv_http_server",
  "anyhow",
  "async-trait",

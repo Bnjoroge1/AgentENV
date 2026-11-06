@@ -33,13 +33,14 @@ impl OssRepository {
         publish_compression: &SnapshotPublishCompressionConfig,
     ) -> Result<Self> {
         let config = NormalizedOssConfig::new(config, snapshot_image_storage)?;
-        let client = Arc::new(OssClient::new(
+        let client = Arc::new(OssClient::new_with_fallback(
             config.bucket().to_string(),
             config.endpoint().to_string(),
             config.region().to_string(),
             config.prefix().to_string(),
             config.credential_source(),
             config.addressing_style(),
+            config.fallback(),
         )?);
         Ok(Self::new(
             client,

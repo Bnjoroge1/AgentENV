@@ -40,6 +40,25 @@ impl RustfsFixture {
             .with_env_var("RUSTFS_SECRET_KEY", RUSTFS_PASS)
             .start()
             .await?;
+        Self::from_container(container).await
+    }
+
+    /// Start RustFS bound to a fixed host port.
+    ///
+    /// Used to stop and restart the primary on the same endpoint in failover
+    /// tests. The caller must ensure `port` is free.
+    pub async fn start_on_port(port: u16) -> Result<Self> {
+        let container = GenericImage::new(IMAGE, IMAGE_TAG)
+            .with_wait_for(WaitFor::seconds(1))
+            .with_env_var("RUSTFS_ACCESS_KEY", RUSTFS_USER)
+            .with_env_var("RUSTFS_SECRET_KEY", RUSTFS_PASS)
+            .with_mapped_port(port, S3_PORT.tcp())
+            .start()
+            .await?;
+        Self::from_container(container).await
+    }
+
+    async fn from_container(container: ContainerAsync<GenericImage>) -> Result<Self> {
         let port = container.get_host_port_ipv4(S3_PORT).await?;
         let endpoint = format!("http://127.0.0.1:{port}");
         let client = build_s3_client(&endpoint).await;
@@ -65,6 +84,54 @@ impl RustfsFixture {
             READY_INTERVAL * READY_ATTEMPTS,
             last_error
         )
+    }
+
+    /// Stop the container without removing it, keeping its mapped host port.
+    pub async fn stop(&self) -> Result<()> {
+        self._container.stop().await?;
+        Ok(())
+    }
+
+    /// Restart a previously stopped container at the same endpoint.
+    pub async fn restart(&self) -> Result<()> {
+        self._container.start().await?;
+        Ok(())
+    }
+
+    /// Delete an object, ignoring absence.
+    pub async fn delete_object(&self, key: &str) -> Result<()> {
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    /// Write an object with default content type.
+    pub async fn put_object(&self, key: &str, body: Vec<u8>) -> Result<()> {
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(body.into())
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    /// Read an object's full body.
+    pub async fn get_object(&self, key: &str) -> Result<Vec<u8>> {
+        let output = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await?;
+        let bytes = output.body.collect().await?;
+        Ok(bytes.into_bytes().to_vec())
     }
 
     pub async fn object_exists(&self, key: &str) -> Result<bool> {

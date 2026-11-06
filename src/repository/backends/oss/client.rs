@@ -1,6 +1,8 @@
+use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -14,9 +16,10 @@ use opendal::{Error as OpenDalError, ErrorKind as OpenDalErrorKind, Operator};
 use overlaybd::backend::oss::upload_file_streaming;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
+use super::config::NormalizedOssFallback;
 use crate::prometheus::MetricGuard;
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
@@ -88,6 +91,125 @@ impl CachedOperator {
     }
 }
 
+/// Read routing for a repository-relative object key.
+///
+/// Immutable content-addressed objects (managed layer blobs) may fall back on
+/// `NotFound`; mutable catalog/volume records must not, because a stale mirror
+/// could resurrect deleted state or roll back a head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyClass {
+    Immutable,
+    Mutable,
+}
+
+/// Repository-relative prefix of content-addressed managed layer blobs.
+const MANAGED_LAYERS_PREFIX: &str = "managed-layers/";
+
+pub(crate) fn classify_key(key: &str) -> KeyClass {
+    if key
+        .trim_start_matches('/')
+        .starts_with(MANAGED_LAYERS_PREFIX)
+    {
+        KeyClass::Immutable
+    } else {
+        KeyClass::Mutable
+    }
+}
+
+/// Read-only mirror endpoint plus its circuit-breaker state.
+///
+/// Shared across clones of [`OssClient`] so a single failover decision covers
+/// every request handled by the process.
+#[derive(Clone, Debug)]
+struct OssReadFallback {
+    /// Primary reads issued under the bounded `primary_timeout`. Kept as a
+    /// separate [`CachedOperator`] so the bounded-timeout operator never lands
+    /// in the general primary cache — and vice versa.
+    primary: CachedOperator,
+    mirror: CachedOperator,
+    credentials: Arc<CachedCredentialSource>,
+    prefix: String,
+    cooldown: Duration,
+    /// Unix-millis until which reads bypass the primary. 0 = primary eligible.
+    unavailable_until: Arc<AtomicU64>,
+}
+
+impl OssReadFallback {
+    fn is_tripped(&self) -> bool {
+        self.unavailable_until.load(Ordering::Relaxed) > now_unix_millis()
+    }
+
+    fn has_tripped(&self) -> bool {
+        self.unavailable_until.load(Ordering::Relaxed) != 0
+    }
+
+    fn trip(&self) {
+        let until = now_unix_millis() + self.cooldown.as_millis() as u64;
+        self.unavailable_until.store(until, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.unavailable_until.store(0, Ordering::Relaxed);
+    }
+}
+
+fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Whether an error means the primary endpoint could not be reached at all, as
+/// opposed to a definitive response (auth failure, precondition, not found).
+pub(crate) fn is_unavailable_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(opendal_error) = cause.downcast_ref::<OpenDalError>() {
+            return is_unavailable_kind(opendal_error.kind());
+        }
+        if let Some(ObjectStoreOperatorError::OpenDal(opendal_error)) =
+            cause.downcast_ref::<ObjectStoreOperatorError>()
+        {
+            return is_unavailable_kind(opendal_error.kind());
+        }
+        if cause
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some()
+        {
+            return true;
+        }
+        false
+    })
+}
+
+fn is_unavailable_kind(kind: OpenDalErrorKind) -> bool {
+    matches!(
+        kind,
+        OpenDalErrorKind::Unexpected | OpenDalErrorKind::RateLimited
+    )
+}
+
+/// What to do when a primary read fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFailure {
+    /// Primary is unavailable: trip the breaker and read from the mirror.
+    TripFallback,
+    /// Immutable object missing on the primary: try the mirror once.
+    NotFoundFallback,
+    /// Definitive failure (auth, precondition, mutable NotFound): surface it.
+    Propagate,
+}
+
+fn classify_read_failure(class: KeyClass, error: &anyhow::Error) -> ReadFailure {
+    if is_unavailable_error(error) {
+        ReadFailure::TripFallback
+    } else if class == KeyClass::Immutable && OssClient::is_not_found_error(error) {
+        ReadFailure::NotFoundFallback
+    } else {
+        ReadFailure::Propagate
+    }
+}
+
 /// Thin wrapper around the OSS client used by the repository and resolver.
 #[derive(Clone, Debug)]
 pub(crate) struct OssClient {
@@ -100,9 +222,13 @@ pub(crate) struct OssClient {
     /// Alibaba OSS's native API, which appends to objects. `None` on other
     /// stores.
     native_oss: Option<CachedOperator>,
+    /// Read-only mirror plus breaker state. `None` = no fallback configured.
+    fallback: Option<OssReadFallback>,
 }
 
 impl OssClient {
+    /// Convenience constructor without a fallback, used by tests.
+    #[cfg(test)]
     pub(crate) fn new(
         bucket: String,
         endpoint: String,
@@ -111,10 +237,26 @@ impl OssClient {
         credential_source: CredentialSource,
         addressing_override: Option<AddressingStyle>,
     ) -> Result<Self> {
-        // Detection also validates the endpoint URL, so it always runs; an
-        // explicit config override then wins over the detected style.
-        let detected_style = detect_addressing_style(&endpoint, &bucket)?;
-        let addressing_style = addressing_override.unwrap_or(detected_style);
+        Self::new_with_fallback(
+            bucket,
+            endpoint,
+            region,
+            prefix,
+            credential_source,
+            addressing_override,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_fallback(
+        bucket: String,
+        endpoint: String,
+        region: String,
+        prefix: String,
+        credential_source: CredentialSource,
+        addressing_override: Option<AddressingStyle>,
+        fallback: Option<&NormalizedOssFallback>,
+    ) -> Result<Self> {
         let native_oss = aliyun_service_endpoint(&endpoint, &bucket)?.map(|endpoint| {
             CachedOperator::new(ObjectStoreOperatorConfig {
                 service: ObjectStoreService::AliyunOss,
@@ -126,14 +268,35 @@ impl OssClient {
                 max_retries: None,
             })
         });
-        let operator_config = ObjectStoreOperatorConfig {
-            service: ObjectStoreService::S3,
-            addressing_style,
-            bucket,
-            endpoint,
-            region,
-            timeout: None,
-            max_retries: None,
+        let operator_config =
+            build_operator_config(&bucket, &endpoint, &region, addressing_override)?;
+        let fallback = match fallback {
+            Some(fallback) => {
+                let mirror_config = build_operator_config(
+                    fallback.bucket(),
+                    fallback.endpoint(),
+                    fallback.region(),
+                    fallback.addressing_style(),
+                )?;
+                let primary_config = ObjectStoreOperatorConfig {
+                    // Reads bound the primary attempt so failover does not wait
+                    // out the default timeout; a separate cache slot keeps that
+                    // operator out of the general one.
+                    timeout: Some(fallback.primary_timeout()),
+                    ..operator_config.clone()
+                };
+                Some(OssReadFallback {
+                    primary: CachedOperator::new(primary_config),
+                    mirror: CachedOperator::new(mirror_config),
+                    credentials: Arc::new(CachedCredentialSource::new(
+                        fallback.credential_source(),
+                    )),
+                    prefix: fallback.prefix().to_string(),
+                    cooldown: fallback.cooldown(),
+                    unavailable_until: Arc::new(AtomicU64::new(0)),
+                })
+            }
+            None => None,
         };
         let single_attempt = CachedOperator::new(ObjectStoreOperatorConfig {
             timeout: Some(WRITE_ATTEMPT_TIMEOUT),
@@ -147,6 +310,94 @@ impl OssClient {
             cached_operator: Arc::new(RwLock::new(None)),
             single_attempt,
             native_oss,
+            fallback,
+        })
+    }
+
+    /// Run a read operation, failing over to the mirror when the primary is
+    /// unavailable (or, for immutable content-addressed keys, not found).
+    ///
+    /// The breaker short-circuits the primary attempt for the cooldown window
+    /// after an unavailability error, so a burst of reads does not each pay a
+    /// connect timeout. Reads use a shorter primary timeout so failover is fast.
+    async fn run_read<T, F, Fut>(&self, key: &str, class: KeyClass, operation: F) -> Result<T>
+    where
+        F: Fn(Operator, ReadTarget) -> Fut + Clone,
+        Fut: Future<Output = opendal::Result<T>>,
+    {
+        let Some(fallback) = self.fallback.as_ref() else {
+            let target = ReadTarget::new(key, &self.prefix);
+            return self
+                .run_with_operator(|operator| operation(operator, target.clone()))
+                .await;
+        };
+        let primary_target = ReadTarget::new(key, &self.prefix);
+        let fallback_target = ReadTarget::new(key, &fallback.prefix);
+
+        if !fallback.is_tripped() {
+            let probe = self
+                .run_with(
+                    &fallback.primary.config,
+                    &fallback.credentials,
+                    &fallback.primary.operator,
+                    |operator| operation(operator, primary_target.clone()),
+                )
+                .await;
+            match probe {
+                Ok(value) => {
+                    if fallback.has_tripped() {
+                        fallback.clear();
+                        info!(
+                            endpoint = %self.operator_config.endpoint,
+                            "oss primary recovered; routing reads back to the primary"
+                        );
+                    }
+                    return Ok(value);
+                }
+                Err(error) => match classify_read_failure(class, &error) {
+                    ReadFailure::TripFallback => {
+                        fallback.trip();
+                        warn!(
+                            endpoint = %self.operator_config.endpoint,
+                            error = %error,
+                            "oss primary unavailable; routing reads to the fallback mirror"
+                        );
+                    }
+                    ReadFailure::NotFoundFallback => {
+                        warn!(
+                            key = %key,
+                            endpoint = %self.operator_config.endpoint,
+                            "oss primary is missing an immutable object; trying the fallback mirror"
+                        );
+                    }
+                    ReadFailure::Propagate => return Err(error),
+                },
+            }
+        }
+
+        let result = self
+            .run_with(
+                &fallback.mirror.config,
+                &fallback.credentials,
+                &fallback.mirror.operator,
+                |operator| operation(operator, fallback_target.clone()),
+            )
+            .await;
+        if result.is_ok() {
+            metrics::counter!(
+                "agentenv_snapshot_oss_fallback_reads_total",
+                "key_class" => match class {
+                    KeyClass::Immutable => "immutable",
+                    KeyClass::Mutable => "mutable",
+                },
+            )
+            .increment(1);
+        }
+        result.with_context(|| {
+            format!(
+                "read '{key}' from fallback endpoint {} failed",
+                fallback.mirror.config.endpoint
+            )
         })
     }
 
@@ -177,8 +428,11 @@ impl OssClient {
     pub(crate) async fn get_bytes(&self, key: &str) -> Result<Bytes> {
         let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_bytes");
         let result = self
-            .run_with_key(key, |operator, key| async move {
-                operator.read(&key).await.map(|buffer| buffer.to_bytes())
+            .run_read(key, classify_key(key), |operator, target| async move {
+                operator
+                    .read(&target.full_key())
+                    .await
+                    .map(|b| b.to_bytes())
             })
             .await
             .with_context(|| format!("oss get '{key}'"));
@@ -189,6 +443,10 @@ impl OssClient {
     /// Reads a small object together with its backend version token for a
     /// conditional update. Returns `None` when the object changed between
     /// reading its version and its bytes; the caller backs off and retries.
+    ///
+    /// Deliberately primary-only: the token feeds an `If-Match`/`If-None-Match`
+    /// compare-and-swap that writes to the primary, so a mirror version would be
+    /// meaningless and could corrupt the swap.
     pub(crate) async fn get_bytes_with_etag(
         &self,
         key: &str,
@@ -220,12 +478,10 @@ impl OssClient {
         }
 
         let dest = dest.to_path_buf();
-        let oss_key = self.full_key(key);
         let result = self
-            .run_with_operator(|operator| {
+            .run_read(key, classify_key(key), |operator, target| {
                 let dest = dest.clone();
-                let oss_key = oss_key.clone();
-                async move { download_object_to_file(&operator, &oss_key, &dest).await }
+                async move { download_object_to_file(&operator, &target.full_key(), &dest).await }
             })
             .await
             .with_context(|| format!("oss download '{key}'"));
@@ -234,89 +490,128 @@ impl OssClient {
     }
 
     /// Check whether an object exists.
+    ///
+    /// `opendal` reports "absent" as `Ok(false)` rather than an error, so the
+    /// immutable-content-addressed fallback on absence is handled explicitly
+    /// here: a healthy primary that lacks a managed layer still consults the
+    /// durable mirror.
     pub(crate) async fn exists(&self, key: &str) -> Result<bool> {
         let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "exists");
-        let result = self
-            .run_with_key(
-                key,
-                |operator, key| async move { operator.exists(&key).await },
-            )
-            .await
-            .with_context(|| format!("oss exists '{key}'"));
+        let class = classify_key(key);
+        let result = async {
+            let present = self
+                .run_read(key, class, |operator, target| async move {
+                    operator.exists(&target.full_key()).await
+                })
+                .await
+                .with_context(|| format!("oss exists '{key}'"))?;
+            if present || class != KeyClass::Immutable {
+                return Ok(present);
+            }
+            match self.fallback.as_ref() {
+                Some(fallback) if !fallback.is_tripped() => {
+                    // Primary answered "absent"; the mirror may still hold it.
+                    match self.run_fallback_exists(key).await {
+                        Ok(found) => Ok(found),
+                        Err(error) => {
+                            warn!(
+                                key = %key,
+                                error = %error,
+                                "fallback existence probe failed; treating immutable object as absent"
+                            );
+                            Ok(false)
+                        }
+                    }
+                }
+                _ => Ok(false),
+            }
+        }
+        .await;
         metric.finish(&result);
         result
     }
 
-    /// List all files recursively under a prefix.
-    pub(crate) async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
-        let keys = self
-            .run_with_key(prefix, |operator, prefix| async move {
-                let entries = operator.list_with(&prefix).recursive(true).await?;
-
-                Ok(entries
-                    .into_iter()
-                    .filter(|entry| !entry.metadata().mode().is_dir())
-                    .map(|entry| entry.path().to_string())
-                    .collect())
-            })
-            .await
-            .with_context(|| format!("oss list '{prefix}'"))?;
-
-        if self.prefix.is_empty() {
-            return Ok(keys);
-        }
-        let strip = format!("{}/", self.prefix);
-        Ok(keys
-            .into_iter()
-            .map(|p| p.strip_prefix(&strip).unwrap_or(&p).to_string())
-            .collect())
+    async fn run_fallback_exists(&self, key: &str) -> Result<bool> {
+        let fallback = self
+            .fallback
+            .as_ref()
+            .expect("fallback existence probe requires a configured fallback");
+        let target = ReadTarget::new(key, &fallback.prefix);
+        self.run_with(
+            &fallback.mirror.config,
+            &fallback.credentials,
+            &fallback.mirror.operator,
+            |operator| {
+                let full_key = target.full_key();
+                async move { operator.exists(&full_key).await }
+            },
+        )
+        .await
     }
 
-    /// Lists at most `limit` files after a repository-relative key.
+    /// List all files recursively under a prefix, returning repository-relative
+    /// keys.
+    pub(crate) async fn list_keys_recursive(&self, prefix: &str) -> Result<Vec<String>> {
+        self.run_read(prefix, KeyClass::Mutable, |operator, target| async move {
+            let entries = operator
+                .list_with(&target.full_key())
+                .recursive(true)
+                .await?;
+            let strip = target.strip_prefix();
+            Ok(entries
+                .into_iter()
+                .filter(|entry| !entry.metadata().mode().is_dir())
+                .map(|entry| entry.path().to_string())
+                .map(|path| match strip.as_deref() {
+                    Some(strip) => path.strip_prefix(strip).unwrap_or(&path).to_string(),
+                    None => path,
+                })
+                .collect())
+        })
+        .await
+        .with_context(|| format!("oss list '{prefix}'"))
+    }
+
+    /// Lists at most `limit` files after a repository-relative key, returning
+    /// repository-relative keys.
     pub(crate) async fn list_keys_page(
         &self,
         prefix: &str,
         start_after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<String>> {
-        let full_prefix = self.full_key(prefix);
-        let full_start_after = start_after.map(|key| self.full_key(key));
-        let keys = self
-            .run_with_operator(|operator| {
-                let full_prefix = full_prefix.clone();
-                let full_start_after = full_start_after.clone();
-                async move {
-                    let builder = operator
-                        .lister_with(&full_prefix)
-                        .recursive(true)
-                        .limit(limit);
-                    let mut lister = match full_start_after.as_deref() {
-                        Some(key) => builder.start_after(key).await?,
-                        None => builder.await?,
+        self.run_read(prefix, KeyClass::Mutable, move |operator, target| {
+            let start_after = start_after.map(str::to_string);
+            async move {
+                let full_prefix = target.full_key();
+                let builder = operator
+                    .lister_with(&full_prefix)
+                    .recursive(true)
+                    .limit(limit);
+                let mut lister = match start_after.as_deref() {
+                    Some(key) => builder.start_after(&target.full_key_of(key)).await?,
+                    None => builder.await?,
+                };
+                let strip = target.strip_prefix();
+                let mut keys = Vec::with_capacity(limit);
+                while keys.len() < limit {
+                    let Some(entry) = lister.try_next().await? else {
+                        break;
                     };
-                    let mut keys = Vec::with_capacity(limit);
-                    while keys.len() < limit {
-                        let Some(entry) = lister.try_next().await? else {
-                            break;
-                        };
-                        if !entry.metadata().mode().is_dir() {
-                            keys.push(entry.path().to_string());
-                        }
+                    if entry.metadata().mode().is_dir() {
+                        continue;
                     }
-                    Ok(keys)
+                    let path = entry.path().to_string();
+                    keys.push(match strip.as_deref() {
+                        Some(strip) => path.strip_prefix(strip).unwrap_or(&path).to_string(),
+                        None => path,
+                    });
                 }
-            })
-            .await
-            .with_context(|| format!("oss list page '{prefix}'"))?;
-
-        if self.prefix.is_empty() {
-            return Ok(keys);
-        }
-        let strip = format!("{}/", self.prefix);
-        Ok(keys
-            .into_iter()
-            .map(|key| key.strip_prefix(&strip).unwrap_or(&key).to_string())
-            .collect())
+                Ok(keys)
+            }
+        })
+        .await
+        .with_context(|| format!("oss list page '{prefix}'"))
     }
 
     /// Write small data (catalog JSON, alias JSON, etc.).
@@ -563,13 +858,43 @@ impl OssClient {
 
     /// Delete all objects under a prefix.
     pub(crate) async fn delete_prefix(&self, prefix: &str) -> Result<()> {
-        // `list_keys_recursive()` returns repository-relative keys with the
-        // configured backend prefix stripped, while `delete()` expects that
+        // Deletes only ever target the primary, so the listing that drives them
+        // must be primary-only too: reading it from the mirror would name keys
+        // that this delete cannot (and should not) touch.
+        //
+        // `list_keys_recursive_primary()` returns repository-relative keys with
+        // the configured backend prefix stripped, while `delete()` expects that
         // same repository-relative form and re-applies the backend prefix.
-        let keys = self.list_keys_recursive(prefix).await?;
+        let keys = self.list_keys_recursive_primary(prefix).await?;
         stream::iter(keys.into_iter().map(Ok::<_, anyhow::Error>))
             .try_for_each_concurrent(16, |key| async move { self.delete(&key).await })
             .await
+    }
+
+    /// List all files recursively under a prefix from the primary only.
+    async fn list_keys_recursive_primary(&self, prefix: &str) -> Result<Vec<String>> {
+        let target = ReadTarget::new(prefix, &self.prefix);
+        self.run_with_operator(|operator| {
+            let target = target.clone();
+            async move {
+                let entries = operator
+                    .list_with(&target.full_key())
+                    .recursive(true)
+                    .await?;
+                let strip = target.strip_prefix();
+                Ok(entries
+                    .into_iter()
+                    .filter(|entry| !entry.metadata().mode().is_dir())
+                    .map(|entry| entry.path().to_string())
+                    .map(|path| match strip.as_deref() {
+                        Some(strip) => path.strip_prefix(strip).unwrap_or(&path).to_string(),
+                        None => path,
+                    })
+                    .collect())
+            }
+        })
+        .await
+        .with_context(|| format!("oss list primary '{prefix}'"))
     }
 
     pub(crate) fn is_not_found_error(error: &anyhow::Error) -> bool {
@@ -589,7 +914,7 @@ impl OssClient {
     async fn run_with_key<T, F, Fut>(&self, key: &str, operation: F) -> Result<T>
     where
         F: Fn(Operator, String) -> Fut,
-        Fut: std::future::Future<Output = opendal::Result<T>>,
+        Fut: Future<Output = opendal::Result<T>>,
     {
         let key = self.full_key(key);
         self.run_with_operator(|operator| {
@@ -599,40 +924,55 @@ impl OssClient {
         .await
     }
 
+    /// Primary-only operation. Writes, conditional reads, and deletes use this
+    /// so they can never touch the fallback.
     async fn run_with_operator<T, F, Fut>(&self, operation: F) -> Result<T>
     where
         F: Fn(Operator) -> Fut,
-        Fut: std::future::Future<Output = opendal::Result<T>>,
+        Fut: Future<Output = opendal::Result<T>>,
     {
-        self.run_with(&self.operator_config, &self.cached_operator, operation)
-            .await
+        self.run_with(
+            &self.operator_config,
+            &self.credentials,
+            &self.cached_operator,
+            operation,
+        )
+        .await
     }
 
     async fn run_with_cached<T, F, Fut>(&self, cached: &CachedOperator, operation: F) -> Result<T>
     where
         F: Fn(Operator) -> Fut,
-        Fut: std::future::Future<Output = opendal::Result<T>>,
+        Fut: Future<Output = opendal::Result<T>>,
     {
-        self.run_with(&cached.config, &cached.operator, operation)
-            .await
+        self.run_with(
+            &cached.config,
+            &self.credentials,
+            &cached.operator,
+            operation,
+        )
+        .await
     }
 
     async fn run_with<T, F, Fut>(
         &self,
         config: &ObjectStoreOperatorConfig,
+        credentials: &Arc<CachedCredentialSource>,
         cached_operator: &RwLock<Option<OperatorWithCredential>>,
         operation: F,
     ) -> Result<T>
     where
         F: Fn(Operator) -> Fut,
-        Fut: std::future::Future<Output = opendal::Result<T>>,
+        Fut: Future<Output = opendal::Result<T>>,
     {
         // Centralizes one-shot operator construction plus credential-refresh
         // retry semantics so individual OSS operations don't each have to
         // reason about cached credentials and operator replacement.
-        let current = self.ensure_fresh_operator(config, cached_operator).await?;
+        let current = self
+            .ensure_fresh_operator(config, credentials, cached_operator)
+            .await?;
         let (value, refreshed) =
-            run_with_refresh(&current, Some(self.credentials.as_ref()), config, operation)
+            run_with_refresh(&current, Some(credentials.as_ref()), config, operation)
                 .await
                 .map_err(anyhow::Error::from)?;
         if let Some(refreshed) = refreshed {
@@ -644,9 +984,10 @@ impl OssClient {
     async fn ensure_fresh_operator(
         &self,
         config: &ObjectStoreOperatorConfig,
+        credentials: &Arc<CachedCredentialSource>,
         cached_operator: &RwLock<Option<OperatorWithCredential>>,
     ) -> Result<OperatorWithCredential> {
-        let credential = self.credentials.current().await?.ok_or_else(|| {
+        let credential = credentials.current().await?.ok_or_else(|| {
             anyhow::anyhow!("snapshot OSS client requires non-anonymous credentials")
         })?;
 
@@ -666,6 +1007,64 @@ impl OssClient {
         *cached_operator.write().await = Some(entry.clone());
         Ok(entry)
     }
+}
+
+/// Object location for one read attempt against a specific endpoint.
+///
+/// Carries the serving endpoint's prefix so a listing or download targets the
+/// right keys and strips the right prefix when the mirror lays keys out
+/// differently from the primary.
+#[derive(Clone, Debug)]
+struct ReadTarget {
+    key: String,
+    prefix: String,
+}
+
+impl ReadTarget {
+    fn new(key: &str, prefix: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            prefix: prefix.to_string(),
+        }
+    }
+
+    fn full_key(&self) -> String {
+        self.full_key_of(&self.key)
+    }
+
+    fn full_key_of(&self, key: &str) -> String {
+        if self.prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}/{}", self.prefix, key)
+        }
+    }
+
+    fn strip_prefix(&self) -> Option<String> {
+        (!self.prefix.is_empty()).then(|| format!("{}/", self.prefix))
+    }
+}
+
+fn build_operator_config(
+    bucket: &str,
+    endpoint: &str,
+    region: &str,
+    addressing_override: Option<AddressingStyle>,
+) -> Result<ObjectStoreOperatorConfig> {
+    // Detection also validates the endpoint URL, so it always runs; an
+    // explicit config override then wins over the detected style.
+    let detected_style = detect_addressing_style(endpoint, bucket)?;
+    Ok(ObjectStoreOperatorConfig {
+        service: ObjectStoreService::S3,
+        addressing_style: addressing_override.unwrap_or(detected_style),
+        bucket: bucket.to_string(),
+        endpoint: endpoint.to_string(),
+        region: region.to_string(),
+        // `None` keeps the operator's default read/write timeout; read failover
+        // overrides it per request when a fallback is configured.
+        timeout: None,
+        max_retries: None,
+    })
 }
 
 fn detect_addressing_style(endpoint: &str, bucket: &str) -> Result<AddressingStyle> {
@@ -770,8 +1169,78 @@ fn io_error_to_opendal(error: std::io::Error, message: &'static str) -> OpenDalE
 
 #[cfg(test)]
 mod tests {
-    use super::OssClient;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::cfg::{OssBackendConfig, OssFallbackConfig, SnapshotImageStoragePolicy};
+    use crate::repository::backends::oss::config::NormalizedOssConfig;
     use object_store_operator::{AddressingStyle, CredentialSource};
+
+    fn client_with_fallback(
+        primary_endpoint: &str,
+        fallback_endpoint: &str,
+        cooldown_secs: u64,
+    ) -> OssClient {
+        let config = OssBackendConfig {
+            endpoint: primary_endpoint.to_string(),
+            bucket: "primary-bucket".to_string(),
+            prefix: Some("snapshots".to_string()),
+            credential_process: None,
+            access_key_id: Some("ak".to_string()),
+            access_key_secret: Some("sk".to_string()),
+            security_token: None,
+            region: Some("us-east-1".to_string()),
+            addressing_style: None,
+            cache_max_size_gb: None,
+            fallback: Some(OssFallbackConfig {
+                endpoint: fallback_endpoint.to_string(),
+                bucket: "mirror-bucket".to_string(),
+                prefix: Some("replica".to_string()),
+                credential_process: None,
+                access_key_id: None,
+                access_key_secret: None,
+                security_token: None,
+                region: Some("us-east-1".to_string()),
+                addressing_style: None,
+                cooldown_secs: Some(cooldown_secs),
+                primary_timeout_secs: None,
+            }),
+        };
+        let normalized =
+            NormalizedOssConfig::new(&config, SnapshotImageStoragePolicy::ObjectStorage)
+                .expect("normalize config");
+        OssClient::new_with_fallback(
+            normalized.bucket().to_string(),
+            normalized.endpoint().to_string(),
+            normalized.region().to_string(),
+            normalized.prefix().to_string(),
+            normalized.credential_source(),
+            normalized.addressing_style(),
+            normalized.fallback(),
+        )
+        .expect("build client with fallback")
+    }
+
+    fn unavailable() -> anyhow::Error {
+        ObjectStoreOperatorError::OpenDal(OpenDalError::new(
+            OpenDalErrorKind::Unexpected,
+            "connect refused",
+        ))
+        .into()
+    }
+
+    fn not_found() -> anyhow::Error {
+        ObjectStoreOperatorError::OpenDal(OpenDalError::new(OpenDalErrorKind::NotFound, "missing"))
+            .into()
+    }
+
+    fn permission_denied() -> anyhow::Error {
+        ObjectStoreOperatorError::OpenDal(OpenDalError::new(
+            OpenDalErrorKind::PermissionDenied,
+            "403",
+        ))
+        .into()
+    }
 
     #[test]
     fn explicit_override_takes_precedence_over_detection() {
@@ -838,5 +1307,301 @@ mod tests {
             Some(AddressingStyle::Virtual),
         )
         .expect_err("malformed endpoint must fail even with an explicit override");
+    }
+
+    #[test]
+    fn key_classification_is_immutable_only_for_managed_layers() {
+        assert_eq!(
+            classify_key("managed-layers/sha256:abc"),
+            KeyClass::Immutable
+        );
+        assert_eq!(
+            classify_key("/managed-layers/sha256:abc"),
+            KeyClass::Immutable
+        );
+        // Mutable records and heads must never be treated as content-addressed.
+        assert_eq!(classify_key("catalog/aliases/app.json"), KeyClass::Mutable);
+        assert_eq!(classify_key("catalog/records/1234.json"), KeyClass::Mutable);
+        assert_eq!(
+            classify_key("volumes/records/vol-1.json"),
+            KeyClass::Mutable
+        );
+        assert_eq!(
+            classify_key("volumes/aliases/cache.json"),
+            KeyClass::Mutable
+        );
+        assert_eq!(
+            classify_key("template-build/cache-head.json"),
+            KeyClass::Mutable
+        );
+        assert_eq!(
+            classify_key("artifacts/1234/vm_state.bin"),
+            KeyClass::Mutable
+        );
+    }
+
+    #[test]
+    fn read_failure_classification_matches_error_kind_and_key_class() {
+        // Transport-level failure always fails over.
+        assert_eq!(
+            classify_read_failure(KeyClass::Mutable, &unavailable()),
+            ReadFailure::TripFallback
+        );
+        assert_eq!(
+            classify_read_failure(KeyClass::Immutable, &unavailable()),
+            ReadFailure::TripFallback
+        );
+
+        // Auth and precondition failures never fail over.
+        assert_eq!(
+            classify_read_failure(KeyClass::Immutable, &permission_denied()),
+            ReadFailure::Propagate
+        );
+
+        // NotFound only fails over for immutable content-addressed objects.
+        assert_eq!(
+            classify_read_failure(KeyClass::Immutable, &not_found()),
+            ReadFailure::NotFoundFallback
+        );
+        assert_eq!(
+            classify_read_failure(KeyClass::Mutable, &not_found()),
+            ReadFailure::Propagate
+        );
+    }
+
+    #[test]
+    fn fallback_operator_config_uses_mirror_endpoint_bucket_and_prefix() {
+        let client = client_with_fallback("http://primary:9000", "http://mirror:9000", 30);
+        let fallback = client.fallback.as_ref().expect("fallback configured");
+        assert_eq!(fallback.mirror.config.endpoint, "http://mirror:9000");
+        assert_eq!(fallback.mirror.config.bucket, "mirror-bucket");
+        assert_eq!(fallback.prefix, "replica");
+        assert_eq!(
+            ReadTarget::new("managed-layers/x", &fallback.prefix).full_key(),
+            "replica/managed-layers/x"
+        );
+        assert_eq!(
+            fallback.primary.config.timeout,
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn breaker_trips_and_expires_on_cooldown() {
+        let client = client_with_fallback("http://primary:9000", "http://mirror:9000", 60);
+        let fallback = client.fallback.clone().expect("fallback configured");
+
+        assert!(!fallback.is_tripped());
+        assert!(!fallback.has_tripped());
+        fallback.trip();
+        assert!(fallback.is_tripped());
+        assert!(fallback.has_tripped());
+
+        // Simulate cooldown expiry without sleeping.
+        fallback
+            .unavailable_until
+            .store(now_unix_millis().saturating_sub(1), Ordering::Relaxed);
+        assert!(!fallback.is_tripped());
+        assert!(fallback.has_tripped());
+
+        fallback.clear();
+        assert!(!fallback.has_tripped());
+    }
+
+    #[test]
+    fn read_target_applies_and_strips_endpoint_prefix() {
+        let target = ReadTarget::new("catalog/records/1.json", "snapshots");
+        assert_eq!(target.full_key(), "snapshots/catalog/records/1.json");
+        assert_eq!(target.strip_prefix().as_deref(), Some("snapshots/"));
+
+        let unprefixed = ReadTarget::new("managed-layers/x", "");
+        assert_eq!(unprefixed.full_key(), "managed-layers/x");
+        assert!(unprefixed.strip_prefix().is_none());
+    }
+
+    /// Two real S3 endpoints (RustFS) exercise the full read/write routing:
+    /// primary served, primary stopped, primary empty, and primary restored.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn dual_endpoint_failover_end_to_end() {
+        use agentenv_test_support::rustfs::{RustfsFixture, RUSTFS_PASS, RUSTFS_USER};
+
+        let primary_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+            listener.local_addr().expect("probe addr").port()
+        };
+        let primary = RustfsFixture::start_on_port(primary_port)
+            .await
+            .expect("start primary rustfs");
+        let mirror = RustfsFixture::start().await.expect("start mirror rustfs");
+
+        let build_client = |primary_endpoint: &str, mirror_endpoint: &str| {
+            let config = OssBackendConfig {
+                endpoint: primary_endpoint.to_string(),
+                bucket: primary.bucket.clone(),
+                prefix: Some("snapshots".to_string()),
+                credential_process: None,
+                access_key_id: Some(RUSTFS_USER.to_string()),
+                access_key_secret: Some(RUSTFS_PASS.to_string()),
+                security_token: None,
+                region: Some(primary.region.clone()),
+                addressing_style: None,
+                cache_max_size_gb: None,
+                fallback: Some(OssFallbackConfig {
+                    endpoint: mirror_endpoint.to_string(),
+                    bucket: mirror.bucket.clone(),
+                    prefix: Some("snapshots".to_string()),
+                    credential_process: None,
+                    access_key_id: Some(RUSTFS_USER.to_string()),
+                    access_key_secret: Some(RUSTFS_PASS.to_string()),
+                    security_token: None,
+                    region: Some(mirror.region.clone()),
+                    addressing_style: None,
+                    cooldown_secs: Some(1),
+                    primary_timeout_secs: Some(2),
+                }),
+            };
+            let normalized =
+                NormalizedOssConfig::new(&config, SnapshotImageStoragePolicy::ObjectStorage)
+                    .expect("normalize");
+            Arc::new(
+                OssClient::new_with_fallback(
+                    normalized.bucket().to_string(),
+                    normalized.endpoint().to_string(),
+                    normalized.region().to_string(),
+                    normalized.prefix().to_string(),
+                    normalized.credential_source(),
+                    normalized.addressing_style(),
+                    normalized.fallback(),
+                )
+                .expect("client"),
+            )
+        };
+
+        let mutable_key = "catalog/records/1.json";
+        let immutable_key = "managed-layers/sha256:aaa";
+        let full_mutable = "snapshots/catalog/records/1.json";
+        let full_immutable = "snapshots/managed-layers/sha256:aaa";
+
+        primary
+            .put_object(full_mutable, b"primary".to_vec())
+            .await
+            .expect("seed primary record");
+        primary
+            .put_object(full_immutable, b"primary-layer".to_vec())
+            .await
+            .expect("seed primary layer");
+        mirror
+            .put_object(full_mutable, b"mirror".to_vec())
+            .await
+            .expect("seed mirror record");
+        mirror
+            .put_object(full_immutable, b"mirror-layer".to_vec())
+            .await
+            .expect("seed mirror layer");
+
+        let client = build_client(&primary.endpoint, &mirror.endpoint);
+
+        // 1. Primary up: reads are served from the primary.
+        let bytes = client.get_bytes(mutable_key).await.expect("primary read");
+        assert_eq!(bytes.as_ref(), b"primary");
+        assert!(!client.fallback.as_ref().unwrap().has_tripped());
+
+        // 2. Stop the primary: reads fail over within the breaker window.
+        primary.stop().await.expect("stop primary");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = Instant::now();
+        let bytes = client
+            .get_bytes(mutable_key)
+            .await
+            .expect("fallback read for mutable record");
+        let first_failover = started.elapsed();
+        assert_eq!(bytes.as_ref(), b"mirror");
+        assert!(
+            client.fallback.as_ref().unwrap().is_tripped(),
+            "primary unavailability must trip the breaker"
+        );
+
+        // The breaker is tripped, so the next read skips the primary entirely
+        // and stays fast.
+        let started = Instant::now();
+        let bytes = client
+            .get_bytes(immutable_key)
+            .await
+            .expect("fallback read for immutable blob");
+        let second_read = started.elapsed();
+        assert_eq!(bytes.as_ref(), b"mirror-layer");
+        assert!(
+            second_read < Duration::from_secs(1),
+            "breaker must skip the dead primary (took {second_read:?}, first {first_failover:?})"
+        );
+
+        // 3. Writes fail while the primary is down: they never reach the mirror.
+        client
+            .put_bytes(
+                mutable_key,
+                Bytes::from_static(b"write"),
+                OssUploadArtifact::CatalogRecord,
+            )
+            .await
+            .expect_err("write must fail with the primary down");
+        assert_eq!(
+            mirror
+                .get_object(full_mutable)
+                .await
+                .expect("mirror record"),
+            b"mirror".to_vec(),
+            "writes must never be applied to the fallback"
+        );
+
+        // 4. Primary restored after the cooldown: reads return to the primary.
+        primary.restart().await.expect("restart primary");
+        let mut reseeded = false;
+        for _ in 0..40 {
+            if primary
+                .put_object(full_mutable, b"primary-v2".to_vec())
+                .await
+                .is_ok()
+            {
+                reseeded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(reseeded, "primary did not become ready after restart");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let bytes = client
+            .get_bytes(mutable_key)
+            .await
+            .expect("read after primary restore");
+        assert_eq!(bytes.as_ref(), b"primary-v2");
+        assert!(!client.fallback.as_ref().unwrap().has_tripped());
+
+        // 5. Primary up but empty: mutable record is NotFound (no fallback),
+        //    immutable content-addressed blob falls back to the mirror.
+        primary
+            .delete_object(full_immutable)
+            .await
+            .expect("clear primary layer");
+        let mutable_err = client
+            .get_bytes("catalog/records/missing.json")
+            .await
+            .expect_err("mutable NotFound must not fall back");
+        assert!(OssClient::is_not_found_error(&mutable_err));
+        let bytes = client
+            .get_bytes(immutable_key)
+            .await
+            .expect("immutable blob falls back on NotFound");
+        assert_eq!(bytes.as_ref(), b"mirror-layer");
+        // Immutable existence also consults the mirror.
+        assert!(client
+            .exists(immutable_key)
+            .await
+            .expect("immutable exists falls back"));
+        assert!(!client
+            .exists("catalog/records/missing.json")
+            .await
+            .expect("mutable absent stays absent"));
     }
 }

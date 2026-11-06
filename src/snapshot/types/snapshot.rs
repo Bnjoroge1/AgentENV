@@ -1006,6 +1006,7 @@ mod tests {
             region: None,
             addressing_style: None,
             cache_max_size_gb: None,
+            fallback: None,
         });
 
         assert_eq!(
