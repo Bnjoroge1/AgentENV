@@ -15,6 +15,7 @@ pub use persistence::{
     SandboxPersistenceError, SandboxPersister,
 };
 pub use proxy::{ProxyLookupResult, ProxyTarget};
+pub(crate) use service::validate_user_metadata;
 pub use service::Orchestrator;
 pub use store::{
     InMemoryMetadataStore, MetadataStore, NewTimeout, SandboxListFilter, SandboxMetadata,
@@ -40,6 +41,7 @@ pub enum SandboxOperation {
     Fork,
     UpdateNetwork,
     PatchCustomExtensionParams,
+    UpdateMetadata,
     Stop,
 }
 
@@ -132,6 +134,14 @@ pub enum OrchestratorError {
 
     #[error("sandbox {sandbox_id} volume mounts conflict: {reason}")]
     VolumeMountConflict {
+        sandbox_id: SandboxId,
+        reason: String,
+    },
+
+    /// A metadata update that exceeds the accepted shape, such as too many
+    /// entries or an oversized key or value.
+    #[error("invalid metadata for sandbox {sandbox_id}: {reason}")]
+    InvalidMetadata {
         sandbox_id: SandboxId,
         reason: String,
     },

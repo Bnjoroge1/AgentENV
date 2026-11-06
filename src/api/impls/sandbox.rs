@@ -13,8 +13,9 @@ use uuid::Uuid;
 use crate::cfg::ConfigManager;
 use crate::image::ResolvedBlockImage;
 use crate::orchestrator::{
-    CreateSandboxRequest, NewTimeout, OrchestratorError, ResumeVolumeMounts, SandboxForkChildSpec,
-    SandboxLaunchSource, SandboxListFilter, SandboxMetadata, SandboxState, SandboxTimeoutAction,
+    validate_user_metadata, CreateSandboxRequest, NewTimeout, OrchestratorError,
+    ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource, SandboxListFilter,
+    SandboxMetadata, SandboxState, SandboxTimeoutAction,
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::sandbox::custom_extension::HookStatusError;
@@ -106,6 +107,20 @@ fn validate_repository_identity(
     ))
 }
 
+/// Rejects a create request whose user metadata already exceeds the limits a
+/// `PATCH /sandboxes/{sandboxID}/metadata` merge enforces. The check runs
+/// before any snapshot load, image resolve or create reservation so a rejected
+/// request has no side effects and leaves no journal entry behind.
+fn validate_create_metadata(
+    metadata: Option<&HashMap<String, String>>,
+) -> Result<(), models::Error> {
+    let Some(metadata) = metadata else {
+        return Ok(());
+    };
+    validate_user_metadata(metadata)
+        .map_err(|reason| ApiImpl::error(400, format!("invalid metadata: {reason}")))
+}
+
 fn default_sandbox_timeout() -> Duration {
     static DEFAULT_SANDBOX_TIMEOUT: OnceLock<Duration> = OnceLock::new();
 
@@ -135,6 +150,7 @@ impl From<OrchestratorError> for models::Error {
             }
             OrchestratorError::SandboxNotFound(id) => sandbox_not_found(id),
             OrchestratorError::InvalidSandboxState { .. } => Self::new(400, err.to_string()),
+            OrchestratorError::InvalidMetadata { .. } => Self::new(400, err.to_string()),
             OrchestratorError::SandboxOperationFailed {
                 sandbox_id,
                 operation,
@@ -1100,6 +1116,9 @@ impl ApiImpl {
         ) {
             return Ok(SandboxesPostResponse::Status400_BadRequest(error));
         }
+        if let Err(error) = validate_create_metadata(body.metadata.as_ref()) {
+            return Ok(SandboxesPostResponse::Status400_BadRequest(error));
+        }
         let timer = SandboxStageTimer::new("create_warm");
         let snapshot = match timer
             .time(
@@ -1397,6 +1416,9 @@ impl Sandboxes<()> for ApiImpl {
             body.repository.as_deref(),
             configured_repository.as_deref(),
         ) {
+            return Ok(SandboxesColdPostResponse::Status400_BadRequest(error));
+        }
+        if let Err(error) = validate_create_metadata(body.metadata.as_ref()) {
             return Ok(SandboxesColdPostResponse::Status400_BadRequest(error));
         }
         let image_resolver = self.image_resolver();
@@ -2390,6 +2412,51 @@ impl Sandboxes<()> for ApiImpl {
         }
     }
 
+    async fn sandboxes_sandbox_id_metadata_patch(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::SandboxesSandboxIdMetadataPatchPathParams,
+        body: &models::SandboxMetadataUpdate,
+    ) -> Result<SandboxesSandboxIdMetadataPatchResponse, ()> {
+        let path_id = &path_params.sandbox_id;
+        let Ok(sandbox_id) = SandboxId::parse_str(path_id) else {
+            return Ok(SandboxesSandboxIdMetadataPatchResponse::Status404_NotFound(
+                sandbox_not_found(path_id),
+            ));
+        };
+
+        match self
+            .orchestrator
+            .merge_sandbox_metadata(sandbox_id, &body.metadata)
+            .await
+        {
+            Ok(_) => Ok(
+                SandboxesSandboxIdMetadataPatchResponse::Status204_SuccessfullyMergedTheSandboxMetadata,
+            ),
+            Err(OrchestratorError::SandboxNotFound(id)) => Ok(
+                SandboxesSandboxIdMetadataPatchResponse::Status404_NotFound(sandbox_not_found(id)),
+            ),
+            Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => Ok(
+                SandboxesSandboxIdMetadataPatchResponse::Status409_Conflict(Self::error(
+                    409,
+                    err.to_string(),
+                )),
+            ),
+            Err(err @ OrchestratorError::InvalidMetadata { .. }) => Ok(
+                SandboxesSandboxIdMetadataPatchResponse::Status400_BadRequest(Self::error(
+                    400,
+                    err.to_string(),
+                )),
+            ),
+            Err(err) => Ok(
+                SandboxesSandboxIdMetadataPatchResponse::Status500_ServerError(err.into()),
+            ),
+        }
+    }
+
     async fn sandboxes_sandbox_id_custom_extension_params_get(
         &self,
         _method: &Method,
@@ -2885,6 +2952,32 @@ mod tests {
 
     /// Both journal rejections are permanent for the request key, so every
     /// create endpoint must answer 409 instead of a retryable 500.
+    #[test]
+    fn metadata_update_errors_map_to_their_http_status() {
+        let sandbox_id = SandboxId::new();
+
+        let invalid = models::Error::from(OrchestratorError::InvalidMetadata {
+            sandbox_id,
+            reason: "metadata has 65 entries, the limit is 64".to_string(),
+        });
+        assert_eq!(invalid.code, 400);
+        assert!(
+            invalid.message.contains("limit is 64"),
+            "{}",
+            invalid.message
+        );
+
+        let missing = models::Error::from(OrchestratorError::SandboxNotFound(sandbox_id));
+        assert_eq!(missing.code, 404);
+
+        let conflict = models::Error::from(OrchestratorError::SandboxOperationConflict {
+            sandbox_id,
+            operation: SandboxOperation::UpdateMetadata,
+            detail: "sandbox is Pausing".to_string(),
+        });
+        assert_eq!(conflict.code, 409);
+    }
+
     #[test]
     fn replayed_create_keys_are_rejected_with_409() {
         let sandbox_id = SandboxId::new();
@@ -3504,6 +3597,39 @@ mod tests {
         assert_eq!(error.code, 400);
         assert!(error.message.contains("oss:bucket"));
         assert!(error.message.contains("<unconfigured>"));
+    }
+
+    #[test]
+    fn create_rejects_metadata_over_the_merge_limits_with_400() {
+        let mut metadata = HashMap::new();
+        for i in 0..65 {
+            metadata.insert(format!("key-{i}"), String::new());
+        }
+        let error = validate_create_metadata(Some(&metadata))
+            .expect_err("65 entries exceed the 64-entry limit");
+        assert_eq!(error.code, 400);
+        assert!(error.message.contains("64"), "{}", error.message);
+
+        let oversized_key = HashMap::from([("k".repeat(129), String::new())]);
+        assert_eq!(
+            validate_create_metadata(Some(&oversized_key))
+                .expect_err("129-byte key exceeds the limit")
+                .code,
+            400
+        );
+
+        let oversized_value = HashMap::from([("key".to_string(), "v".repeat(1025))]);
+        assert_eq!(
+            validate_create_metadata(Some(&oversized_value))
+                .expect_err("1025-byte value exceeds the limit")
+                .code,
+            400
+        );
+
+        let at_limits = HashMap::from([("k".repeat(128), "v".repeat(1024))]);
+        assert!(validate_create_metadata(Some(&at_limits)).is_ok());
+        assert!(validate_create_metadata(None).is_ok());
+        assert!(validate_create_metadata(Some(&HashMap::new())).is_ok());
     }
 }
 

@@ -98,6 +98,11 @@ pub struct FileBackedSandboxPersister {
     /// Serializes create journal decisions so two callers cannot both observe
     /// "no record" for the same key.
     create_lock: tokio::sync::Mutex<()>,
+    /// Serializes writes to paused sandbox records. Several of them are
+    /// read-modify-write (a metadata merge, the resuming marks), so an
+    /// unserialized write could restore a stale lifecycle or resurrect a record
+    /// that a concurrent delete had just removed.
+    record_writes: tokio::sync::Mutex<()>,
 }
 
 impl FileBackedSandboxPersister {
@@ -108,6 +113,7 @@ impl FileBackedSandboxPersister {
             durability: LocalStoreDurability::Sync,
             db: OnceCell::new(),
             create_lock: tokio::sync::Mutex::new(()),
+            record_writes: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -145,17 +151,27 @@ impl FileBackedSandboxPersister {
     }
 
     async fn get_record(&self, sandbox_id: &SandboxId) -> PersistenceResult<PersistedPausedRecord> {
+        self.get_record_optional(sandbox_id).await?.ok_or_else(|| {
+            SandboxPersistenceError::InvalidRecord {
+                reason: format!("paused sandbox record {sandbox_id} not found"),
+                source: None,
+            }
+        })
+    }
+
+    async fn get_record_optional(
+        &self,
+        sandbox_id: &SandboxId,
+    ) -> PersistenceResult<Option<PersistedPausedRecord>> {
         let bytes = self
             .db()
             .await?
             .get(sandbox_id.to_string())
             .await
-            .map_err(|source| SandboxPersistenceError::store("read paused sandbox record", source))?
-            .ok_or_else(|| SandboxPersistenceError::InvalidRecord {
-                reason: format!("paused sandbox record {sandbox_id} not found"),
-                source: None,
+            .map_err(|source| {
+                SandboxPersistenceError::store("read paused sandbox record", source)
             })?;
-        decode_record(&bytes)
+        bytes.map(|bytes| decode_record(&bytes)).transpose()
     }
 
     async fn put_record(&self, record: &PersistedPausedRecord) -> PersistenceResult<()> {
@@ -436,15 +452,34 @@ impl SandboxPersister for FileBackedSandboxPersister {
             artifact_root: artifact_root.to_path_buf(),
             state,
         };
-        let result = self.put_record(&record).await;
+        let result = {
+            let _writes = self.record_writes.lock().await;
+            self.put_record(&record).await
+        };
         if result.is_err() {
             let _ = Self::remove_artifact_root(artifact_root).await;
         }
         result
     }
 
+    async fn update_metadata(&self, metadata: &SandboxMetadata) -> PersistenceResult<()> {
+        let _writes = self.record_writes.lock().await;
+        let Some(mut record) = self.get_record_optional(&metadata.id).await? else {
+            // A running sandbox has no record: it is never restored after a
+            // restart, so its metadata has nothing durable to update.
+            debug!(
+                sandbox_id = %metadata.id,
+                "no persisted record to update for this sandbox"
+            );
+            return Ok(());
+        };
+        record.metadata = metadata.clone();
+        self.put_record(&record).await
+    }
+
     async fn mark_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "marking paused sandbox as resuming");
+        let _writes = self.record_writes.lock().await;
         let mut record = self.get_record(sandbox_id).await?;
         record.lifecycle = PersistedPausedLifecycle::Resuming;
         self.put_record(&record).await
@@ -452,6 +487,7 @@ impl SandboxPersister for FileBackedSandboxPersister {
 
     async fn rollback_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "rolling back paused sandbox to paused");
+        let _writes = self.record_writes.lock().await;
         let mut record = self.get_record(sandbox_id).await?;
         record.lifecycle = PersistedPausedLifecycle::Paused;
         self.put_record(&record).await
@@ -459,12 +495,16 @@ impl SandboxPersister for FileBackedSandboxPersister {
 
     async fn delete_record(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "deleting paused sandbox record");
+        let _writes = self.record_writes.lock().await;
         self.remove_record(sandbox_id).await
     }
 
     async fn delete_record_and_artifacts(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "deleting paused sandbox record and artifacts");
-        self.remove_record(sandbox_id).await?;
+        {
+            let _writes = self.record_writes.lock().await;
+            self.remove_record(sandbox_id).await?;
+        }
         Self::remove_artifact_root(&self.sandbox_artifact_root(sandbox_id)).await?;
         Ok(())
     }
@@ -1287,6 +1327,82 @@ mod tests {
             .get(FileBackedSandboxPersister::create_op_key("garbled-key"))
             .await?
             .is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_metadata_rewrites_only_the_metadata() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let snapshot_root = temp.path().join("artifacts");
+        let (sandbox_id, _paused_state) = persist_test_record(&persister, &snapshot_root).await?;
+        let before = persister.get_record(&sandbox_id).await?;
+
+        let mut merged = before.metadata.clone();
+        merged.user_metadata = Some(std::collections::HashMap::from([(
+            "owner".to_string(),
+            "preloop".to_string(),
+        )]));
+        persister.update_metadata(&merged).await?;
+
+        let after = persister.get_record(&sandbox_id).await?;
+        assert_eq!(after.metadata.user_metadata, merged.user_metadata);
+        assert_eq!(after.artifact_root, before.artifact_root);
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.lifecycle, PersistedPausedLifecycle::Paused);
+        let loaded = persister.load_all(&MockBackendFactory::new()).await?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0]
+                .user_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("owner"))
+                .map(String::as_str),
+            Some("preloop")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_metadata_keeps_the_resuming_lifecycle() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let snapshot_root = temp.path().join("artifacts");
+        let (sandbox_id, _paused_state) = persist_test_record(&persister, &snapshot_root).await?;
+        persister.mark_resuming(&sandbox_id).await?;
+
+        let mut merged = persister.get_record(&sandbox_id).await?.metadata;
+        merged.user_metadata = Some(std::collections::HashMap::from([(
+            "owner".to_string(),
+            "preloop".to_string(),
+        )]));
+        persister.update_metadata(&merged).await?;
+
+        // A merge must not turn a resuming record back into a loadable paused
+        // one, which would restore a sandbox whose resume is still in flight.
+        assert_eq!(
+            persister.get_record(&sandbox_id).await?.lifecycle,
+            PersistedPausedLifecycle::Resuming
+        );
+        assert!(persister
+            .load_all(&MockBackendFactory::new())
+            .await?
+            .is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_metadata_without_a_record_writes_nothing() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let metadata = SandboxMetadata {
+            id: SandboxId::new(),
+            ..Default::default()
+        };
+
+        persister.update_metadata(&metadata).await?;
+
+        assert!(!has_record(&persister, &metadata.id).await?);
         Ok(())
     }
 }

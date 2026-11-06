@@ -3291,4 +3291,107 @@ mod tests {
             Some(b"upstream denied websocket".as_slice())
         );
     }
+
+    #[tokio::test]
+    async fn sandbox_metadata_patch_is_control_plane_only() {
+        async fn echo(method: Method, uri: Uri) -> Json<Value> {
+            Json(json!({"method": method.as_str(), "path": uri.path()}))
+        }
+
+        let upstream_addr = spawn_upstream(
+            axum::Router::new()
+                .route("/", any(echo))
+                .route("/{*path}", any(echo)),
+        )
+        .await;
+        let sandbox_id = SandboxId::new();
+        let api = build_api().await;
+        api.orchestrator()
+            .set_proxy_target_for_test(
+                sandbox_id,
+                ProxyTarget::new(Ipv4Addr::LOCALHOST),
+                crate::orchestrator::SandboxState::Running,
+            )
+            .await;
+        let app = server::new(api);
+        let body = r#"{"metadata": {"team": "infra"}}"#;
+
+        // The control plane merge succeeds under the API key.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/sandboxes/{sandbox_id}/metadata"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header(API_KEY_HEADER, TEST_API_KEY)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // The same PATCH through the proxy path is forwarded verbatim to the
+        // sandbox's upstream instead of reaching the control-plane handler,
+        // which returns 204 and never a body.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/proxy/sandboxes/{sandbox_id}/metadata"))
+                    .header("x-api-key", "application-key")
+                    .header(SANDBOX_ID_HEADER, sandbox_id.to_string())
+                    .header(TARGET_PORT_HEADER, upstream_addr.port().to_string())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let echoed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(echoed["method"], "PATCH");
+        assert_eq!(echoed["path"], format!("/sandboxes/{sandbox_id}/metadata"));
+    }
+
+    #[tokio::test]
+    async fn creates_reject_metadata_over_the_merge_limits() {
+        let app = server::new(build_api().await);
+        let metadata: serde_json::Map<String, Value> = (0..65)
+            .map(|i| (format!("key-{i}"), Value::from("")))
+            .collect();
+
+        for (uri, body) in [
+            (
+                "/sandboxes",
+                json!({"templateID": "missing-template", "metadata": metadata}),
+            ),
+            (
+                "/v2/sandboxes",
+                json!({"templateID": "missing-template", "metadata": metadata}),
+            ),
+            (
+                "/sandboxes-cold",
+                json!({"image": "missing-image:latest", "metadata": metadata}),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header(API_KEY_HEADER, TEST_API_KEY)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
 }

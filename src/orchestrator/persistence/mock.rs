@@ -15,6 +15,7 @@ pub(crate) enum RecordingCall {
     LoadAll,
     AllocateArtifactRoot,
     PersistPaused,
+    UpdateMetadata,
     MarkResuming,
     RollbackResuming,
     DeleteRecord,
@@ -27,6 +28,7 @@ impl RecordingCall {
             Self::LoadAll => "load_all",
             Self::AllocateArtifactRoot => "allocate_artifact_root",
             Self::PersistPaused => "persist_paused",
+            Self::UpdateMetadata => "update_metadata",
             Self::MarkResuming => "mark_resuming",
             Self::RollbackResuming => "rollback_resuming",
             Self::DeleteRecord => "delete_record",
@@ -117,6 +119,12 @@ impl SandboxPersister for RecordingPersister {
     ) -> PersistenceResult<()> {
         self.record(RecordingCall::PersistPaused);
         self.maybe_fail(RecordingCall::PersistPaused)?;
+        Ok(())
+    }
+
+    async fn update_metadata(&self, _metadata: &SandboxMetadata) -> PersistenceResult<()> {
+        self.record(RecordingCall::UpdateMetadata);
+        self.maybe_fail(RecordingCall::UpdateMetadata)?;
         Ok(())
     }
 

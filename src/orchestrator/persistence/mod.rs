@@ -142,6 +142,18 @@ pub trait SandboxPersister: Send + Sync {
         paused_state: &dyn PausedSandboxState,
     ) -> PersistenceResult<()>;
 
+    /// Rewrite the persisted record of a sandbox whose metadata changed.
+    ///
+    /// Only a paused sandbox has a record to rewrite: a running sandbox is not
+    /// restored after a restart, so it has nothing durable to update and this
+    /// is a no-op for it. The write uses the persister's configured
+    /// durability, exactly like [`Self::persist_paused`].
+    ///
+    /// Default is a no-op.
+    async fn update_metadata(&self, _metadata: &SandboxMetadata) -> PersistenceResult<()> {
+        Ok(())
+    }
+
     /// Mark a paused sandbox as resuming.
     async fn mark_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
 

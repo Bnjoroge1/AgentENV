@@ -160,6 +160,12 @@ pub struct SandboxesSandboxIdGetPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdMetadataPatchPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdMetricsGetPathParams {
     pub sandbox_id: String,
 }
@@ -3179,6 +3185,7 @@ pub struct ListedSandbox {
     #[validate(range(min = 0u32))]
     pub disk_size_mb: u32,
 
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3993,6 +4000,7 @@ pub struct NewColdSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<models::SandboxNetworkConfig>,
 
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4588,6 +4596,7 @@ pub struct NewSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<models::SandboxNetworkConfig>,
 
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4955,6 +4964,7 @@ pub struct NewSandboxV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<models::SandboxNetworkConfig>,
 
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7239,6 +7249,7 @@ pub struct SandboxDetail {
     #[validate(range(min = 0u32))]
     pub disk_size_mb: u32,
 
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8409,6 +8420,136 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxLogsV
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into SandboxLogsV2Response - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Metadata keys to set on a sandbox. The keys are merged into the sandbox's existing metadata; keys that are not listed keep their current values and none are removed. The merged map must satisfy the SandboxMetadata limits (64 entries, 128-byte keys, 1024-byte values) or the request is rejected with 400.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxMetadataUpdate {
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
+    #[serde(rename = "metadata")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    pub metadata: std::collections::HashMap<String, String>,
+}
+
+impl SandboxMetadataUpdate {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(metadata: std::collections::HashMap<String, String>) -> SandboxMetadataUpdate {
+        SandboxMetadataUpdate { metadata }
+    }
+}
+
+/// Converts the SandboxMetadataUpdate value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxMetadataUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping metadata in query parameter serialization
+
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxMetadataUpdate value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxMetadataUpdate {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub metadata: Vec<std::collections::HashMap<String, String>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxMetadataUpdate".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "metadata" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxMetadataUpdate".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing SandboxMetadataUpdate".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxMetadataUpdate {
+            metadata: intermediate_rep
+                .metadata
+                .into_iter()
+                .next()
+                .ok_or_else(|| "metadata missing in SandboxMetadataUpdate".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxMetadataUpdate> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxMetadataUpdate>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxMetadataUpdate>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxMetadataUpdate - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxMetadataUpdate> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxMetadataUpdate as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxMetadataUpdate - {err}"#
                     )),
                 }
             }

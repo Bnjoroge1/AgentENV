@@ -150,6 +150,10 @@ pub struct Orchestrator<
     image_refs: Arc<dyn RuntimeImageRefs>,
     access_tokens: SandboxAccessTokenGenerator,
     volume_manager: Option<Arc<VolumeManager>>,
+    /// Serializes metadata merges, so a merge's in-memory update and its
+    /// persisted write happen in the same order as the merges themselves. Without
+    /// it an earlier merge could overwrite a later one on disk.
+    metadata_merge: Mutex<()>,
 }
 
 impl Orchestrator<InMemoryMetadataStore, FirecrackerSandboxFactory, DisabledSandboxPersister> {
@@ -279,6 +283,7 @@ where
             image_refs,
             access_tokens,
             volume_manager,
+            metadata_merge: Mutex::new(()),
         });
 
         Self::start_metrics_task(&orchestrator);
@@ -2503,6 +2508,88 @@ where
         Ok(())
     }
 
+    /// Merge user metadata into a sandbox, setting or overwriting the given
+    /// keys.
+    ///
+    /// No key is ever removed, so the same request applied twice leaves the
+    /// sandbox with the same metadata. The in-memory store is updated first so
+    /// listings reflect the change immediately. A sandbox with a persisted
+    /// record (that is, a paused one) then has that record rewritten with the
+    /// persister's configured durability; if the write fails the in-memory
+    /// change is rolled back, so a caller that sees an error never observes the
+    /// update.
+    ///
+    /// Sandboxes in a transitional state are rejected with a conflict instead
+    /// of being merged: pause, snapshot, fork, resume and delete all rewrite or
+    /// remove the same record, and an update racing them would be lost.
+    pub async fn merge_sandbox_metadata(
+        &self,
+        sandbox_id: SandboxId,
+        metadata: &HashMap<String, String>,
+    ) -> Result<SandboxMetadata> {
+        let _merge = self.metadata_merge.lock().await;
+        // `update_if_state` cannot fail the closure, so a rejected merge leaves
+        // the stored metadata untouched and records why.
+        let mut rejected = None;
+        let update = self
+            .store
+            .update_if_state(&sandbox_id, METADATA_UPDATABLE_STATES, |stored| {
+                let mut merged = stored.user_metadata.clone().unwrap_or_default();
+                merged.extend(
+                    metadata
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+                match validate_user_metadata(&merged) {
+                    Ok(()) => stored.user_metadata = Some(merged),
+                    Err(reason) => rejected = Some(reason),
+                }
+            })
+            .await
+            .map_err(|error| metadata_store_error(sandbox_id, error))?;
+
+        if let Some(reason) = rejected {
+            return Err(OrchestratorError::InvalidMetadata { sandbox_id, reason });
+        }
+
+        if let Err(source) = self.persister.update_metadata(&update.current).await {
+            self.rollback_metadata_merge(&sandbox_id, &update).await;
+            return Err(OrchestratorError::SandboxOperationFailed {
+                sandbox_id,
+                operation: SandboxOperation::UpdateMetadata,
+                source: source.into(),
+            });
+        }
+
+        Ok(update.current)
+    }
+
+    /// Reverts an in-memory metadata merge whose persisted write failed.
+    ///
+    /// Only `user_metadata` is restored, and only when it still holds what this
+    /// call wrote: a concurrent request may have merged further keys, and the
+    /// sandbox may have left the updatable states. Both are logged instead of
+    /// surfaced because the caller is already receiving the persistence error.
+    async fn rollback_metadata_merge(&self, sandbox_id: &SandboxId, update: &MetadataUpdateResult) {
+        let previous = update.previous.user_metadata.clone();
+        let applied = update.current.user_metadata.clone();
+        let rollback = self
+            .store
+            .update_if_state(sandbox_id, METADATA_UPDATABLE_STATES, |stored| {
+                if stored.user_metadata == applied {
+                    stored.user_metadata = previous;
+                }
+            })
+            .await;
+        if let Err(error) = rollback {
+            warn!(
+                sandbox_id = %sandbox_id,
+                %error,
+                "failed to roll back a metadata merge after a persistence failure"
+            );
+        }
+    }
+
     /// Patch the custom extension params of a running sandbox.
     ///
     /// The patch document is passed through verbatim to the custom
@@ -3756,6 +3843,61 @@ fn create_conflict(sandbox_id: SandboxId, detail: String) -> OrchestratorError {
         sandbox_id,
         operation: SandboxOperation::Start,
         detail,
+    }
+}
+
+/// States in which a sandbox's user metadata may be merged.
+///
+/// Every other state is transitional: the sandbox is being installed, its
+/// record is being rewritten by pause, snapshot, fork or resume, or it is being
+/// deleted. A merge racing those writes would be lost or would resurrect a
+/// sandbox that is going away, so callers are rejected with a conflict.
+const METADATA_UPDATABLE_STATES: &[SandboxState] = &[SandboxState::Running, SandboxState::Paused];
+
+/// Upper bounds on the user metadata of one sandbox.
+const MAX_USER_METADATA_ENTRIES: usize = 64;
+const MAX_USER_METADATA_KEY_BYTES: usize = 128;
+const MAX_USER_METADATA_VALUE_BYTES: usize = 1024;
+
+pub(crate) fn validate_user_metadata(
+    metadata: &HashMap<String, String>,
+) -> std::result::Result<(), String> {
+    if metadata.len() > MAX_USER_METADATA_ENTRIES {
+        return Err(format!(
+            "metadata has {} entries, the limit is {MAX_USER_METADATA_ENTRIES}",
+            metadata.len()
+        ));
+    }
+    for (key, value) in metadata {
+        if key.len() > MAX_USER_METADATA_KEY_BYTES {
+            return Err(format!(
+                "metadata key is {} bytes, the limit is {MAX_USER_METADATA_KEY_BYTES}",
+                key.len()
+            ));
+        }
+        if value.len() > MAX_USER_METADATA_VALUE_BYTES {
+            return Err(format!(
+                "metadata value for key '{key}' is {} bytes, the limit is {MAX_USER_METADATA_VALUE_BYTES}",
+                value.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Maps a store rejection of a metadata merge. A sandbox that left the
+/// updatable states is a conflict the caller can retry later; everything else
+/// keeps its existing mapping.
+fn metadata_store_error(sandbox_id: SandboxId, error: StoreError) -> OrchestratorError {
+    match error {
+        StoreError::StateConflict { actual_state, .. } => {
+            OrchestratorError::SandboxOperationConflict {
+                sandbox_id,
+                operation: SandboxOperation::UpdateMetadata,
+                detail: format!("sandbox is {actual_state:?}"),
+            }
+        }
+        other => other.into(),
     }
 }
 

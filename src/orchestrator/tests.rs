@@ -129,6 +129,7 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         image_refs: test_runtime_image_refs(),
         access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
         volume_manager: None,
+        metadata_merge: Mutex::new(()),
     })
 }
 
@@ -2175,6 +2176,372 @@ async fn pause_persistence_failure_rolls_back_to_running() -> Result<()> {
         created.resources.memory_mib,
     )
     .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_sets_overwrites_and_is_idempotent() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "pool")]))
+        .await?;
+    persister.clear_calls();
+    let patch: HashMap<String, String> = HashMap::from([
+        ("owner".to_string(), "preloop".to_string()),
+        // Overwrites the value set at create time.
+        ("team".to_string(), "claimed".to_string()),
+    ]);
+
+    let merged = orchestrator
+        .merge_sandbox_metadata(created.id, &patch)
+        .await?;
+
+    let expected = HashMap::from([
+        ("owner".to_string(), "preloop".to_string()),
+        ("team".to_string(), "claimed".to_string()),
+    ]);
+    assert_eq!(merged.user_metadata, Some(expected.clone()));
+    assert_eq!(persister.calls(), vec![RecordingCall::UpdateMetadata]);
+
+    // Replaying the same body changes nothing.
+    let repeated = orchestrator
+        .merge_sandbox_metadata(created.id, &patch)
+        .await?;
+    assert_eq!(repeated.user_metadata, Some(expected.clone()));
+
+    let stored = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should remain after a metadata merge");
+    assert_eq!(stored.user_metadata, Some(expected.clone()));
+
+    // The listing filter sees the merged keys immediately.
+    let filtered = orchestrator
+        .list_sandboxes_filtered(SandboxListFilter {
+            user_metadata: Some(HashMap::from([(
+                "owner".to_string(),
+                "preloop".to_string(),
+            )])),
+            ..SandboxListFilter::matches_all()
+        })
+        .await?;
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, created.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_on_a_paused_sandbox_survives_a_restart() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+
+    // Scoped so the first orchestrator, and the RocksDB handle its persister
+    // holds, are dropped before the "restarted" process opens the same records.
+    let sandbox_id = {
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        let created = orchestrator
+            .create_sandbox(create_request(Some(60), &[("team", "pool")]))
+            .await?;
+        orchestrator.pause_sandbox(created.id).await?;
+        orchestrator
+            .merge_sandbox_metadata(
+                created.id,
+                &HashMap::from([("owner".to_string(), "preloop".to_string())]),
+            )
+            .await?;
+        created.id
+    };
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let restored = restarted
+        .get_sandbox(&sandbox_id)
+        .await?
+        .expect("paused sandbox should be restored after a restart");
+    assert_eq!(restored.state, SandboxState::Paused);
+    let metadata = restored.user_metadata.expect("restored metadata");
+    assert_eq!(metadata.get("owner").map(String::as_str), Some("preloop"));
+    assert_eq!(metadata.get("team").map(String::as_str), Some("pool"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_rolls_back_when_persistence_fails() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "pool")]))
+        .await?;
+    persister.clear_calls();
+    persister.fail_next(RecordingCall::UpdateMetadata);
+
+    let error = orchestrator
+        .merge_sandbox_metadata(
+            created.id,
+            &HashMap::from([("owner".to_string(), "preloop".to_string())]),
+        )
+        .await
+        .expect_err("a metadata merge must fail when it cannot be persisted");
+
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationFailed {
+            operation: SandboxOperation::UpdateMetadata,
+            ..
+        }
+    ));
+    assert_eq!(persister.calls(), vec![RecordingCall::UpdateMetadata]);
+    let stored = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should remain after a failed metadata merge");
+    assert_eq!(
+        stored.user_metadata,
+        Some(HashMap::from([("team".to_string(), "pool".to_string())])),
+        "the in-memory merge should be rolled back"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_rejects_unknown_and_transitional_sandboxes() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    persister.clear_calls();
+    let patch = HashMap::from([("owner".to_string(), "preloop".to_string())]);
+
+    let missing = SandboxId::new();
+    let error = orchestrator
+        .merge_sandbox_metadata(missing, &patch)
+        .await
+        .expect_err("an unknown sandbox cannot take metadata");
+    assert!(matches!(error, OrchestratorError::SandboxNotFound(id) if id == missing));
+
+    for state in [
+        SandboxState::Creating,
+        SandboxState::Resuming,
+        SandboxState::Killing,
+    ] {
+        orchestrator
+            .store
+            .update_state_if_state(&created.id, state, &[SandboxState::Running])
+            .await?;
+        let error = orchestrator
+            .merge_sandbox_metadata(created.id, &patch)
+            .await
+            .expect_err("a transitional sandbox cannot take metadata");
+        assert!(
+            matches!(error, OrchestratorError::SandboxOperationConflict { .. }),
+            "unexpected error for {state:?}: {error}"
+        );
+        orchestrator
+            .store
+            .update_state_if_state(&created.id, SandboxState::Running, &[state])
+            .await?;
+    }
+
+    assert!(persister.calls().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_enforces_the_metadata_limits() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    // Boundary values are accepted: a 128-byte key with a 1024-byte value.
+    let long_key = "k".repeat(128);
+    orchestrator
+        .merge_sandbox_metadata(created.id, &HashMap::from([(long_key, "v".repeat(1024))]))
+        .await?;
+
+    for (patch, expected) in [
+        (
+            HashMap::from([("k".repeat(129), "value".to_string())]),
+            "metadata key is 129 bytes",
+        ),
+        (
+            HashMap::from([("key".to_string(), "v".repeat(1025))]),
+            "metadata value for key 'key' is 1025 bytes",
+        ),
+    ] {
+        let error = orchestrator
+            .merge_sandbox_metadata(created.id, &patch)
+            .await
+            .expect_err("an over-limit metadata merge must be rejected");
+        assert!(
+            matches!(error, OrchestratorError::InvalidMetadata { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    // The 64th entry fits, the 65th does not.
+    let fills_the_limit: HashMap<String, String> = (0..63)
+        .map(|index| (format!("key-{index}"), "value".to_string()))
+        .collect();
+    orchestrator
+        .merge_sandbox_metadata(created.id, &fills_the_limit)
+        .await?;
+    let stored = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should remain");
+    assert_eq!(
+        stored.user_metadata.map(|metadata| metadata.len()),
+        Some(64)
+    );
+
+    let error = orchestrator
+        .merge_sandbox_metadata(
+            created.id,
+            &HashMap::from([("overflow".to_string(), "value".to_string())]),
+        )
+        .await
+        .expect_err("a metadata merge past the entry limit must be rejected");
+    assert!(matches!(error, OrchestratorError::InvalidMetadata { .. }));
+    assert!(error.to_string().contains("65 entries"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_concurrent_merges_all_survive_a_restart() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+
+    let sandbox_id = {
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        let created = orchestrator
+            .create_sandbox(create_request(Some(60), &[("team", "pool")]))
+            .await?;
+        orchestrator.pause_sandbox(created.id).await?;
+
+        // Each merge writes the record after updating memory. Serialized, the
+        // last write holds every key; unserialized, an earlier write could land
+        // last and drop keys from disk while memory still has them.
+        let merges = (0..8).map(|index| {
+            let patch = HashMap::from([(format!("key-{index}"), format!("value-{index}"))]);
+            let orchestrator = &orchestrator;
+            async move {
+                orchestrator
+                    .merge_sandbox_metadata(created.id, &patch)
+                    .await
+            }
+        });
+        for merged in futures::future::join_all(merges).await {
+            merged?;
+        }
+        let in_memory = orchestrator
+            .get_sandbox(&created.id)
+            .await?
+            .and_then(|metadata| metadata.user_metadata)
+            .expect("metadata should be present after merges");
+        assert_eq!(in_memory.len(), 9);
+        created.id
+    };
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let restored = restarted
+        .get_sandbox(&sandbox_id)
+        .await?
+        .and_then(|metadata| metadata.user_metadata)
+        .expect("metadata should survive the restart");
+    for index in 0..8 {
+        assert_eq!(
+            restored.get(&format!("key-{index}")),
+            Some(&format!("value-{index}"))
+        );
+    }
+    assert_eq!(restored.get("team").map(String::as_str), Some("pool"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_on_a_running_sandbox_is_persisted_by_a_shutdown_pause() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+
+    let sandbox_id = {
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        let created = orchestrator
+            .create_sandbox(create_request(Some(60), &[("team", "pool")]))
+            .await?;
+        orchestrator
+            .merge_sandbox_metadata(
+                created.id,
+                &HashMap::from([("owner".to_string(), "preloop".to_string())]),
+            )
+            .await?;
+        // A running sandbox has no persisted record of its own. Shutdown pauses
+        // it, and that pause persists the merged metadata.
+        orchestrator.shutdown().await?;
+        created.id
+    };
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let restored = restarted
+        .get_sandbox(&sandbox_id)
+        .await?
+        .expect("the shut-down sandbox should be restored as paused");
+    assert_eq!(restored.state, SandboxState::Paused);
+    let metadata = restored.user_metadata.expect("restored metadata");
+    assert_eq!(metadata.get("owner").map(String::as_str), Some("preloop"));
     Ok(())
 }
 

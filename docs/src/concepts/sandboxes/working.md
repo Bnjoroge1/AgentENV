@@ -218,3 +218,43 @@ aenv delete <sandbox-id>  # alias: aenv rm
 
 Deletion is permanent, but snapshots
 previously created from the sandbox are unaffected.
+
+## Update Sandbox Metadata
+
+A sandbox accepts `metadata` when it is created. To add or overwrite keys
+afterwards, for example to attribute a pool member to the tenant that claimed
+it, send a `PATCH` to the control-plane API:
+
+```bash
+curl -X PATCH http://127.0.0.1:8000/sandboxes/<sandbox-id>/metadata \
+  -H 'X-API-Key: test-key' \
+  -H 'Content-Type: application/json' \
+  -d '{"metadata": {"owner": "preloop", "pool": "batch-7"}}'
+```
+
+The body merges. The listed keys are set or overwritten, every other key keeps
+its value, and no key is ever removed. Replaying the same body leaves the
+sandbox unchanged. Listings and the `?metadata=key=value` filter reflect the
+new values immediately.
+
+Durability depends on the sandbox state. For a paused sandbox, the merged
+metadata is written to its persisted record and synced before the `204`
+returns, so it survives a server restart. A running sandbox has no persisted
+record until it pauses. Its merged metadata is persisted by that pause,
+including the pause that server shutdown performs for running sandboxes, so it
+survives a graceful restart. A running sandbox that is lost in a crash was not
+restored in any case.
+
+The sandbox must be running or paused. A sandbox that is creating, resuming,
+pausing, snapshotting, forking, or being deleted answers `409`; retry once it
+settles. An unknown sandbox answers `404`. If the record cannot be written the
+merge is rolled back and the request answers `500`.
+
+The metadata map is limited to 64 entries, with keys of at most 128 bytes and
+values of at most 1024 bytes. A create request that exceeds any of them answers
+`400`, as does a merge whose result would. Sandboxes created before the limits
+were enforced may already hold larger metadata, and metadata cannot be removed,
+so such a sandbox answers `400` to every merge.
+
+This route requires the normal control-plane API key and is never proxied to
+the sandbox.
