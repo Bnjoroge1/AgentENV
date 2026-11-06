@@ -3459,7 +3459,7 @@ enum CreateSourceFingerprint<'a> {
     Image {
         image_ref: &'a str,
         overlaybd_config_path: &'a std::path::Path,
-        context: ContextFingerprint<'a>,
+        context: Box<ContextFingerprint<'a>>,
         resources: &'a SandboxResources,
         extra_drives: &'a [crate::sandbox::ExtraDrive],
         extra_boot_args: Option<&'a str>,
@@ -3523,11 +3523,11 @@ fn create_request_fingerprint(request: &CreateSandboxRequest) -> Result<String> 
         } => CreateSourceFingerprint::Image {
             image_ref: image_ref.as_str(),
             overlaybd_config_path: overlaybd_config_path.as_path(),
-            context: context_fingerprint(context),
+            context: Box::new(context_fingerprint(context)),
             resources: &source_resources,
             extra_drives: extra_drives.as_slice(),
             extra_boot_args: extra_boot_args.as_deref(),
-            image_configs: &**image_configs,
+            image_configs,
         },
     };
     let fingerprint = CreateRequestFingerprint {

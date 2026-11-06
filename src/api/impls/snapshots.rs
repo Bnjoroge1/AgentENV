@@ -34,7 +34,9 @@ fn snapshot_info_from_record(
         vec![]
     };
     let source_sandbox_id = match record.source {
-        SnapshotSource::Sandbox { source_sandbox_id } => Some(source_sandbox_id),
+        SnapshotSource::Sandbox {
+            source_sandbox_id, ..
+        } => Some(source_sandbox_id),
         SnapshotSource::Template { .. } => None,
     };
     models::SnapshotInfo {
@@ -251,6 +253,7 @@ mod tests {
         let mut record = SnapshotRecord::mock_ready(CommittedSnapshot::mock());
         record.source = SnapshotSource::Sandbox {
             source_sandbox_id: "sandbox-123".to_string(),
+            source_sandbox_metadata: None,
         };
 
         let info = snapshot_info_from_record(record, Some("oss:bucket/prefix".to_string()));
