@@ -37,8 +37,8 @@ use super::persistence::{
 use super::proxy::{ProxyLookupResult, ProxyRoute, ProxyRouteTable, ProxyTarget};
 use super::store::*;
 use super::types::{
-    CreateSandboxRequest, SandboxForkChildSpec, SandboxLaunchSource, SandboxLifecycleEvent,
-    SandboxLifecycleEventType, SandboxState, SnapshotCaptureResult,
+    CreateSandboxRequest, ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource,
+    SandboxLifecycleEvent, SandboxLifecycleEventType, SandboxState, SnapshotCaptureResult,
 };
 use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
 
@@ -1981,23 +1981,43 @@ where
         sandbox_id: SandboxId,
         timeout: NewTimeout,
     ) -> Result<SandboxMetadata> {
+        self.resume_sandbox_with_volumes(sandbox_id, timeout, None)
+            .await
+    }
+
+    /// Resumes a paused sandbox, attaching volume mounts for this launch.
+    ///
+    /// `volumes` must be prepared by the caller: the drives are resolved and
+    /// reserved before this call and are released by the caller when this
+    /// method fails. A request whose mounts already match the sandbox's
+    /// recorded mounts only needs the mount map (a paused sandbox with volumes
+    /// rebinds the drives captured in its snapshot).
+    pub async fn resume_sandbox_with_volumes(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        timeout: NewTimeout,
+        volumes: Option<ResumeVolumeMounts>,
+    ) -> Result<SandboxMetadata> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("resume", sandbox_id, async move {
-            this.resume_sandbox_inner(sandbox_id, timeout).await
+            this.resume_sandbox_inner(sandbox_id, timeout, volumes)
+                .await
         })
         .await
     }
 
     #[tracing::instrument(
         name = "resume_sandbox",
-        skip(self),
+        skip(self, volumes),
         fields(sandbox_id = %sandbox_id, timeout = ?timeout)
     )]
     async fn resume_sandbox_inner(
         self: Arc<Self>,
         sandbox_id: SandboxId,
         timeout: NewTimeout,
+        volumes: Option<ResumeVolumeMounts>,
     ) -> Result<SandboxMetadata> {
+        let resume_started = std::time::Instant::now();
         self.ensure_accepting_lifecycle_operations()?;
 
         info!("resuming sandbox");
@@ -2021,12 +2041,18 @@ where
             }
             SandboxState::Running => {
                 // Already running — just update the timeout if requested and return.
-                return self.maybe_update_running_timeout(sandbox_id, timeout).await;
+                return self
+                    .maybe_update_resumed_running_timeout(sandbox_id, timeout, volumes.as_ref())
+                    .await;
             }
             SandboxState::Paused => {}
             state => {
                 return Err(OrchestratorError::InvalidSandboxState { sandbox_id, state });
             }
+        }
+
+        if let Some(volumes) = volumes.as_ref() {
+            self.validate_resume_volume_mounts(&metadata, volumes)?;
         }
 
         let node_mode = ConfigManager::global_config().virtualization_mode;
@@ -2048,12 +2074,18 @@ where
                 return match actual_state {
                     SandboxState::Running => {
                         // Another task already completed the resume.
-                        self.maybe_update_running_timeout(sandbox_id, timeout).await
+                        self.maybe_update_resumed_running_timeout(
+                            sandbox_id,
+                            timeout,
+                            volumes.as_ref(),
+                        )
+                        .await
                     }
                     SandboxState::Resuming => {
                         // A second concurrent resume snuck in between our state
                         // read and CAS.  Wait for it and return the outcome.
-                        self.join_concurrent_resume(sandbox_id, timeout).await
+                        self.join_concurrent_resume(sandbox_id, timeout, volumes.as_ref())
+                            .await
                     }
                     SandboxState::Killing => {
                         info!("sandbox is being deleted while resuming");
@@ -2096,18 +2128,125 @@ where
                 metadata
                     .secure
                     .then(|| self.access_tokens.generate(metadata.id)),
+                volumes,
             ))
             .await;
-        if let Ok(metadata) = resumed.as_ref() {
-            self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
-                .await;
-            self.publish_sandbox_event(
-                SandboxLifecycleEventType::Resume,
-                metadata.id,
-                metadata.resources,
-            );
+        let total_resume_ms = resume_started.elapsed().as_millis() as u64;
+        match resumed.as_ref() {
+            Ok(metadata) => {
+                info!(
+                    sandbox_id = %sandbox_id,
+                    total_resume_ms,
+                    volume_mount_count = metadata.volume_mounts.len(),
+                    "sandbox resumed"
+                );
+                self.release_image_refs(RuntimeImageOwner::PausedSandbox(sandbox_id))
+                    .await;
+                self.publish_sandbox_event(
+                    SandboxLifecycleEventType::Resume,
+                    metadata.id,
+                    metadata.resources,
+                );
+            }
+            Err(error) => {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    total_resume_ms,
+                    error = %error,
+                    "sandbox resume failed"
+                );
+            }
         }
         resumed
+    }
+
+    /// Rejects resume volume mounts that cannot be attached to this paused sandbox.
+    fn validate_resume_volume_mounts(
+        &self,
+        metadata: &SandboxMetadata,
+        volumes: &ResumeVolumeMounts,
+    ) -> Result<()> {
+        let sandbox_id = metadata.id;
+        if volumes.mounts.is_empty() {
+            return Err(OrchestratorError::InvalidVolumeMounts {
+                sandbox_id,
+                reason: "volumeMounts must not be empty when present".to_string(),
+            });
+        }
+        let paused_state = metadata
+            .paused_state
+            .as_ref()
+            .ok_or_else(|| OrchestratorError::InternalError("missing paused state".to_string()))?;
+        if metadata.volume_mounts == volumes.mounts {
+            // Mounts were already attached when the sandbox paused; the drives
+            // in the paused state are reused, so no new drives may be supplied.
+            if !volumes.drives.is_empty() {
+                return Err(OrchestratorError::InvalidVolumeMounts {
+                    sandbox_id,
+                    reason:
+                        "volume drives must not be supplied for mounts already captured in the paused state"
+                            .to_string(),
+                });
+            }
+            return Ok(());
+        }
+        if !metadata.volume_mounts.is_empty() {
+            return Err(OrchestratorError::VolumeMountConflict {
+                sandbox_id,
+                reason: format!(
+                    "sandbox is paused with volume mounts {:?} that must be repeated exactly or omitted",
+                    metadata.volume_mounts
+                ),
+            });
+        }
+        if volumes.drives.len() != volumes.mounts.len() {
+            return Err(OrchestratorError::InvalidVolumeMounts {
+                sandbox_id,
+                reason: format!(
+                    "received {} prepared drives for {} volume mounts",
+                    volumes.drives.len(),
+                    volumes.mounts.len()
+                ),
+            });
+        }
+        let available = paused_state.available_volume_drive_slots();
+        if volumes.drives.len() > available {
+            return Err(OrchestratorError::InvalidVolumeMounts {
+                sandbox_id,
+                reason: format!(
+                    "paused sandbox has {available} reserved volume drive slots but {} volumes were requested",
+                    volumes.drives.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Confirms requested mounts match the running sandbox exactly, then
+    /// applies the timeout.
+    async fn maybe_update_resumed_running_timeout(
+        &self,
+        sandbox_id: SandboxId,
+        timeout: NewTimeout,
+        volumes: Option<&ResumeVolumeMounts>,
+    ) -> Result<SandboxMetadata> {
+        if let Some(volumes) = volumes {
+            let metadata = self
+                .store
+                .get(&sandbox_id)
+                .await?
+                .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+            if metadata.volume_mounts != volumes.mounts {
+                return Err(OrchestratorError::VolumeMountConflict {
+                    sandbox_id,
+                    reason: format!(
+                        "sandbox is already running with volume mounts {:?} that do not match the request",
+                        metadata.volume_mounts
+                    ),
+                });
+            }
+        }
+        self.maybe_update_running_timeout(sandbox_id, timeout).await
     }
 
     /// Captures a snapshot of a running sandbox.
@@ -2589,13 +2728,17 @@ where
         &self,
         sandbox_id: SandboxId,
         timeout: NewTimeout,
+        volumes: Option<&ResumeVolumeMounts>,
     ) -> Result<SandboxMetadata> {
         debug!("concurrent resume in progress, waiting for completion");
         let m = self
             .wait_for_transition(sandbox_id, SandboxState::Resuming)
             .await?;
         match m.state {
-            SandboxState::Running => self.maybe_update_running_timeout(sandbox_id, timeout).await,
+            SandboxState::Running => {
+                self.maybe_update_resumed_running_timeout(sandbox_id, timeout, volumes)
+                    .await
+            }
             SandboxState::Paused => {
                 info!("concurrent resume failed; sandbox returned to paused state");
                 Err(OrchestratorError::InvalidSandboxState {
@@ -2882,6 +3025,7 @@ where
         }
 
         let launch_timeout = plan.timeout();
+        let resume_volume_mounts = plan.resume_volume_mounts().cloned();
         let final_metadata = match self
             .store
             .update_if_state(
@@ -2891,6 +3035,9 @@ where
                     metadata.resources = runtime_resources;
                     metadata.state = SandboxState::Running;
                     metadata.update_timeout(launch_timeout);
+                    if let Some(mounts) = resume_volume_mounts {
+                        metadata.volume_mounts = mounts;
+                    }
                 },
             )
             .await
@@ -2947,7 +3094,7 @@ where
             LaunchPlan::Resume(plan) => self.factory.build_from_paused_state(
                 plan.sandbox_id,
                 plan.paused_state.as_ref(),
-                plan.envd_access_token.clone(),
+                plan.launch_config(),
             ),
         };
         build_result.map_err(|source| {

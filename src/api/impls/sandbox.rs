@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::cfg::ConfigManager;
 use crate::image::ResolvedBlockImage;
 use crate::orchestrator::{
-    CreateSandboxRequest, NewTimeout, OrchestratorError, SandboxForkChildSpec, SandboxLaunchSource,
-    SandboxListFilter, SandboxMetadata, SandboxState, SandboxTimeoutAction,
+    CreateSandboxRequest, NewTimeout, OrchestratorError, ResumeVolumeMounts, SandboxForkChildSpec,
+    SandboxLaunchSource, SandboxListFilter, SandboxMetadata, SandboxState, SandboxTimeoutAction,
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::sandbox::custom_extension::HookStatusError;
@@ -34,7 +34,9 @@ use agentenv_http_server::types::Nullable;
 
 use super::attached_drives::resolve_attached_drives;
 use super::pagination::PaginationCursor;
-use super::volumes::{error_response as volume_error_response, resolve_volume_mounts};
+use super::volumes::{
+    error_response as volume_error_response, resolve_volume_mount_references, resolve_volume_mounts,
+};
 use super::ApiImpl;
 
 fn sandbox_not_found(id: impl Into<String>) -> models::Error {
@@ -339,6 +341,144 @@ async fn prepare_volume_mounts(
         volume_ids: mounts.values().cloned().collect(),
         mounts,
     })
+}
+
+/// Maps an orchestrator resume failure to the API error status the resume and
+/// connect endpoints report for it.
+fn resume_orchestrator_error(error: crate::orchestrator::OrchestratorError) -> models::Error {
+    match error {
+        OrchestratorError::SandboxNotFound(id) => {
+            ApiImpl::error(404, format!("sandbox {id} not found"))
+        }
+        OrchestratorError::InvalidTimeout { timeout, .. } => {
+            ApiImpl::error(400, format!("invalid timeout: {timeout}"))
+        }
+        OrchestratorError::InvalidSandboxState { state, .. } => {
+            ApiImpl::error(409, format!("sandbox cannot be resumed from {state} state"))
+        }
+        OrchestratorError::InvalidVolumeMounts { reason, .. } => ApiImpl::error(400, reason),
+        OrchestratorError::VolumeMountConflict { reason, .. } => ApiImpl::error(409, reason),
+        error @ OrchestratorError::SandboxOperationConflict { .. } => {
+            ApiImpl::error(409, error.to_string())
+        }
+        error => ApiImpl::internal_error(&error),
+    }
+}
+
+/// Resumes `sandbox_id`, attaching `requested` volume mounts when present.
+///
+/// The volume reservation is finalized to the sandbox on success and released
+/// on any resume failure, so callers only map the returned error status.
+async fn resume_sandbox_with_volume_mounts(
+    api: &ApiImpl,
+    sandbox_id: SandboxId,
+    timeout: NewTimeout,
+    requested: Option<HashMap<String, String>>,
+) -> Result<SandboxMetadata, models::Error> {
+    let Some(requested) = requested else {
+        return api
+            .orchestrator
+            .resume_sandbox(sandbox_id, timeout)
+            .await
+            .map_err(resume_orchestrator_error);
+    };
+
+    let resolve_started = std::time::Instant::now();
+    // Validate references and paths without reserving, so an already-running
+    // sandbox can be matched against its recorded mounts first.
+    let resolved = resolve_volume_mount_references(&api.volume_manager, &requested).await?;
+    let volume_resolve_ms = resolve_started.elapsed().as_millis() as u64;
+    tracing::info!(
+        sandbox_id = %sandbox_id,
+        volume_resolve_ms,
+        volume_mount_count = resolved.len(),
+        "resolved resume volume mounts"
+    );
+    let metadata = api
+        .orchestrator
+        .get_sandbox(&sandbox_id)
+        .await
+        .map_err(resume_orchestrator_error)?
+        .ok_or_else(|| ApiImpl::error(404, format!("sandbox {sandbox_id} not found")))?;
+
+    if metadata.state != SandboxState::Paused && metadata.state != SandboxState::Resuming {
+        // Only a paused (or concurrently resuming) sandbox can attach new
+        // volumes; let the orchestrator report the state conflict without
+        // reserving anything.
+        return api
+            .orchestrator
+            .resume_sandbox_with_volumes(
+                sandbox_id,
+                timeout,
+                Some(ResumeVolumeMounts::restored(resolved)),
+            )
+            .await
+            .map_err(resume_orchestrator_error);
+    }
+
+    if !metadata.volume_mounts.is_empty() {
+        // Mounts are already attached: the orchestrator accepts the request
+        // only when it repeats them exactly.
+        return api
+            .orchestrator
+            .resume_sandbox_with_volumes(
+                sandbox_id,
+                timeout,
+                Some(ResumeVolumeMounts::restored(resolved)),
+            )
+            .await
+            .map_err(resume_orchestrator_error);
+    }
+
+    let prepared = prepare_volume_mounts(api, Some(&requested)).await?;
+    let owner = prepared.owner.clone();
+    let volumes = ResumeVolumeMounts {
+        mounts: prepared.mounts.clone(),
+        drives: prepared.drives.clone(),
+    };
+    match api
+        .orchestrator
+        .resume_sandbox_with_volumes(sandbox_id, timeout, Some(volumes))
+        .await
+    {
+        Ok(metadata) => {
+            if let Err(error) = finish_volume_reservation(
+                &api.volume_manager,
+                owner.as_deref(),
+                Some(sandbox_id),
+                &prepared.volume_ids,
+            )
+            .await
+            {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    %error,
+                    "failed to finalize volume reservation for resumed sandbox"
+                );
+                return Err(ApiImpl::error(
+                    500,
+                    format!("failed to finalize volume reservation: {error}"),
+                ));
+            }
+            tracing::info!(
+                sandbox_id = %sandbox_id,
+                volume_resolve_ms,
+                volume_mount_count = metadata.volume_mounts.len(),
+                "resumed sandbox with volume mounts"
+            );
+            Ok(metadata)
+        }
+        Err(error) => {
+            let _ = finish_volume_reservation(
+                &api.volume_manager,
+                owner.as_deref(),
+                None,
+                &prepared.volume_ids,
+            )
+            .await;
+            Err(resume_orchestrator_error(error))
+        }
+    }
 }
 
 async fn finish_volume_reservation(
@@ -1690,6 +1830,7 @@ impl Sandboxes<()> for ApiImpl {
         };
         let body = models::ConnectSandbox {
             timeout: body.as_ref().and_then(|body| body.timeout).unwrap_or(300),
+            volume_mounts: None,
         };
         Ok(
             match self
@@ -1749,92 +1890,133 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
-        match metadata.state {
-            SandboxState::Creating
-            | SandboxState::Resuming
-            | SandboxState::Running
-            | SandboxState::Snapshotting
-            | SandboxState::Forking => {
-                match self
-                    .orchestrator
-                    .keep_alive_for(sandbox_id, duration_from_secs(Some(body.timeout)), false)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(OrchestratorError::SandboxNotFound(id)) => {
-                        return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
-                            sandbox_not_found(id),
-                        ));
-                    }
-                    Err(OrchestratorError::InvalidTimeout { timeout, .. }) => {
-                        return Ok(SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
-                            Self::error(400, format!("invalid timeout: {timeout:?}")),
-                        ));
-                    }
-                    Err(err) => {
-                        return Ok(
-                            SandboxesSandboxIdConnectPostResponse::Status500_ServerError(
-                                err.into(),
-                            ),
-                        );
-                    }
-                }
-                return Ok(
-                    SandboxesSandboxIdConnectPostResponse::Status200_TheSandboxWasAlreadyRunning(
-                        self.sandbox_model(metadata),
-                    ),
-                );
-            }
-            SandboxState::Killing => {
-                return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
-                    sandbox_not_found(sandbox_id),
+        let requested = match volume_mounts_from_model(body.volume_mounts.as_deref()) {
+            Ok(requested) => requested,
+            Err(error) => {
+                return Ok(SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
+                    error,
                 ));
             }
-            SandboxState::Pausing | SandboxState::Paused => {}
+        };
+
+        if requested.is_none() {
+            // No volume mounts requested: keep the historical connect behavior.
+            match metadata.state {
+                SandboxState::Creating
+                | SandboxState::Resuming
+                | SandboxState::Running
+                | SandboxState::Snapshotting
+                | SandboxState::Forking => {
+                    match self
+                        .orchestrator
+                        .keep_alive_for(sandbox_id, duration_from_secs(Some(body.timeout)), false)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(OrchestratorError::SandboxNotFound(id)) => {
+                            return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
+                                sandbox_not_found(id),
+                            ));
+                        }
+                        Err(OrchestratorError::InvalidTimeout { timeout, .. }) => {
+                            return Ok(
+                                SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
+                                    Self::error(400, format!("invalid timeout: {timeout:?}")),
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            return Ok(
+                                SandboxesSandboxIdConnectPostResponse::Status500_ServerError(
+                                    err.into(),
+                                ),
+                            );
+                        }
+                    }
+                    return Ok(
+                        SandboxesSandboxIdConnectPostResponse::Status200_TheSandboxWasAlreadyRunning(
+                            self.sandbox_model(metadata),
+                        ),
+                    );
+                }
+                SandboxState::Killing => {
+                    return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
+                        sandbox_not_found(sandbox_id),
+                    ));
+                }
+                SandboxState::Pausing | SandboxState::Paused => {}
+            }
+
+            // try to resume the sandbox
+            match self
+                .orchestrator
+                .resume_sandbox(
+                    sandbox_id,
+                    NewTimeout::Set(Duration::from_secs(body.timeout as u64)),
+                )
+                .await
+            {
+                Ok(resumed_metadata) => {
+                    return Ok(
+                    SandboxesSandboxIdConnectPostResponse::Status201_TheSandboxWasResumedSuccessfully(
+                        self.sandbox_model(resumed_metadata),
+                    ),
+                );
+                }
+                Err(OrchestratorError::SandboxNotFound(id)) => {
+                    return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
+                        sandbox_not_found(id),
+                    ));
+                }
+                Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
+                    return Ok(SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
+                        Self::error(
+                            400,
+                            format!("sandbox cannot be resumed from {} state", state),
+                        ),
+                    ));
+                }
+                Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
+                    return Ok(SandboxesSandboxIdConnectPostResponse::Status409_Conflict(
+                        Self::error(409, err.to_string()),
+                    ));
+                }
+                Err(err) => {
+                    return Ok(
+                        SandboxesSandboxIdConnectPostResponse::Status500_ServerError(err.into()),
+                    );
+                }
+            }
         }
 
-        // try to resume the sandbox
-        match self
-            .orchestrator
-            .resume_sandbox(
-                sandbox_id,
-                NewTimeout::Set(Duration::from_secs(body.timeout as u64)),
-            )
-            .await
+        if metadata.state == SandboxState::Killing {
+            return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
+                sandbox_not_found(sandbox_id),
+            ));
+        }
+
+        // Volume mounts were requested: validate and attach them, which also
+        // enforces exact-match semantics for an already-running sandbox.
+        match resume_sandbox_with_volume_mounts(
+            self,
+            sandbox_id,
+            NewTimeout::Set(Duration::from_secs(body.timeout as u64)),
+            requested,
+        )
+        .await
         {
             Ok(resumed_metadata) => return Ok(
                 SandboxesSandboxIdConnectPostResponse::Status201_TheSandboxWasResumedSuccessfully(
                     self.sandbox_model(resumed_metadata),
                 ),
             ),
-            Err(OrchestratorError::SandboxNotFound(id)) => {
-                return Ok(SandboxesSandboxIdConnectPostResponse::Status404_NotFound(
-                    sandbox_not_found(id),
-                ));
-            }
-            Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
-                return Ok(SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
-                    Self::error(
-                        400,
-                        format!("sandbox cannot be resumed from {} state", state),
-                    ),
-                ));
-            }
-            Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
-                return Ok(SandboxesSandboxIdConnectPostResponse::Status409_Conflict(
-                    Self::error(409, err.to_string()),
-                ));
-            }
-            Err(err) => {
-                // The custom extension rejected the start-resume hook with a 4xx.
-                if let Some(message) = hook_client_error_message(&err) {
-                    return Ok(SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(
-                        Self::error(400, message),
-                    ));
-                }
-                return Ok(
-                    SandboxesSandboxIdConnectPostResponse::Status500_ServerError(err.into()),
-                );
+            Err(error) => {
+                return Ok(match error.code {
+                    404 => SandboxesSandboxIdConnectPostResponse::Status404_NotFound(error),
+                    400 => SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(error),
+                    409 => SandboxesSandboxIdConnectPostResponse::Status409_Conflict(error),
+                    _ => SandboxesSandboxIdConnectPostResponse::Status500_ServerError(error),
+                });
             }
         }
     }
@@ -2493,13 +2675,25 @@ impl Sandboxes<()> for ApiImpl {
             ));
         };
         let timeout = duration_from_secs(body.timeout).unwrap_or(default_sandbox_timeout());
+        let requested = match volume_mounts_from_model(body.volume_mounts.as_deref()) {
+            Ok(requested) => requested,
+            Err(error) => {
+                return Ok(SandboxesSandboxIdResumePostResponse::Status400_BadRequest(
+                    error,
+                ));
+            }
+        };
 
         let timer = SandboxStageTimer::new("resume");
         match timer
             .time(
                 "resume",
-                self.orchestrator
-                    .resume_sandbox(sandbox_id, NewTimeout::Set(timeout)),
+                resume_sandbox_with_volume_mounts(
+                    self,
+                    sandbox_id,
+                    NewTimeout::Set(timeout),
+                    requested,
+                ),
             )
             .await
         {
@@ -2510,41 +2704,13 @@ impl Sandboxes<()> for ApiImpl {
                     ),
                 );
             }
-            Err(OrchestratorError::SandboxNotFound(id)) => {
-                return Ok(SandboxesSandboxIdResumePostResponse::Status404_NotFound(
-                    sandbox_not_found(id),
-                ));
-            }
-            Err(OrchestratorError::InvalidTimeout { timeout, .. }) => {
-                return Ok(SandboxesSandboxIdResumePostResponse::Status400_BadRequest(
-                    Self::error(400, format!("invalid timeout: {timeout}")),
-                ));
-            }
-            Err(OrchestratorError::InvalidSandboxState { state, .. }) => {
-                return Ok(SandboxesSandboxIdResumePostResponse::Status409_Conflict(
-                    Self::error(
-                        409,
-                        format!("sandbox cannot be resumed from {} state", state),
-                    ),
-                ));
-            }
-            Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
-                return Ok(SandboxesSandboxIdResumePostResponse::Status409_Conflict(
-                    Self::error(409, err.to_string()),
-                ));
-            }
-            Err(err) => {
-                // The custom extension rejected the start-resume hook with a
-                // 4xx; the resume API has no 400 variant, so surface it as a
-                // (still 4xx) 409.
-                if let Some(message) = hook_client_error_message(&err) {
-                    return Ok(SandboxesSandboxIdResumePostResponse::Status409_Conflict(
-                        Self::error(409, message),
-                    ));
-                }
-                return Ok(SandboxesSandboxIdResumePostResponse::Status500_ServerError(
-                    err.into(),
-                ));
+            Err(error) => {
+                return Ok(match error.code {
+                    404 => SandboxesSandboxIdResumePostResponse::Status404_NotFound(error),
+                    400 => SandboxesSandboxIdResumePostResponse::Status400_BadRequest(error),
+                    409 => SandboxesSandboxIdResumePostResponse::Status409_Conflict(error),
+                    _ => SandboxesSandboxIdResumePostResponse::Status500_ServerError(error),
+                });
             }
         }
     }
@@ -2873,6 +3039,40 @@ mod tests {
 
         assert_eq!(error.code, 400);
         assert!(error.message.contains("duplicate volume mount path"));
+    }
+
+    #[test]
+    fn resume_error_mapping_preserves_status_codes() {
+        let sandbox_id = SandboxId::new();
+        let cases = [
+            (OrchestratorError::SandboxNotFound(sandbox_id), 404),
+            (
+                OrchestratorError::InvalidSandboxState {
+                    sandbox_id,
+                    state: SandboxState::Paused,
+                },
+                409,
+            ),
+            (
+                OrchestratorError::InvalidVolumeMounts {
+                    sandbox_id,
+                    reason: "too many volumes".to_string(),
+                },
+                400,
+            ),
+            (
+                OrchestratorError::VolumeMountConflict {
+                    sandbox_id,
+                    reason: "mount set changed".to_string(),
+                },
+                409,
+            ),
+            (OrchestratorError::InternalError("boom".to_string()), 500),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(resume_orchestrator_error(error).code, expected);
+        }
     }
 
     #[test]

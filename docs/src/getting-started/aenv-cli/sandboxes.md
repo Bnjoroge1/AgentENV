@@ -47,6 +47,7 @@ aenv resume <sandbox-id>
 | Flag | Description |
 |------|-------------|
 | `--timeout <secs>` | TTL in seconds from now (default: 300). Must be longer than the sandbox's current remaining TTL. |
+| `--volume <MOUNT_PATH=VOLUME>` | Attach a persistent volume by ID or name while resuming; repeatable. Only valid for a paused sandbox that was paused without volumes (or that repeats its exact existing mounts). |
 
 ## `aenv timeout <sandbox-id> <seconds>`
 

@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use firecracker_client::models::drive::IoEngine;
 use nix::libc;
 use tempfile::TempDir;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 use uvm_ublk_daemon::CreateOverlaybdRuntimeDeviceRequest;
 
@@ -253,6 +253,15 @@ impl PausedSandboxState for FirecrackerPausedState {
         (port != 0).then_some(port)
     }
 
+    fn available_volume_drive_slots(&self) -> usize {
+        let common = &self.snapshot_config.common;
+        let occupied = common
+            .extra_drives
+            .len()
+            .saturating_sub(common.physical_extra_drive_count);
+        common.volume_drive_slots.saturating_sub(occupied)
+    }
+
     fn encode(&self) -> Result<serde_json::Value> {
         serde_json::to_value(&self.snapshot_config).context("serialize Firecracker paused state")
     }
@@ -390,16 +399,22 @@ impl SandboxBackend for FirecrackerSandbox {
         &mut self,
         artifact_root: Option<&Path>,
     ) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>> {
+        let pause_started = Instant::now();
         let pause_result = match artifact_root {
             Some(artifact_root) => FirecrackerSandbox::pause_to_dir(self, artifact_root)
                 .await
                 .map(|(snapshot_config, _)| snapshot_config),
             None => FirecrackerSandbox::pause(self).await,
         };
+        let pause_ms = pause_started.elapsed().as_millis() as u64;
         let snapshot_config = match pause_result {
             Ok(snapshot_config) => snapshot_config,
-            Err(error) => return self.recover_capture_failure("pause", error).await,
+            Err(error) => {
+                warn!(sandbox_id = %self.id, pause_ms, "sandbox pause failed");
+                return self.recover_capture_failure("pause", error).await;
+            }
         };
+        info!(sandbox_id = %self.id, pause_ms, "sandbox paused");
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
     }
 
@@ -877,11 +892,9 @@ impl FirecrackerSandbox {
     /// Call [`FirecrackerSandbox::start`] or [`FirecrackerSandbox::start_nowait`] to boot it.
     #[tracing::instrument(skip(snapshot))]
     pub fn from_snapshot_config(snapshot: &FirecrackerSnapshotConfig) -> Result<Self> {
-        Self::from_snapshot_config_with_override(
-            snapshot.clone(),
-            SandboxId::new(),
-            snapshot.common.envd_access_token.clone(),
-        )
+        let mut launch_config = SandboxLaunchConfig::new(SandboxId::new(), String::new());
+        launch_config.envd_access_token = snapshot.common.envd_access_token.clone();
+        Self::from_paused_state(snapshot.clone(), &launch_config)
     }
 
     /// The dedicated pack-recording memory device's id, when this sandbox was
@@ -893,10 +906,14 @@ impl FirecrackerSandbox {
             .map(|device| device.dev_id())
     }
 
-    pub(crate) fn from_snapshot_config_with_override(
+    /// Create a sandbox handle that resumes from paused state plus launch-time
+    /// additions such as volume drives requested for this resume.
+    ///
+    /// This only prepares the sandbox object and its per-instance workspace.
+    /// Call [`FirecrackerSandbox::start`] or [`FirecrackerSandbox::start_nowait`] to boot it.
+    pub(crate) fn from_paused_state(
         mut snapshot: FirecrackerSnapshotConfig,
-        id: SandboxId,
-        envd_access_token: Option<EnvdAccessToken>,
+        launch_config: &SandboxLaunchConfig,
     ) -> Result<Self> {
         if snapshot.common.volume_drive_slots == 0 {
             // Legacy snapshots contain every configured extra drive directly.
@@ -908,22 +925,50 @@ impl FirecrackerSandbox {
             snapshot.common.physical_extra_drive_count,
             snapshot.common.extra_drives.len()
         );
+        // Volume drives captured in the paused state keep their reserved slots;
+        // drives supplied for this resume use the free slots that follow them.
+        let captured_volume_drives =
+            snapshot.common.extra_drives.len() - snapshot.common.physical_extra_drive_count;
+        let launch_drive_count = launch_config.extra_drives.len();
         anyhow::ensure!(
-            snapshot.common.extra_drives.len() - snapshot.common.physical_extra_drive_count
-                <= snapshot.common.volume_drive_slots,
-            "snapshot has {} launch-time volume drives but only {} reserved drive slots",
-            snapshot.common.extra_drives.len() - snapshot.common.physical_extra_drive_count,
+            captured_volume_drives + launch_drive_count <= snapshot.common.volume_drive_slots,
+            "snapshot has {} captured and {} launch-time volume drives but only {} reserved drive slots",
+            captured_volume_drives,
+            launch_drive_count,
             snapshot.common.volume_drive_slots
         );
+        // Drives below `captured_extra_drives` already hold reserved slots in
+        // the paused state (they are bound before `snapshot/load`); the rest
+        // need a placeholder, a post-load patch, and a guest-side mount.
+        let captured_extra_drives = captured_volume_drives + launch_config.captured_extra_drives;
+        let initial_guest_drive_mounts = {
+            let first_slot_index = snapshot
+                .common
+                .physical_extra_drive_count
+                .saturating_add(captured_extra_drives);
+            launch_config
+                .extra_drives
+                .iter()
+                .skip(launch_config.captured_extra_drives)
+                .cloned()
+                .enumerate()
+                .map(|(index, drive)| (first_slot_index + index, drive))
+                .collect::<Vec<_>>()
+        };
         // Runtime identity and auth override their values in the source snapshot.
-        snapshot.common.envd_access_token = envd_access_token;
+        snapshot.common.envd_access_token = launch_config.envd_access_token.clone();
+        snapshot
+            .common
+            .extra_drives
+            .extend(launch_config.extra_drives.clone());
         let FirecrackerCommonConfig {
             mmds_metadata,
             envd_access_token,
             ..
         } = &mut snapshot.common;
-        let metadata = mmds_metadata.get_or_insert_with(|| MmdsMetadata::new(id, "unknown"));
-        metadata.sandbox_id = id.to_string();
+        let metadata = mmds_metadata
+            .get_or_insert_with(|| MmdsMetadata::new(launch_config.sandbox_id, "unknown"));
+        metadata.sandbox_id = launch_config.sandbox_id.to_string();
         metadata.set_access_token(envd_access_token.as_ref());
 
         debug!(
@@ -931,21 +976,30 @@ impl FirecrackerSandbox {
             mem_image_config_path = %snapshot.mem_overlaybd_config.image_config_path.display(),
             rootfs_path = ?snapshot.common.rootfs_image_config.as_ref().map(|rootfs| &rootfs.image_config_path),
             tools_drive_version = %snapshot.common.tools_drive_version,
-            "creating firecracker sandbox from snapshot config"
+            launch_volume_drives = launch_drive_count,
+            "creating firecracker sandbox from paused state"
         );
-        let mut sandbox = Self::build(id, LaunchMode::Resume(snapshot))?;
-        // A paused state captured every drive currently configured in the
-        // snapshot, so all launch-tail drives need to be bound to their
-        // reserved slots before `snapshot/load`.
-        let captured_extra_drives = {
-            let common = sandbox.launch.common();
-            common
-                .extra_drives
-                .len()
-                .saturating_sub(common.physical_extra_drive_count)
-        };
+        let mut sandbox = Self::build(launch_config.sandbox_id, LaunchMode::Resume(snapshot))?;
+        // Drives captured in the paused state already occupy their reserved
+        // slots; resume-time drives with a captured prefix are bound before
+        // snapshot load, and the rest are mounted guest-side once envd is ready.
         sandbox.captured_extra_drives = captured_extra_drives;
+        sandbox.initial_guest_drive_mounts = initial_guest_drive_mounts;
         Ok(sandbox)
+    }
+
+    /// Create a sandbox handle that resumes from a paused snapshot config.
+    ///
+    /// Compatibility wrapper for callers that only override identity and auth;
+    /// resume-time drives go through [`FirecrackerSandbox::from_paused_state`].
+    pub(crate) fn from_snapshot_config_with_override(
+        snapshot: FirecrackerSnapshotConfig,
+        id: SandboxId,
+        envd_access_token: Option<EnvdAccessToken>,
+    ) -> Result<Self> {
+        let mut launch_config = SandboxLaunchConfig::new(id, "unknown".to_string());
+        launch_config.envd_access_token = envd_access_token;
+        Self::from_paused_state(snapshot, &launch_config)
     }
 
     /// Create a sandbox handle that boots from a resolved runnable committed snapshot.
@@ -1225,6 +1279,7 @@ impl FirecrackerSandbox {
         // and init mounts fresh drives except read-only volumes. Only the
         // remaining drives need a guest-side mount.
         if !self.initial_guest_drive_mounts.is_empty() {
+            let guest_mount_started = Instant::now();
             let envd = self
                 .envd_instance
                 .clone()
@@ -1234,6 +1289,12 @@ impl FirecrackerSandbox {
                 self.initial_guest_drive_mounts.clone(),
             )
             .await?;
+            info!(
+                sandbox_id = %self.id,
+                guest_mount_ms = guest_mount_started.elapsed().as_millis() as u64,
+                volume_mount_count = self.initial_guest_drive_mounts.len(),
+                "mounted launch-time volume drives in guest"
+            );
         }
 
         Ok(())
@@ -1968,6 +2029,7 @@ impl FirecrackerSandbox {
 
     #[tracing::instrument(skip(self, config))]
     async fn start_resume(&mut self, config: FirecrackerSnapshotConfig) -> Result<()> {
+        let bind_resume_started = Instant::now();
         // NOTE: The virtio-balloon device is NOT configured here. Balloon state
         // is part of vm_state.bin and is restored automatically by Firecracker.
         // Snapshots taken before balloon support was added will simply not have
@@ -2108,7 +2170,12 @@ impl FirecrackerSandbox {
         // transition so the drive backend can report the drive as in use.
         self.activate_managed_drives().await?;
 
-        debug!("sandbox restored from snapshot config");
+        info!(
+            sandbox_id = %self.id,
+            drive_bind_resume_ms = bind_resume_started.elapsed().as_millis() as u64,
+            launch_volume_drives = self.initial_guest_drive_mounts.len(),
+            "sandbox restored from snapshot config"
+        );
         Ok(())
     }
 
@@ -3527,11 +3594,9 @@ mod tests {
             memory_startup_pack: None,
         };
 
-        let child = FirecrackerSandbox::from_snapshot_config_with_override(
-            snapshot,
-            child_id,
-            Some(child_token.clone()),
-        )?;
+        let mut launch_config = SandboxLaunchConfig::new(child_id, "snapshot".to_string());
+        launch_config.envd_access_token = Some(child_token.clone());
+        let child = FirecrackerSandbox::from_paused_state(snapshot, &launch_config)?;
         let common = child.launch.common();
         let metadata = common.mmds_metadata.as_ref().expect("child MMDS metadata");
         let expected =

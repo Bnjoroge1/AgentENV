@@ -113,7 +113,7 @@ pub fn run(args: Args) -> Result<()> {
     std::process::exit(code);
 }
 
-fn parse_volume_mounts(values: &[String]) -> Result<Option<HashMap<String, String>>> {
+pub(super) fn parse_volume_mounts(values: &[String]) -> Result<Option<HashMap<String, String>>> {
     if values.is_empty() {
         return Ok(None);
     }

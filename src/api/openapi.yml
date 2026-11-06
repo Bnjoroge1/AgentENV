@@ -857,6 +857,16 @@ components:
           minimum: 0
           default: 15
           description: Time to live for the sandbox in seconds.
+        volumeMounts:
+          type: array
+          description: >
+            Volumes to attach to the sandbox before it resumes. A paused
+            sandbox that was paused without volumes can attach volumes at
+            resume time; a paused sandbox that already has volumes must
+            repeat its exact existing mount set. Omitting this field resumes
+            the sandbox with the volumes it was paused with.
+          items:
+            $ref: "#/components/schemas/SandboxVolumeMount"
 
     NewColdSandbox:
       required:
@@ -954,6 +964,14 @@ components:
           type: integer
           format: int32
           minimum: 0
+        volumeMounts:
+          type: array
+          description: >
+            Volumes to attach when this connect resumes a paused sandbox. Same
+            semantics as ResumedSandbox.volumeMounts; ignored when the sandbox
+            is already running except for exact-match idempotency checks.
+          items:
+            $ref: "#/components/schemas/SandboxVolumeMount"
 
     ConnectSandboxV2:
       type: object

@@ -25,12 +25,21 @@ use crate::sandbox::CustomExtensionParams;
 use crate::snapshot::RunnableSnapshot;
 use crate::types::RuntimeArtifactSet;
 
-#[derive(Debug)]
-pub struct MockSnapshot;
+#[derive(Debug, Default)]
+pub struct MockSnapshot {
+    /// Reserved launch-time volume drive slots reported to the orchestrator.
+    pub available_volume_drive_slots: usize,
+}
 
 impl PausedSandboxState for MockSnapshot {
     fn encode(&self) -> Result<serde_json::Value> {
-        Ok(serde_json::json!({}))
+        Ok(serde_json::json!({
+            "available_volume_drive_slots": self.available_volume_drive_slots,
+        }))
+    }
+
+    fn available_volume_drive_slots(&self) -> usize {
+        self.available_volume_drive_slots
     }
 
     fn runtime_artifacts(&self) -> RuntimeArtifactSet {
@@ -304,6 +313,7 @@ pub struct MockBehavior {
     update_network_calls: AtomicUsize,
     /// Optional stochastic policy consulted when the scripted queue is empty.
     policy: std::sync::OnceLock<Arc<ChaosPolicy>>,
+    paused_volume_slots: AtomicUsize,
 }
 
 impl MockBehavior {
@@ -313,6 +323,15 @@ impl MockBehavior {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reserved volume drive slots reported by `pause` for the paused state.
+    pub fn set_available_volume_drive_slots(&self, slots: usize) {
+        self.paused_volume_slots.store(slots, Ordering::SeqCst);
+    }
+
+    fn available_volume_drive_slots(&self) -> usize {
+        self.paused_volume_slots.load(Ordering::SeqCst)
     }
 
     pub fn push_action(&self, operation: MockOperation, action: MockAction) {
@@ -545,7 +564,9 @@ impl SandboxBackend for MockSandboxBackend {
             }
             return Err(pause_err);
         }
-        Ok(Arc::new(MockSnapshot))
+        Ok(Arc::new(MockSnapshot {
+            available_volume_drive_slots: self.behavior.available_volume_drive_slots(),
+        }))
     }
 
     async fn resume(&mut self) -> Result<()> {
@@ -719,7 +740,7 @@ impl SandboxBackendFactory for MockBackendFactory {
         &self,
         _sandbox_id: crate::types::SandboxId,
         _state: &dyn PausedSandboxState,
-        _envd_access_token: Option<super::EnvdAccessToken>,
+        _launch_config: SandboxLaunchConfig,
     ) -> Result<Box<dyn SandboxBackend>> {
         self.behavior
             .apply_sync(MockOperation::BuildFromPausedState)?;
@@ -734,7 +755,9 @@ impl SandboxBackendFactory for MockBackendFactory {
         _artifact_root: std::path::PathBuf,
         _state: serde_json::Value,
     ) -> Result<Arc<dyn PausedSandboxState>> {
-        Ok(Arc::new(MockSnapshot))
+        Ok(Arc::new(MockSnapshot {
+            available_volume_drive_slots: self.behavior.available_volume_drive_slots(),
+        }))
     }
 }
 

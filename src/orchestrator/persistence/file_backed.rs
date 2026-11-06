@@ -593,7 +593,7 @@ mod tests {
             &self,
             _sandbox_id: SandboxId,
             _state: &dyn PausedSandboxState,
-            _envd_access_token: Option<crate::sandbox::EnvdAccessToken>,
+            _launch_config: SandboxLaunchConfig,
         ) -> Result<Box<dyn SandboxBackend>> {
             unreachable!("persister tests only decode state")
         }
@@ -609,7 +609,7 @@ mod tests {
 
     fn paused_state(root: &Path) -> Arc<dyn PausedSandboxState> {
         std::fs::create_dir_all(root).expect("create test artifact root");
-        Arc::new(MockSnapshot)
+        Arc::new(MockSnapshot::default())
     }
 
     fn test_persister(root: &Path) -> FileBackedSandboxPersister {

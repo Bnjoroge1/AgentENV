@@ -91,6 +91,13 @@ pub struct RefreshSandbox {
     pub duration: Option<u32>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ConnectSandbox {
+    pub timeout: u32,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "volumeMounts")]
+    pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
+}
+
 #[derive(Deserialize)]
 pub struct SandboxDetail {
     pub state: String,
@@ -213,10 +220,22 @@ impl Client {
     }
 
     /// `connect` resumes a paused sandbox or extends the TTL of a running one.
-    pub fn connect_sandbox(&self, id: &str, timeout: u32) -> Result<Sandbox> {
+    ///
+    /// Volume mounts are attached when the connect resumes a paused sandbox;
+    /// they are validated against the sandbox's existing mounts otherwise.
+    pub fn connect_sandbox(
+        &self,
+        id: &str,
+        timeout: u32,
+        volume_mounts: Option<HashMap<String, String>>,
+    ) -> Result<Sandbox> {
+        let body = ConnectSandbox {
+            timeout,
+            volume_mounts: volume_mounts_request(volume_mounts),
+        };
         let resp = handle_status(
             self.post(&format!("/sandboxes/{}/connect", id))
-                .send_json(json!({ "timeout": timeout })),
+                .send_json(&body),
         )?;
         Ok(resp.into_json()?)
     }
@@ -241,7 +260,11 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttachedDrive, AttachedDriveSource, NewColdSandbox, NewSandboxV2, RefreshSandbox};
+    use super::{
+        volume_mounts_request, AttachedDrive, AttachedDriveSource, ConnectSandbox, NewColdSandbox,
+        NewSandboxV2, RefreshSandbox,
+    };
+    use std::collections::HashMap;
 
     #[test]
     fn new_sandbox_serializes_template_start() {
@@ -376,6 +399,29 @@ mod tests {
             value["attachedDrives"][1]["source"]["driveID"],
             "00000000-0000-4000-8000-000000000001"
         );
+    }
+
+    #[test]
+    fn connect_sandbox_body_serializes_optional_volume_mounts() {
+        let with_mounts = ConnectSandbox {
+            timeout: 300,
+            volume_mounts: volume_mounts_request(Some(HashMap::from([(
+                "/cache".to_string(),
+                "repo-cache".to_string(),
+            )]))),
+        };
+        let value = serde_json::to_value(with_mounts).unwrap();
+        assert_eq!(value["timeout"], 300);
+        assert_eq!(value["volumeMounts"][0]["path"], "/cache");
+        assert_eq!(value["volumeMounts"][0]["name"], "repo-cache");
+
+        let without_mounts = ConnectSandbox {
+            timeout: 300,
+            volume_mounts: None,
+        };
+        let value = serde_json::to_value(without_mounts).unwrap();
+        assert_eq!(value["timeout"], 300);
+        assert!(value.get("volumeMounts").is_none());
     }
 
     #[test]

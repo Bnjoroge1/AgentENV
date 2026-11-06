@@ -1428,12 +1428,21 @@ pub struct ConnectSandbox {
     #[serde(rename = "timeout")]
     #[validate(range(min = 0u32))]
     pub timeout: u32,
+
+    /// Volumes to attach when this connect resumes a paused sandbox. Same semantics as ResumedSandbox.volumeMounts; ignored when the sandbox is already running except for exact-match idempotency checks.
+    #[serde(rename = "volumeMounts")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
 }
 
 impl ConnectSandbox {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
     pub fn new(timeout: u32) -> ConnectSandbox {
-        ConnectSandbox { timeout }
+        ConnectSandbox {
+            timeout,
+            volume_mounts: None,
+        }
     }
 }
 
@@ -1442,8 +1451,11 @@ impl ConnectSandbox {
 /// Should be implemented in a serde serializer
 impl std::fmt::Display for ConnectSandbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let params: Vec<Option<String>> =
-            vec![Some("timeout".to_string()), Some(self.timeout.to_string())];
+        let params: Vec<Option<String>> = vec![
+            Some("timeout".to_string()),
+            Some(self.timeout.to_string()),
+            // Skipping volumeMounts in query parameter serialization
+        ];
 
         write!(
             f,
@@ -1465,6 +1477,7 @@ impl std::str::FromStr for ConnectSandbox {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub timeout: Vec<u32>,
+            pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -1490,6 +1503,12 @@ impl std::str::FromStr for ConnectSandbox {
                     "timeout" => intermediate_rep.timeout.push(
                         <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    "volumeMounts" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in ConnectSandbox"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing ConnectSandbox".to_string(),
@@ -1509,6 +1528,7 @@ impl std::str::FromStr for ConnectSandbox {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "timeout missing in ConnectSandbox".to_string())?,
+            volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
 }
@@ -6548,12 +6568,21 @@ pub struct ResumedSandbox {
     #[validate(range(min = 0u32))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
+
+    /// Volumes to attach to the sandbox before it resumes. A paused sandbox that was paused without volumes can attach volumes at resume time; a paused sandbox that already has volumes must repeat its exact existing mount set. Omitting this field resumes the sandbox with the volumes it was paused with.
+    #[serde(rename = "volumeMounts")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
 }
 
 impl ResumedSandbox {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
     pub fn new() -> ResumedSandbox {
-        ResumedSandbox { timeout: Some(15) }
+        ResumedSandbox {
+            timeout: Some(15),
+            volume_mounts: None,
+        }
     }
 }
 
@@ -6566,6 +6595,7 @@ impl std::fmt::Display for ResumedSandbox {
             self.timeout
                 .as_ref()
                 .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
+            // Skipping volumeMounts in query parameter serialization
         ];
 
         write!(
@@ -6588,6 +6618,7 @@ impl std::str::FromStr for ResumedSandbox {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub timeout: Vec<u32>,
+            pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -6613,6 +6644,12 @@ impl std::str::FromStr for ResumedSandbox {
                     "timeout" => intermediate_rep.timeout.push(
                         <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    "volumeMounts" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in ResumedSandbox"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing ResumedSandbox".to_string(),
@@ -6628,6 +6665,7 @@ impl std::str::FromStr for ResumedSandbox {
         // Use the intermediate representation to return the struct
         std::result::Result::Ok(ResumedSandbox {
             timeout: intermediate_rep.timeout.into_iter().next(),
+            volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
         })
     }
 }

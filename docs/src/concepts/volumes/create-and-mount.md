@@ -114,3 +114,35 @@ aenv start ubuntu \
 
 Mount paths must be absolute guest paths other than `/`, and cannot overlap another mount.
 
+## Mount Volumes when Resuming a Sandbox
+
+Use `aenv resume <sandbox-id> --volume MOUNT_PATH=VOLUME_ID_OR_NAME` to attach
+volumes to a paused sandbox while it resumes. The option uses the same syntax
+and validation as `aenv start --volume` and can be repeated:
+
+```bash
+aenv resume <sandbox-id> --volume /cache=repo-cache
+```
+
+Resume-time mounts use the reserved Firecracker drive slots captured in the
+sandbox's snapshot; no virtio device is hotplugged. A volume that was not part
+of the paused state is bound into a free slot after the snapshot loads and
+mounted in the guest once envd is ready; volumes already captured in the paused
+state are rebound to their existing slots before the snapshot loads. Constraints:
+
+- Only paused sandboxes can attach volumes at resume. A paused sandbox that was
+  paused with volumes mounted must repeat its exact existing mount set (same
+  paths, same volume IDs); changing the mount set of a paused sandbox is
+  rejected with `409`.
+- A paused sandbox can attach at most as many volumes as it has free reserved
+  drive slots; exceeding that is rejected with `400`.
+- Resuming a running sandbox with `volumeMounts` succeeds only when the
+  requested mounts exactly match the sandbox's existing mounts (an idempotent
+  retry after a successful resume). Any other mount set is rejected with `409`.
+- Reservation failures, binding failures, snapshot-load failures, and
+  guest-mount failures release the new volume reservations and leave the
+  sandbox paused.
+
+The same rules apply to the API: `POST /sandboxes/{sandbox_id}/resume` and
+`POST /sandboxes/{sandbox_id}/connect` accept an optional
+`volumeMounts: [{name, path}]` array with `NewSandbox` semantics.

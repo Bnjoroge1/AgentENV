@@ -43,6 +43,12 @@ pub trait PausedSandboxState: Any + fmt::Debug + Send + Sync + 'static {
     fn control_plane_port(&self) -> Option<u16> {
         None
     }
+    /// Reserved launch-time volume drive slots that are still free in this
+    /// paused state. Resuming with new volume mounts requires one free slot per
+    /// mounted volume; snapshots without reserved slots report zero.
+    fn available_volume_drive_slots(&self) -> usize {
+        0
+    }
 }
 
 impl dyn PausedSandboxState {
@@ -355,11 +361,14 @@ pub trait SandboxBackendFactory: Send + Sync + 'static {
     ) -> Result<Arc<dyn PausedSandboxState>>;
 
     /// Build a sandbox backend from backend-specific paused state captured by `pause`.
+    ///
+    /// `launch_config` carries launch-time additions on top of the paused
+    /// state, such as volume drives requested for this resume.
     fn build_from_paused_state(
         &self,
         sandbox_id: crate::types::SandboxId,
         state: &dyn PausedSandboxState,
-        envd_access_token: Option<EnvdAccessToken>,
+        launch_config: SandboxLaunchConfig,
     ) -> Result<Box<dyn SandboxBackend>>;
 }
 
@@ -395,9 +404,9 @@ impl SandboxBackendFactory for Arc<dyn SandboxBackendFactory> {
         &self,
         sandbox_id: crate::types::SandboxId,
         state: &dyn PausedSandboxState,
-        envd_access_token: Option<EnvdAccessToken>,
+        launch_config: SandboxLaunchConfig,
     ) -> Result<Box<dyn SandboxBackend>> {
-        (**self).build_from_paused_state(sandbox_id, state, envd_access_token)
+        (**self).build_from_paused_state(sandbox_id, state, launch_config)
     }
 }
 

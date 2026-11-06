@@ -59,7 +59,7 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 pub(crate) async fn attach(client: &Client, sandbox_id: &str) -> Result<i32> {
-    let sandbox = client.connect_sandbox(sandbox_id, DEFAULT_TIMEOUT_SECS)?;
+    let sandbox = client.connect_sandbox(sandbox_id, DEFAULT_TIMEOUT_SECS, None)?;
 
     let (cols, rows) = terminal_size();
     let transport = Arc::new(client.transport(sandbox_id, sandbox.envd_access_token.as_deref())?);

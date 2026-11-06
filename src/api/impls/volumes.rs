@@ -18,28 +18,28 @@ use crate::volume::{
 
 use super::ApiImpl;
 
-pub(super) async fn resolve_volume_mounts(
+/// Validates requested mounts and resolves every reference to a volume id
+/// without reserving anything.
+///
+/// Used by flows that must decide whether to reserve (for example resume
+/// idempotency checks) before taking ownership of the volumes.
+pub(super) async fn resolve_volume_mount_references(
     manager: &VolumeManager,
     mounts: &HashMap<String, String>,
-    owner: &str,
-) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), models::Error> {
-    let mut reserved = Vec::with_capacity(mounts.len());
-    let result = resolve_volume_mounts_inner(manager, mounts, owner, &mut reserved).await;
-    if result.is_err() {
-        if let Err(error) = manager.replace_owner_for(owner, None, &reserved).await {
-            tracing::warn!(%owner, %error, "failed to clean up volume reservations after mount resolution failed");
-        }
-    }
-    result
+) -> Result<HashMap<String, String>, models::Error> {
+    Ok(resolve_mount_targets(manager, mounts)
+        .await?
+        .into_iter()
+        .map(|(path, volume)| (path, volume.id))
+        .collect())
 }
 
-async fn resolve_volume_mounts_inner(
+/// Validates requested mounts and returns them as (guest path, volume record)
+/// pairs in deterministic path order.
+async fn resolve_mount_targets(
     manager: &VolumeManager,
     mounts: &HashMap<String, String>,
-    owner: &str,
-    reserved: &mut Vec<String>,
-) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), models::Error> {
-    let mut drives = Vec::with_capacity(mounts.len());
+) -> Result<Vec<(String, VolumeRecord)>, models::Error> {
     let limits = manager.limits();
     if mounts.len() > limits.max_mounts {
         return Err(error_response(VolumeError::TooManyMountedVolumes {
@@ -48,17 +48,18 @@ async fn resolve_volume_mounts_inner(
         .1);
     }
     let mut volume_ids = HashSet::with_capacity(mounts.len());
-    let mut normalized_mounts = HashMap::with_capacity(mounts.len());
+    let mut normalized_paths: Vec<PathBuf> = Vec::with_capacity(mounts.len());
+    let mut targets = Vec::with_capacity(mounts.len());
 
     let mut mounts = mounts.iter().collect::<Vec<_>>();
     mounts.sort_unstable_by_key(|(mount_path, _)| *mount_path);
     for (mount_path, reference) in mounts {
         let mount_path = normalize_mount_path(PathBuf::from(mount_path))
             .map_err(|error| ApiImpl::error(400, error.to_string()))?;
-        if normalized_mounts.keys().any(|existing| {
-            let existing = PathBuf::from(existing);
-            existing.starts_with(&mount_path) || mount_path.starts_with(existing)
-        }) {
+        if normalized_paths
+            .iter()
+            .any(|existing| existing.starts_with(&mount_path) || mount_path.starts_with(existing))
+        {
             return Err(ApiImpl::error(
                 400,
                 format!(
@@ -83,6 +84,39 @@ async fn resolve_volume_mounts_inner(
                 format!("volume {} is mounted more than once", volume.id),
             ));
         }
+        normalized_paths.push(mount_path.clone());
+        targets.push((mount_path.to_string_lossy().into_owned(), volume));
+    }
+
+    Ok(targets)
+}
+
+pub(super) async fn resolve_volume_mounts(
+    manager: &VolumeManager,
+    mounts: &HashMap<String, String>,
+    owner: &str,
+) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), models::Error> {
+    let mut reserved = Vec::with_capacity(mounts.len());
+    let result = resolve_volume_mounts_inner(manager, mounts, owner, &mut reserved).await;
+    if result.is_err() {
+        if let Err(error) = manager.replace_owner_for(owner, None, &reserved).await {
+            tracing::warn!(%owner, %error, "failed to clean up volume reservations after mount resolution failed");
+        }
+    }
+    result
+}
+
+async fn resolve_volume_mounts_inner(
+    manager: &VolumeManager,
+    mounts: &HashMap<String, String>,
+    owner: &str,
+    reserved: &mut Vec<String>,
+) -> Result<(Vec<ExtraDrive>, HashMap<String, String>), models::Error> {
+    let targets = resolve_mount_targets(manager, mounts).await?;
+    let mut drives = Vec::with_capacity(targets.len());
+    let mut normalized_mounts = HashMap::with_capacity(targets.len());
+
+    for (normalized_path, volume) in targets {
         manager
             .reserve(&volume.id, owner)
             .await
@@ -97,26 +131,19 @@ async fn resolve_volume_mounts_inner(
             ApiImpl::error(500, format!("volume {} has no backing image", volume.id))
         })?;
 
-        let normalized_path = mount_path.to_string_lossy().into_owned();
-        let drive = ExtraDrive::try_new_overlaybd_with_mount_path(
+        let drive = ExtraDrive::try_new_volume(
             volume.id.clone(),
             image_config_path,
             volume.mode == VolumeMode::ReadOnly,
-            mount_path,
-            None::<PathBuf>,
+            PathBuf::from(&normalized_path),
+            volume
+                .size_mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| ApiImpl::error(400, "volume size is too large"))?,
+            (volume.mode == VolumeMode::Exclusive).then(|| manager.data_dir(&volume.id)),
         )
-        .and_then(|drive| {
-            drive.try_with_virtual_size(
-                volume
-                    .size_mb
-                    .checked_mul(1024 * 1024)
-                    .ok_or_else(|| anyhow::anyhow!("volume size is too large"))?,
-            )
-        })
         .map_err(|error| ApiImpl::error(400, error.to_string()))?;
-        let snapshot_output_dir =
-            (volume.mode == VolumeMode::Exclusive).then(|| manager.data_dir(&volume.id));
-        drives.push(drive.with_volume_snapshot_output_dir(snapshot_output_dir));
+        drives.push(drive);
         normalized_mounts.insert(normalized_path, volume.id);
     }
 

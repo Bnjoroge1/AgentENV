@@ -9,6 +9,9 @@ mod fc;
 #[path = "integration/process.rs"]
 mod process;
 
+#[path = "integration/resume_volume.rs"]
+mod resume_volume;
+
 #[path = "integration/snapshot.rs"]
 mod snapshot;
 

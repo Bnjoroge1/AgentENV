@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::store::{NewTimeout, SandboxMetadata};
-use super::types::SandboxState;
+use super::types::{ResumeVolumeMounts, SandboxState};
 use crate::sandbox::{
     EnvdAccessToken, FreshSandboxBuildSpec, PausedSandboxState, SandboxLaunchConfig,
 };
@@ -31,11 +32,24 @@ pub(super) struct ResumeLaunchPlan {
     pub timeout: NewTimeout,
     pub resources: SandboxResources,
     pub envd_access_token: Option<EnvdAccessToken>,
+    pub volumes: Option<ResumeVolumeMounts>,
 }
 
 pub(super) enum LaunchPlan {
     Create(Box<CreateLaunchPlan>),
     Resume(Box<ResumeLaunchPlan>),
+}
+
+impl ResumeLaunchPlan {
+    /// Launch-time additions applied on top of the paused state.
+    pub(super) fn launch_config(&self) -> SandboxLaunchConfig {
+        let mut config = SandboxLaunchConfig::new(self.sandbox_id, String::new());
+        config.envd_access_token = self.envd_access_token.clone();
+        if let Some(volumes) = &self.volumes {
+            config.extra_drives = volumes.drives.clone();
+        }
+        config
+    }
 }
 
 impl LaunchPlan {
@@ -79,6 +93,7 @@ impl LaunchPlan {
         timeout: NewTimeout,
         resources: SandboxResources,
         envd_access_token: Option<EnvdAccessToken>,
+        volumes: Option<ResumeVolumeMounts>,
     ) -> Self {
         Self::Resume(Box::new(ResumeLaunchPlan {
             sandbox_id,
@@ -86,6 +101,7 @@ impl LaunchPlan {
             timeout,
             resources,
             envd_access_token,
+            volumes,
         }))
     }
 
@@ -121,6 +137,14 @@ impl LaunchPlan {
         match self {
             Self::Create(plan) => plan.metadata.resources,
             Self::Resume(plan) => plan.resources,
+        }
+    }
+
+    /// Volume mounts requested for this resume, if any.
+    pub(super) fn resume_volume_mounts(&self) -> Option<&HashMap<String, String>> {
+        match self {
+            Self::Resume(plan) => plan.volumes.as_ref().map(|volumes| &volumes.mounts),
+            Self::Create(_) => None,
         }
     }
 }

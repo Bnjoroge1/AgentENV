@@ -54,6 +54,28 @@ pub struct CreateSandboxRequest {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ResumeVolumeMounts {
+    /// Requested volume mounts keyed by normalized guest path; values are volume ids.
+    pub mounts: HashMap<String, String>,
+    /// Launch-time drives prepared by the caller for free reserved slots in the
+    /// paused state. Empty when the requested mounts already match the paused
+    /// sandbox's recorded mounts and only need rebinding to their old slots.
+    pub drives: Vec<crate::sandbox::ExtraDrive>,
+}
+
+impl ResumeVolumeMounts {
+    /// Requested mounts that must already be attached to the sandbox (either
+    /// captured in the paused state or attached by a completed resume). No new
+    /// drives are attached for them.
+    pub fn restored(mounts: HashMap<String, String>) -> Self {
+        Self {
+            mounts,
+            drives: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SandboxForkChildSpec {
     pub sandbox_id: SandboxId,
     pub volume_mounts: HashMap<String, String>,

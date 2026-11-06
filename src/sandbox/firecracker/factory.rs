@@ -14,9 +14,7 @@ use super::config::{FirecrackerSandboxConfig, FirecrackerSnapshotConfig};
 use super::sandbox::{FirecrackerPausedState, FirecrackerSandbox};
 use crate::cfg::ConfigManager;
 use crate::sandbox::backend::{PausedSandboxState, SandboxBackend, SandboxBackendFactory};
-use crate::sandbox::{
-    EnvdAccessToken, FreshSandboxBuildSpec, OverlaybdConfig, SandboxLaunchConfig, UblkConfig,
-};
+use crate::sandbox::{FreshSandboxBuildSpec, OverlaybdConfig, SandboxLaunchConfig, UblkConfig};
 use crate::snapshot::RunnableSnapshot;
 use crate::types::SandboxId;
 
@@ -55,7 +53,7 @@ impl FirecrackerSandboxFactory {
         &self,
         sandbox_id: SandboxId,
         state: &dyn PausedSandboxState,
-        envd_access_token: Option<EnvdAccessToken>,
+        launch_config: &SandboxLaunchConfig,
         resolve_runtime: impl FnOnce(&FirecrackerSnapshotConfig) -> Result<()>,
     ) -> Result<FirecrackerSandbox> {
         let paused_state = state
@@ -64,10 +62,11 @@ impl FirecrackerSandboxFactory {
         // Fail before constructing a runtime handle: failed-launch stop cleanup
         // must not release a paused sandbox's retained managed-drive leases.
         resolve_runtime(paused_state.snapshot_config())?;
-        let sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
+        let mut launch_config = launch_config.clone();
+        launch_config.sandbox_id = sandbox_id;
+        let sandbox = FirecrackerSandbox::from_paused_state(
             paused_state.snapshot_config().clone(),
-            sandbox_id,
-            envd_access_token,
+            &launch_config,
         )?;
         // Resuming a paused sandbox continues the same VM: its CRNG state,
         // machine-id and boot_id are already its own, so nothing is resealed.
@@ -198,21 +197,17 @@ impl SandboxBackendFactory for FirecrackerSandboxFactory {
         &self,
         sandbox_id: SandboxId,
         state: &dyn PausedSandboxState,
-        envd_access_token: Option<EnvdAccessToken>,
+        launch_config: SandboxLaunchConfig,
     ) -> Result<Box<dyn SandboxBackend>> {
-        let sandbox = self.paused_state_sandbox_with(
-            sandbox_id,
-            state,
-            envd_access_token,
-            |snapshot_config| {
+        let sandbox =
+            self.paused_state_sandbox_with(sandbox_id, state, &launch_config, |snapshot_config| {
                 super::runtime::resolve(
                     ConfigManager::global_config(),
                     snapshot_config.common.firecracker_runtime.as_ref(),
                     true,
                 )
                 .map(|_| ())
-            },
-        )?;
+            })?;
         Ok(Box::new(sandbox))
     }
 }
@@ -288,7 +283,8 @@ mod tests {
         let factory = FirecrackerSandboxFactory::new();
         let state: Arc<dyn PausedSandboxState> = Arc::new(WrongPausedState);
 
-        match factory.build_from_paused_state(SandboxId::new(), state.as_ref(), None) {
+        let launch_config = SandboxLaunchConfig::new(SandboxId::new(), String::new());
+        match factory.build_from_paused_state(SandboxId::new(), state.as_ref(), launch_config) {
             Ok(_) => panic!("wrong snapshot type should fail"),
             Err(err) => assert!(err.to_string().contains("not a Firecracker paused state")),
         }
@@ -322,11 +318,16 @@ mod tests {
         let state: Arc<dyn PausedSandboxState> = Arc::new(FirecrackerPausedState::new(snapshot));
 
         let mut runtime_checked = false;
-        let sandbox =
-            factory.paused_state_sandbox_with(SandboxId::new(), state.as_ref(), None, |_| {
+        let launch_config = SandboxLaunchConfig::new(SandboxId::new(), String::new());
+        let sandbox = factory.paused_state_sandbox_with(
+            launch_config.sandbox_id,
+            state.as_ref(),
+            &launch_config,
+            |_| {
                 runtime_checked = true;
                 Ok(())
-            })?;
+            },
+        )?;
 
         assert!(runtime_checked, "the runtime is checked before the build");
         assert_eq!(sandbox.reseal_mode(), ResealMode::Skip);

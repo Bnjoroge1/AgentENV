@@ -806,7 +806,7 @@ async fn new_returns_error_when_loading_persisted_sandboxes_fails() {
 
 fn test_paused_state() -> &'static Arc<dyn PausedSandboxState> {
     static STATE: OnceLock<Arc<dyn PausedSandboxState>> = OnceLock::new();
-    STATE.get_or_init(|| Arc::new(MockSnapshot))
+    STATE.get_or_init(|| Arc::new(MockSnapshot::default()))
 }
 
 fn test_runnable_snapshot() -> &'static RunnableSnapshot {
@@ -835,6 +835,7 @@ fn resume_launch_plan(sandbox_id: SandboxId) -> LaunchPlan {
         Arc::clone(test_paused_state()),
         NewTimeout::None,
         SandboxResources::default(),
+        None,
         None,
     )
 }
@@ -1647,7 +1648,7 @@ async fn join_concurrent_resume_maps_unexpected_state() {
     ));
 
     let err = orchestrator
-        .join_concurrent_resume(sandbox_id, NewTimeout::None)
+        .join_concurrent_resume(sandbox_id, NewTimeout::None, None)
         .await
         .expect_err("unexpected joined resume state should map to invalid state");
     assert!(matches!(
@@ -4310,6 +4311,369 @@ async fn resume_sandbox_wait_ready_failure_from_launch_rolls_back_to_paused_and_
 
     orchestrator.delete_sandbox(sandbox_id).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn resume_with_volume_mounts_attaches_drives_and_persists_mounts() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_available_volume_drive_slots(2);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "resume-volumes")]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    let mounts = HashMap::from([("/cache".to_string(), "vol_1".to_string())]);
+    let resumed = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: mounts.clone(),
+                drives: vec![test_volume_drive("vol_1", "/cache")],
+            }),
+        )
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert_eq!(resumed.volume_mounts, mounts);
+
+    let stored = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata should exist after resume");
+    assert_eq!(stored.volume_mounts, mounts);
+
+    // Retrying the same request against the already-running sandbox succeeds
+    // and does not re-attach anything.
+    let retried = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts::restored(mounts.clone())),
+        )
+        .await?;
+    assert_eq!(retried.state, SandboxState::Running);
+    assert_eq!(retried.volume_mounts, mounts);
+
+    // A different mount set on a running sandbox conflicts.
+    let conflict = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts::restored(HashMap::from([(
+                "/data".to_string(),
+                "vol_2".to_string(),
+            )]))),
+        )
+        .await
+        .expect_err("running sandbox must reject a different mount set");
+    assert!(matches!(
+        conflict,
+        OrchestratorError::VolumeMountConflict { .. }
+    ));
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_with_volume_mounts_rejects_more_volumes_than_reserved_slots() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator().await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "resume-no-slots")]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    let error = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: HashMap::from([("/cache".to_string(), "vol_1".to_string())]),
+                drives: vec![test_volume_drive("vol_1", "/cache")],
+            }),
+        )
+        .await
+        .expect_err("paused state without reserved slots must reject new volumes");
+    assert!(matches!(
+        error,
+        OrchestratorError::InvalidVolumeMounts { .. }
+    ));
+
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata should remain after rejected resume");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert!(paused.volume_mounts.is_empty());
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_with_volume_mounts_requires_prepared_drives() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_available_volume_drive_slots(1);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "resume-no-drives")]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    let error = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: HashMap::from([("/cache".to_string(), "vol_1".to_string())]),
+                drives: Vec::new(),
+            }),
+        )
+        .await
+        .expect_err("mounts without prepared drives must be rejected");
+    assert!(matches!(
+        error,
+        OrchestratorError::InvalidVolumeMounts { .. }
+    ));
+
+    let empty = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts::restored(HashMap::new())),
+        )
+        .await
+        .expect_err("an empty mount set must be rejected");
+    assert!(matches!(
+        empty,
+        OrchestratorError::InvalidVolumeMounts { .. }
+    ));
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_with_volume_mounts_rejects_changing_paused_mounts() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_available_volume_drive_slots(2);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "resume-remount")]))
+        .await?;
+
+    let first_mounts = HashMap::from([("/cache".to_string(), "vol_1".to_string())]);
+    orchestrator.pause_sandbox(created.id).await?;
+    orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: first_mounts.clone(),
+                drives: vec![test_volume_drive("vol_1", "/cache")],
+            }),
+        )
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    let conflict = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: HashMap::from([("/data".to_string(), "vol_2".to_string())]),
+                drives: vec![test_volume_drive("vol_2", "/data")],
+            }),
+        )
+        .await
+        .expect_err("changing mounts of a paused sandbox must conflict");
+    assert!(matches!(
+        conflict,
+        OrchestratorError::VolumeMountConflict { .. }
+    ));
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata should remain after conflicting resume");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert_eq!(paused.volume_mounts, first_mounts);
+
+    // Repeating the paused sandbox's own mounts resumes without new drives.
+    let resumed = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts::restored(first_mounts.clone())),
+        )
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert_eq!(resumed.volume_mounts, first_mounts);
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_with_volume_mounts_start_failure_keeps_paused_metadata_and_allows_retry(
+) -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_available_volume_drive_slots(1);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "resume-vol-start-fail")],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    behavior.push_action(
+        MockOperation::StartNowait,
+        MockAction::Fail {
+            message: "forced resume start_nowait failure".to_string(),
+        },
+    );
+
+    let error = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: HashMap::from([("/cache".to_string(), "vol_1".to_string())]),
+                drives: vec![test_volume_drive("vol_1", "/cache")],
+            }),
+        )
+        .await
+        .expect_err("resume should fail when start_nowait fails");
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationFailed {
+            operation: SandboxOperation::Start,
+            ..
+        }
+    ));
+
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata should remain after failed resume");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert!(paused.paused_state.is_some());
+    assert!(
+        paused.volume_mounts.is_empty(),
+        "failed resume must not persist requested volume mounts"
+    );
+
+    let retried = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: HashMap::from([("/cache".to_string(), "vol_1".to_string())]),
+                drives: vec![test_volume_drive("vol_1", "/cache")],
+            }),
+        )
+        .await?;
+    assert_eq!(retried.state, SandboxState::Running);
+    assert_eq!(retried.volume_mounts.len(), 1);
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_with_volume_mounts_wait_ready_failure_keeps_paused_metadata_and_allows_retry(
+) -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_available_volume_drive_slots(1);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior.clone())).await;
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "resume-vol-ready-fail")],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    behavior.push_action(
+        MockOperation::WaitForReady,
+        MockAction::Fail {
+            message: "forced resume wait_for_ready failure".to_string(),
+        },
+    );
+
+    let error = orchestrator
+        .resume_sandbox_with_volumes(
+            created.id,
+            NewTimeout::UseExisting,
+            Some(ResumeVolumeMounts {
+                mounts: HashMap::from([("/cache".to_string(), "vol_1".to_string())]),
+                drives: vec![test_volume_drive("vol_1", "/cache")],
+            }),
+        )
+        .await
+        .expect_err("resume should fail when wait_for_ready fails");
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationFailed {
+            operation: SandboxOperation::WaitReady,
+            ..
+        }
+    ));
+
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata should remain after failed resume");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert!(paused.volume_mounts.is_empty());
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_without_volume_mounts_leaves_persisted_mounts_untouched() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_available_volume_drive_slots(1);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "resume-no-mounts")]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert!(resumed.volume_mounts.is_empty());
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+fn test_volume_drive(volume_id: &str, mount_path: &str) -> crate::sandbox::ExtraDrive {
+    crate::sandbox::ExtraDrive::try_new_overlaybd_with_mount_path(
+        volume_id.to_string(),
+        PathBuf::from(format!("/tmp/{volume_id}/image.json")),
+        false,
+        PathBuf::from(mount_path),
+        None::<PathBuf>,
+    )
+    .expect("test volume drive should be valid")
 }
 
 #[tokio::test]

@@ -21,8 +21,8 @@ pub use store::{
     SandboxTimeoutAction,
 };
 pub use types::{
-    CreateSandboxRequest, SandboxForkChildSpec, SandboxLaunchSource, SandboxLifecycleEvent,
-    SandboxLifecycleEventType, SandboxState, SnapshotCaptureResult,
+    CreateSandboxRequest, ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource,
+    SandboxLifecycleEvent, SandboxLifecycleEventType, SandboxState, SnapshotCaptureResult,
 };
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
@@ -97,6 +97,18 @@ pub enum OrchestratorError {
     InvalidTimeout {
         sandbox_id: SandboxId,
         timeout: String,
+    },
+
+    #[error("invalid volume mounts for sandbox {sandbox_id}: {reason}")]
+    InvalidVolumeMounts {
+        sandbox_id: SandboxId,
+        reason: String,
+    },
+
+    #[error("sandbox {sandbox_id} volume mounts conflict: {reason}")]
+    VolumeMountConflict {
+        sandbox_id: SandboxId,
+        reason: String,
     },
 
     #[error("internal error: {0}")]

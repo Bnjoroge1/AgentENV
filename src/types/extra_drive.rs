@@ -179,6 +179,35 @@ impl ExtraDrive {
         PathBuf::from(DEFAULT_EXTRA_DRIVE_MOUNT_ROOT).join(drive_id)
     }
 
+    /// Builds the launch-time drive that mounts a persistent volume.
+    ///
+    /// `virtual_size` is the volume's size in bytes and `snapshot_output_dir`
+    /// is where a writable volume commits its upper on pause (`None` for
+    /// read-only volumes, which are shared and never written back).
+    pub fn try_new_volume(
+        volume_id: impl Into<String>,
+        image_config_path: impl Into<PathBuf>,
+        read_only: bool,
+        mount_path: impl Into<PathBuf>,
+        virtual_size: u64,
+        snapshot_output_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            virtual_size > 0,
+            "volume drive virtual size must be non-zero"
+        );
+        let drive = Self::try_new_overlaybd_with_mount_path(
+            volume_id,
+            image_config_path,
+            read_only,
+            mount_path,
+            None::<PathBuf>,
+        )?;
+        drive
+            .with_volume_snapshot_output_dir(snapshot_output_dir)
+            .try_with_virtual_size(virtual_size)
+    }
+
     pub fn drive_id(&self) -> &str {
         match self {
             Self::Overlaybd { drive_id, .. } => drive_id,
