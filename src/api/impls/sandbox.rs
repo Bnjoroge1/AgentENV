@@ -24,7 +24,7 @@ use crate::sandbox::{
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{
     CommittedSnapshot, SnapshotAlias, SnapshotId, SnapshotPublishMetadata, SnapshotPublishSource,
-    SnapshotVolume,
+    SnapshotRecord, SnapshotVolume,
 };
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 use crate::volume::{VolumeManager, VolumeMode};
@@ -60,6 +60,30 @@ fn hook_client_error_message(err: &OrchestratorError) -> Option<String> {
     hook_status_error(err)
         .filter(|hook_err| hook_err.is_client_error())
         .map(ToString::to_string)
+}
+
+/// Rejects a create request whose declared repository identity is not the one
+/// this node is configured to read. A snapshot is only resolvable on a node
+/// whose configured repository matches, so failing here prevents silently
+/// reading a different store.
+fn validate_repository_identity(
+    requested: Option<&str>,
+    configured: Option<&str>,
+) -> Result<(), models::Error> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if configured == Some(requested) {
+        return Ok(());
+    }
+    Err(ApiImpl::error(
+        400,
+        format!(
+            "repository '{}' does not match this node's configured snapshot repository '{}'",
+            requested,
+            configured.unwrap_or("<unconfigured>")
+        ),
+    ))
 }
 
 fn default_sandbox_timeout() -> Duration {
@@ -906,6 +930,14 @@ impl ApiImpl {
         attached_drives: Option<&[models::AttachedDrive]>,
         restrict_image_drives: bool,
     ) -> Result<SandboxesPostResponse, ()> {
+        let configured_repository =
+            SnapshotRecord::configured_repository_identity(ConfigManager::global_config());
+        if let Err(error) = validate_repository_identity(
+            body.repository.as_deref(),
+            configured_repository.as_deref(),
+        ) {
+            return Ok(SandboxesPostResponse::Status400_BadRequest(error));
+        }
         let timer = SandboxStageTimer::new("create_warm");
         let snapshot = match timer
             .time(
@@ -1105,10 +1137,14 @@ impl ApiImpl {
             secure: body.secure == Some(true),
             custom_extension_params: custom_params,
             volume_mounts,
+            request_key: body.request_id.clone(),
         };
 
         match timer
-            .time("create_sandbox", self.orchestrator.create_sandbox(request))
+            .time(
+                "create_sandbox",
+                self.orchestrator.create_sandbox_idempotent(request),
+            )
             .await
         {
             Ok(metadata) => {
@@ -1190,6 +1226,14 @@ impl Sandboxes<()> for ApiImpl {
         _claims: &Self::Claims,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, ()> {
+        let configured_repository =
+            SnapshotRecord::configured_repository_identity(ConfigManager::global_config());
+        if let Err(error) = validate_repository_identity(
+            body.repository.as_deref(),
+            configured_repository.as_deref(),
+        ) {
+            return Ok(SandboxesColdPostResponse::Status400_BadRequest(error));
+        }
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
         // TODO: Move cold-start image resolution into an async create operation
@@ -1326,10 +1370,14 @@ impl Sandboxes<()> for ApiImpl {
             secure: body.secure == Some(true),
             custom_extension_params: custom_params,
             volume_mounts,
+            request_key: body.request_id.clone(),
         };
 
         match timer
-            .time("create_sandbox", self.orchestrator.create_sandbox(request))
+            .time(
+                "create_sandbox",
+                self.orchestrator.create_sandbox_idempotent(request),
+            )
             .await
         {
             Ok(metadata) => {
@@ -1576,6 +1624,8 @@ impl Sandboxes<()> for ApiImpl {
         let attached_drives = body.attached_drives.as_deref();
         let body = models::NewSandbox {
             template_id: body.template_id.clone(),
+            request_id: body.request_id.clone(),
+            repository: body.repository.clone(),
             timeout: Some(body.timeout.unwrap_or(300)),
             auto_pause: body.auto_pause,
             auto_resume: body.auto_resume.clone(),
@@ -3109,6 +3159,67 @@ mod tests {
         };
         let error = network_policy_from_update(&body).unwrap_err();
         assert!(error.to_string().contains("0.0.0.0/0"));
+    }
+
+    #[test]
+    fn sandboxes_post_rejects_mismatched_repository_with_400() {
+        let response = validate_repository_identity(
+            Some("oss:other-bucket/prefix"),
+            Some("posix:/srv/snapshots"),
+        )
+        .map_err(SandboxesPostResponse::Status400_BadRequest);
+
+        match response {
+            Err(SandboxesPostResponse::Status400_BadRequest(error)) => {
+                assert_eq!(error.code, 400);
+                assert!(error.message.contains("oss:other-bucket/prefix"));
+                assert!(error.message.contains("posix:/srv/snapshots"));
+            }
+            other => panic!("expected 400 BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandboxes_cold_post_rejects_mismatched_repository_with_400() {
+        let response = validate_repository_identity(
+            Some("oss:other-bucket/prefix"),
+            Some("posix:/srv/snapshots"),
+        )
+        .map_err(SandboxesColdPostResponse::Status400_BadRequest);
+
+        match response {
+            Err(SandboxesColdPostResponse::Status400_BadRequest(error)) => {
+                assert_eq!(error.code, 400);
+                assert!(error.message.contains("oss:other-bucket/prefix"));
+                assert!(error.message.contains("posix:/srv/snapshots"));
+            }
+            other => panic!("expected 400 BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_accepts_repository_that_matches_configured_identity() {
+        assert!(validate_repository_identity(
+            Some("posix:/srv/snapshots"),
+            Some("posix:/srv/snapshots")
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn create_accepts_omitted_repository() {
+        assert!(validate_repository_identity(None, Some("posix:/srv/snapshots")).is_ok());
+        assert!(validate_repository_identity(None, None).is_ok());
+    }
+
+    #[test]
+    fn create_rejects_repository_when_node_has_no_identity() {
+        let error = validate_repository_identity(Some("oss:bucket"), None)
+            .expect_err("a node without a configured identity cannot match");
+
+        assert_eq!(error.code, 400);
+        assert!(error.message.contains("oss:bucket"));
+        assert!(error.message.contains("<unconfigured>"));
     }
 }
 

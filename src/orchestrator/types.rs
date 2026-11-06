@@ -45,6 +45,12 @@ pub struct CreateSandboxRequest {
     pub custom_extension_params: Option<CustomExtensionParams>,
     /// Volume mounts requested for this sandbox, keyed by guest path.
     pub volume_mounts: HashMap<String, String>,
+    /// Caller-chosen stable identity for this create operation.
+    ///
+    /// The same value must be reused across retries of the same create; a
+    /// retry with the same key and request returns the original sandbox
+    /// instead of creating another one. `None` disables deduplication.
+    pub request_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -252,6 +252,22 @@ components:
             OverlayBD-native OCI image reference for the snapshot rootfs when
             source-registry image publication was enabled and succeeded.
             Omitted when no rootfs image was published.
+        repository:
+          type: string
+          description: >
+            Opaque identity of the snapshot repository this record was read
+            from, rendered as `<backend>:<locator>` (for example
+            `posix:/srv/snapshots` or `oss:bucket/prefix`). Today each node
+            uses the single repository from its configuration, and a snapshot
+            is only resolvable on a node whose configured repository matches
+            this value. Omitted when the configured repository cannot be
+            identified.
+        sourceSandboxID:
+          type: string
+          description: >
+            ID of the sandbox this snapshot was captured from. Omitted for
+            template snapshots and any record that was not produced by a
+            sandbox capture.
 
     EnvVars:
       additionalProperties:
@@ -699,6 +715,23 @@ components:
             Identifier of the required template/snapshot. Use
             POST /sandboxes-cold to create a sandbox directly from an external
             OCI image.
+        requestID:
+          type: string
+          description: >
+            Optional caller-chosen stable identity for this create operation.
+            Reuse the same value when retrying the same request to get the
+            original sandbox back instead of creating another one. Reusing the
+            value for a different request is rejected as a conflict. When
+            omitted, creates are not deduplicated.
+        repository:
+          type: string
+          description: >
+            Optional opaque identity of the snapshot repository that holds the
+            referenced template/snapshot, for example `posix:/srv/snapshots`
+            or `oss:bucket/prefix`. When provided, it must match this node's
+            configured repository identity or the request is rejected with
+            400, instead of silently resolving the reference from a different
+            store. Omit it to use this node's configured repository.
         timeout:
           type: integer
           format: int32
@@ -752,6 +785,23 @@ components:
         templateID:
           type: string
           description: Identifier of the required template
+        requestID:
+          type: string
+          description: >
+            Optional caller-chosen stable identity for this create operation.
+            Reuse the same value when retrying the same request to get the
+            original sandbox back instead of creating another one. Reusing the
+            value for a different request is rejected as a conflict. When
+            omitted, creates are not deduplicated.
+        repository:
+          type: string
+          description: >
+            Optional opaque identity of the snapshot repository that holds the
+            referenced template/snapshot, for example `posix:/srv/snapshots`
+            or `oss:bucket/prefix`. When provided, it must match this node's
+            configured repository identity or the request is rejected with
+            400, instead of silently resolving the reference from a different
+            store. Omit it to use this node's configured repository.
         timeout:
           type: integer
           format: int32
@@ -821,6 +871,24 @@ components:
             configured shared repository.
             Cold starts may pull and convert OCI layers on a cache miss and can
             take tens of seconds.
+        requestID:
+          type: string
+          description: >
+            Optional caller-chosen stable identity for this create operation.
+            Reuse the same value when retrying the same request to get the
+            original sandbox back instead of creating another one. Reusing the
+            value for a different request is rejected as a conflict. When
+            omitted, creates are not deduplicated.
+        repository:
+          type: string
+          description: >
+            Optional opaque identity of the snapshot repository this request
+            assumes, for example `posix:/srv/snapshots` or
+            `oss:bucket/prefix`. When provided, it must match this node's
+            configured repository identity or the request is rejected with
+            400. Cold starts do not read the snapshot repository; the field is
+            validated so a portable base reference fails consistently instead
+            of being silently ignored.
         timeout:
           type: integer
           format: int32

@@ -8,6 +8,7 @@ use http::Method;
 use agentenv_http_server::apis::snapshots::*;
 use agentenv_http_server::models;
 
+use crate::cfg::ConfigManager;
 use crate::snapshot::{SnapshotId, SnapshotRecord, SnapshotSource};
 
 use super::pagination::PaginationCursor;
@@ -15,27 +16,44 @@ use super::ApiImpl;
 
 impl From<SnapshotRecord> for models::SnapshotInfo {
     fn from(record: SnapshotRecord) -> Self {
-        let snapshot_id = record.id.to_string();
-        let image_ref = record.published_rootfs_image_ref().map(str::to_owned);
-        let names = if let Some(alias) = record.alias {
-            vec![alias.to_string()]
-        } else {
-            vec![]
-        };
-        models::SnapshotInfo {
-            snapshot_id,
-            names,
-            cpu_count: record.resources.cpu_count,
-            memory_mb: record.resources.memory_mib,
-            disk_size_mb: record.resources.disk_size_mib,
-            created_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
-                record.created_at_unix_ms,
-            )),
-            updated_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
-                record.updated_at_unix_ms,
-            )),
-            image_ref,
-        }
+        let repository =
+            SnapshotRecord::configured_repository_identity(ConfigManager::global_config());
+        snapshot_info_from_record(record, repository)
+    }
+}
+
+fn snapshot_info_from_record(
+    record: SnapshotRecord,
+    repository: Option<String>,
+) -> models::SnapshotInfo {
+    let snapshot_id = record.id.to_string();
+    let image_ref = record.published_rootfs_image_ref().map(str::to_owned);
+    let names = if let Some(alias) = record.alias {
+        vec![alias.to_string()]
+    } else {
+        vec![]
+    };
+    let source_sandbox_id = match record.source {
+        SnapshotSource::Sandbox {
+            source_sandbox_id, ..
+        } => Some(source_sandbox_id),
+        SnapshotSource::Template { .. } => None,
+    };
+    models::SnapshotInfo {
+        snapshot_id,
+        names,
+        cpu_count: record.resources.cpu_count,
+        memory_mb: record.resources.memory_mib,
+        disk_size_mb: record.resources.disk_size_mib,
+        created_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
+            record.created_at_unix_ms,
+        )),
+        updated_at: chrono::DateTime::<chrono::Utc>::from(system_time_from_unix_ms(
+            record.updated_at_unix_ms,
+        )),
+        image_ref,
+        repository,
+        source_sandbox_id,
     }
 }
 
@@ -228,5 +246,57 @@ mod tests {
         assert_eq!(info.image_ref, None);
         let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
         assert!(serialized.get("imageRef").is_none());
+    }
+
+    #[test]
+    fn snapshot_info_includes_repository_and_source_sandbox_id() {
+        let mut record = SnapshotRecord::mock_ready(CommittedSnapshot::mock());
+        record.source = SnapshotSource::Sandbox {
+            source_sandbox_id: "sandbox-123".to_string(),
+            source_sandbox_metadata: None,
+        };
+
+        let info = snapshot_info_from_record(record, Some("oss:bucket/prefix".to_string()));
+
+        assert_eq!(info.repository.as_deref(), Some("oss:bucket/prefix"));
+        assert_eq!(info.source_sandbox_id.as_deref(), Some("sandbox-123"));
+        let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
+        assert_eq!(serialized["repository"].as_str(), Some("oss:bucket/prefix"));
+        assert_eq!(serialized["sourceSandboxID"].as_str(), Some("sandbox-123"));
+    }
+
+    #[test]
+    fn snapshot_info_omits_repository_and_template_source_sandbox_id() {
+        let record = SnapshotRecord::mock_ready(CommittedSnapshot::mock());
+
+        let info = snapshot_info_from_record(record, None);
+
+        assert_eq!(info.repository, None);
+        assert_eq!(info.source_sandbox_id, None);
+        let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
+        assert!(serialized.get("repository").is_none());
+        assert!(serialized.get("sourceSandboxID").is_none());
+    }
+
+    #[test]
+    fn snapshot_info_from_template_record_omits_source_sandbox_id() {
+        let record = SnapshotRecord::mock_ready(CommittedSnapshot::mock());
+
+        let info = models::SnapshotInfo::from(record);
+
+        assert_eq!(info.source_sandbox_id, None);
+        let serialized = serde_json::to_value(&info).expect("serialize SnapshotInfo");
+        assert!(serialized.get("sourceSandboxID").is_none());
+    }
+
+    #[test]
+    fn snapshot_info_from_record_uses_configured_repository_identity() {
+        let record = SnapshotRecord::mock_ready(CommittedSnapshot::mock());
+        let expected =
+            SnapshotRecord::configured_repository_identity(ConfigManager::global_config());
+
+        let info = models::SnapshotInfo::from(record);
+
+        assert_eq!(info.repository, expected);
     }
 }
