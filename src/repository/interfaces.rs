@@ -271,4 +271,18 @@ pub trait Repository: Send + Sync {
         )
         .await
     }
+
+    /// Lists every managed layer stored, as `(digest, size in bytes)`.
+    ///
+    /// Garbage collection correlates these objects with the digests reachable
+    /// from live records; layers on a backend that cannot enumerate them are
+    /// never collected.
+    async fn list_managed_layers(&self) -> RepositoryResult<Vec<(String, u64)>> {
+        unsupported("managed layer listing")
+    }
+
+    /// Deletes one managed layer by digest. Missing layers are success.
+    async fn delete_managed_layer(&self, _digest: &str) -> RepositoryResult<()> {
+        unsupported("managed layer deletion")
+    }
 }

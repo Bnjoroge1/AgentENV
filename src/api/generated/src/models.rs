@@ -477,6 +477,12 @@ pub struct VolumesGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumesVolumeIdCompactPostPathParams {
+    pub volume_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct VolumesVolumeIdDeletePathParams {
     pub volume_id: String,
 }
@@ -5309,6 +5315,11 @@ pub struct NewVolume {
     #[validate(custom(function = "check_xss_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+
+    /// Allow repository garbage collection to delete this volume once no external volume alias targets it, it is not reserved, and the GC grace period has passed. Volumes created without this flag keep the historical never-collected behaviour.
+    #[serde(rename = "gcWhenUnaliased")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gc_when_unaliased: Option<bool>,
 }
 
 lazy_static::lazy_static! {
@@ -5324,6 +5335,7 @@ impl NewVolume {
             mode: None,
             from_volume: None,
             image: None,
+            gc_when_unaliased: None,
         }
     }
 }
@@ -5348,6 +5360,9 @@ impl std::fmt::Display for NewVolume {
             self.image
                 .as_ref()
                 .map(|image| ["image".to_string(), image.to_string()].join(",")),
+            self.gc_when_unaliased.as_ref().map(|gc_when_unaliased| {
+                ["gcWhenUnaliased".to_string(), gc_when_unaliased.to_string()].join(",")
+            }),
         ];
 
         write!(
@@ -5374,6 +5389,7 @@ impl std::str::FromStr for NewVolume {
             pub mode: Vec<String>,
             pub from_volume: Vec<String>,
             pub image: Vec<String>,
+            pub gc_when_unaliased: Vec<bool>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -5415,6 +5431,10 @@ impl std::str::FromStr for NewVolume {
                     "image" => intermediate_rep.image.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "gcWhenUnaliased" => intermediate_rep.gc_when_unaliased.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing NewVolume".to_string(),
@@ -5438,6 +5458,7 @@ impl std::str::FromStr for NewVolume {
             mode: intermediate_rep.mode.into_iter().next(),
             from_volume: intermediate_rep.from_volume.into_iter().next(),
             image: intermediate_rep.image.into_iter().next(),
+            gc_when_unaliased: intermediate_rep.gc_when_unaliased.into_iter().next(),
         })
     }
 }
@@ -13007,6 +13028,67 @@ impl Volume {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumeCompactRequest {
+    /// Name of the volume alias (head) whose target layer chain to compact.
+    #[serde(rename = "alias")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub alias: String,
+}
+
+impl VolumeCompactRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(alias: String) -> VolumeCompactRequest {
+        VolumeCompactRequest { alias }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumeCompaction {
+    /// Outcome of the compaction attempt (`swapped`, `conflict`, or `noop`).
+    #[serde(rename = "state")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub state: String,
+
+    /// Number of backing layers on the alias target before compaction.
+    #[serde(rename = "depthBefore")]
+    pub depth_before: u64,
+
+    /// Total declared size of the target's layers before compaction.
+    #[serde(rename = "bytesBefore")]
+    pub bytes_before: u64,
+
+    /// Size of the merged layer after compaction (`0` unless the state is `swapped`).
+    #[serde(rename = "bytesAfter")]
+    pub bytes_after: u64,
+
+    /// Volume backing the alias after the attempt: the new volume ID on `swapped`, the winning target on `conflict`, or the unchanged target on `noop`.
+    #[serde(rename = "target")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl VolumeCompaction {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        state: String,
+        depth_before: u64,
+        bytes_before: u64,
+        bytes_after: u64,
+    ) -> VolumeCompaction {
+        VolumeCompaction {
+            state,
+            depth_before,
+            bytes_before,
+            bytes_after,
+            target: None,
+        }
+    }
+}
+
 /// Converts the Volume value to the Query Parameters representation (style=form, explode=false)
 /// specified in https://swagger.io/docs/specification/serialization/
 /// Should be implemented in a serde serializer
@@ -13337,6 +13419,78 @@ impl StorageHealth {
             breaker_open_until: None,
             last_error: None,
             pending_publishes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct StorageGcRequest {
+    /// Seconds an object must have remained unreferenced before it may be deleted.
+    #[serde(rename = "graceSecs")]
+    pub grace_secs: u64,
+
+    /// Report what garbage collection would delete without deleting anything.
+    #[serde(rename = "dryRun")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+impl StorageGcRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(grace_secs: u64) -> StorageGcRequest {
+        StorageGcRequest {
+            grace_secs,
+            dry_run: Some(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct StorageGcReport {
+    /// Managed-layer objects still referenced by live records or aliases.
+    #[serde(rename = "markedLayers")]
+    pub marked_layers: u64,
+
+    /// Managed-layer objects found unreferenced during this pass.
+    #[serde(rename = "unreferencedLayers")]
+    pub unreferenced_layers: u64,
+
+    /// Managed-layer objects deleted this pass; with `dryRun`, the count that would have been deleted.
+    #[serde(rename = "deletedLayers")]
+    pub deleted_layers: u64,
+
+    /// Volume records deleted this pass; with `dryRun`, the count that would have been deleted.
+    #[serde(rename = "deletedVolumes")]
+    pub deleted_volumes: u64,
+
+    /// Bytes of managed-layer objects freed this pass.
+    #[serde(rename = "bytesFreed")]
+    pub bytes_freed: u64,
+
+    /// Whether this run held the store-wide garbage-collection lease. `false` means another runner's lease is live and nothing was marked or deleted.
+    #[serde(rename = "leaseHeld")]
+    pub lease_held: bool,
+}
+
+impl StorageGcReport {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        marked_layers: u64,
+        unreferenced_layers: u64,
+        deleted_layers: u64,
+        deleted_volumes: u64,
+        bytes_freed: u64,
+        lease_held: bool,
+    ) -> StorageGcReport {
+        StorageGcReport {
+            marked_layers,
+            unreferenced_layers,
+            deleted_layers,
+            deleted_volumes,
+            bytes_freed,
+            lease_held,
         }
     }
 }

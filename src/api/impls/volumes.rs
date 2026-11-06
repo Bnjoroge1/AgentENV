@@ -12,8 +12,9 @@ use agentenv_http_server::types::Nullable;
 
 use crate::sandbox::{normalize_mount_path, ExtraDrive};
 use crate::volume::{
-    PromoteOutcome, VolumeError, VolumeManager, VolumeMode, VolumePublishState, VolumeRecord,
-    VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE, DEFAULT_VOLUME_SIZE_MB,
+    PromoteOutcome, VolumeCompaction, VolumeCompactionState, VolumeError, VolumeManager,
+    VolumeMode, VolumePublishState, VolumeRecord, VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE,
+    DEFAULT_VOLUME_SIZE_MB,
 };
 
 use super::ApiImpl;
@@ -184,6 +185,25 @@ impl From<VolumeRecord> for models::Volume {
     }
 }
 
+impl From<VolumeCompaction> for models::VolumeCompaction {
+    fn from(compaction: VolumeCompaction) -> Self {
+        let state = match compaction.state {
+            VolumeCompactionState::Swapped => "swapped",
+            VolumeCompactionState::Conflict => "conflict",
+            VolumeCompactionState::Noop => "noop",
+        }
+        .to_string();
+        let mut model = models::VolumeCompaction::new(
+            state,
+            compaction.depth_before as u64,
+            compaction.bytes_before,
+            compaction.bytes_after,
+        );
+        model.target = compaction.target;
+        model
+    }
+}
+
 pub(super) fn error_response(error: VolumeError) -> (i32, models::Error) {
     let code = match error {
         VolumeError::InvalidName
@@ -287,12 +307,13 @@ impl Volumes<()> for ApiImpl {
 
         match self
             .volume_manager
-            .create(
+            .create_with_options(
                 body.name.clone(),
                 mode,
                 body.from_volume.clone(),
                 resolved_image,
                 body.size_mb.unwrap_or(DEFAULT_VOLUME_SIZE_MB),
+                body.gc_when_unaliased.unwrap_or_default(),
             )
             .await
         {
@@ -305,6 +326,60 @@ impl Volumes<()> for ApiImpl {
                     400 => Ok(VolumesPostResponse::Status400_BadRequest(error)),
                     409 => Ok(VolumesPostResponse::Status409_Conflict(error)),
                     _ => Ok(VolumesPostResponse::Status500_ServerError(error)),
+                }
+            }
+        }
+    }
+
+    async fn volumes_volume_id_compact_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::VolumesVolumeIdCompactPostPathParams,
+        body: &models::VolumeCompactRequest,
+    ) -> Result<VolumesVolumeIdCompactPostResponse, ()> {
+        // The alias is normally carried in the body; fall back to the path
+        // parameter when a client posts an empty alias.
+        let alias = if body.alias.is_empty() {
+            path_params.volume_id.as_str()
+        } else {
+            body.alias.as_str()
+        };
+        match self.volume_manager.compact(alias).await {
+            Ok(compaction) => {
+                let conflict = compaction.state == VolumeCompactionState::Conflict;
+                let model = compaction.into();
+                if conflict {
+                    Ok(
+                        VolumesVolumeIdCompactPostResponse::Status412_AliasMovedDuringCompaction(
+                            model,
+                        ),
+                    )
+                } else {
+                    Ok(
+                        VolumesVolumeIdCompactPostResponse::Status200_SuccessfullyCompactedTheVolumeAlias(
+                            model,
+                        ),
+                    )
+                }
+            }
+            Err(error) => {
+                let (code, error) = error_response(error);
+                match code {
+                    400 => Ok(VolumesVolumeIdCompactPostResponse::Status400_BadRequest(
+                        error,
+                    )),
+                    404 => Ok(VolumesVolumeIdCompactPostResponse::Status404_NotFound(
+                        error,
+                    )),
+                    409 => Ok(VolumesVolumeIdCompactPostResponse::Status409_Conflict(
+                        error,
+                    )),
+                    _ => Ok(VolumesVolumeIdCompactPostResponse::Status500_ServerError(
+                        error,
+                    )),
                 }
             }
         }

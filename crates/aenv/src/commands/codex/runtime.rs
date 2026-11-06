@@ -252,7 +252,7 @@ pub(super) fn run(action: Action) -> Result<()> {
             manifest.ensure_resumable(&session)?;
             let binary = codex_binary()?;
             let codex_home = codex_home()?;
-            let sandbox = client.connect_sandbox(&manifest.sandbox_id, TTL)?;
+            let sandbox = client.connect_sandbox(&manifest.sandbox_id, TTL, None)?;
             println!("Resuming session: {}", session.display());
             runtime.block_on(run_session(
                 Session {
@@ -296,7 +296,7 @@ fn finish(
         manifest.baseline.is_some(),
         "This session has no imported project to save"
     );
-    let sandbox = client.connect_sandbox(&manifest.sandbox_id, TTL)?;
+    let sandbox = client.connect_sandbox(&manifest.sandbox_id, TTL, None)?;
     let _lease = Lease::new(client, &sandbox.sandbox_id);
     runtime.block_on(save_and_close(client, session, manifest, &sandbox, true))
 }

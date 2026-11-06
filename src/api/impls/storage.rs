@@ -9,7 +9,8 @@ use agentenv_http_server::apis::storage::*;
 use agentenv_http_server::models;
 use agentenv_http_server::types::Nullable;
 
-use crate::repository::{StorageHealthReport, StorageHealthStatus};
+use crate::repository::{RepositoryError, StorageHealthReport, StorageHealthStatus};
+use crate::volume::gc::{self, StorageGcReport};
 
 use super::ApiImpl;
 
@@ -58,6 +59,27 @@ fn storage_health_model(report: StorageHealthReport, pending_dir: &Path) -> mode
     health
 }
 
+impl From<StorageGcReport> for models::StorageGcReport {
+    fn from(report: StorageGcReport) -> Self {
+        models::StorageGcReport {
+            marked_layers: report.marked_layers,
+            unreferenced_layers: report.unreferenced_layers,
+            deleted_layers: report.deleted_layers,
+            deleted_volumes: report.deleted_volumes,
+            bytes_freed: report.bytes_freed,
+            lease_held: report.lease_held,
+        }
+    }
+}
+
+fn gc_error_response(error: &RepositoryError) -> (i32, models::Error) {
+    if matches!(error, RepositoryError::InvalidRequest { .. }) {
+        (400, ApiImpl::error(400, error.to_string()))
+    } else {
+        (500, ApiImpl::error(500, error.to_string()))
+    }
+}
+
 #[async_trait]
 impl Storage<()> for ApiImpl {
     type Claims = super::Claims;
@@ -75,6 +97,41 @@ impl Storage<()> for ApiImpl {
                 storage_health_model(report, &self.volume_manager.pending_dir()),
             ),
         )
+    }
+
+    async fn storage_gc_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        body: &models::StorageGcRequest,
+    ) -> Result<StorageGcPostResponse, ()> {
+        // Host-local pending publications have objects in flight that the
+        // store cannot see yet; never sweep them.
+        let pins = self.volume_manager.gc_pins().await;
+        match gc::run(
+            self.snapshot_manager.repository().as_ref(),
+            &pins,
+            body.grace_secs,
+            body.dry_run.unwrap_or_default(),
+            gc::now_unix_ms(),
+        )
+        .await
+        {
+            Ok(report) => Ok(
+                StorageGcPostResponse::Status200_SuccessfullyRanStorageGarbageCollection(
+                    report.into(),
+                ),
+            ),
+            Err(error) => {
+                let (code, error) = gc_error_response(&error);
+                match code {
+                    400 => Ok(StorageGcPostResponse::Status400_BadRequest(error)),
+                    _ => Ok(StorageGcPostResponse::Status500_ServerError(error)),
+                }
+            }
+        }
     }
 }
 

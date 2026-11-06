@@ -240,6 +240,42 @@ impl Repository for OssRepository {
                 )
             })
     }
+
+    /// Garbage collection reads the primary only: naming objects that exist
+    /// solely on the fallback mirror would make a sweep delete the wrong
+    /// store's bytes, so refuse while the mirror serves reads.
+    async fn list_managed_layers(&self) -> RepositoryResult<Vec<(String, u64)>> {
+        if self.client.primary_unavailable() {
+            return Err(RepositoryError::StoreUnavailable {
+                reason: "store garbage collection requires primary object storage".to_owned(),
+            });
+        }
+        let prefix = BlobKey::LAYERS_DIR;
+        let objects = self
+            .client
+            .list_objects_primary(prefix)
+            .await
+            .map_err(|error| RepositoryError::backend(format!("list '{prefix}'"), error))?;
+        Ok(objects
+            .into_iter()
+            .filter_map(|(key, size)| {
+                key.strip_prefix(&format!("{prefix}/"))
+                    .filter(|digest| crate::digest::is_sha256_digest(digest))
+                    .map(|digest| (digest.to_owned(), size))
+            })
+            .collect())
+    }
+
+    async fn delete_managed_layer(&self, digest: &str) -> RepositoryResult<()> {
+        let object_key = BlobKey::Layer {
+            digest: digest.to_owned(),
+            role: LayerRole::Rootfs,
+        }
+        .path();
+        self.client.delete(&object_key).await.map_err(|error| {
+            RepositoryError::backend(format!("delete managed layer '{object_key}'"), error)
+        })
+    }
 }
 
 #[cfg(test)]

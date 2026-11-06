@@ -182,6 +182,19 @@ impl Repository for PosixFsRepository {
         };
         self.put_blob(&key, BlobBody::File(path)).await
     }
+
+    async fn list_managed_layers(&self) -> RepositoryResult<Vec<(String, u64)>> {
+        self.run_artifacts("list managed layers", |store| store.list_managed_layers())
+            .await
+    }
+
+    async fn delete_managed_layer(&self, digest: &str) -> RepositoryResult<()> {
+        let digest = digest.to_owned();
+        self.run_artifacts("delete managed layer", move |store| {
+            store.delete_managed_layer(&digest)
+        })
+        .await
+    }
 }
 
 async fn run_repository_blocking<T, F>(operation: &'static str, work: F) -> RepositoryResult<T>

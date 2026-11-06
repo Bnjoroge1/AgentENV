@@ -81,6 +81,7 @@ async fn cache_volume(api: &ApiImpl, name: &str, mode: VolumeMode, owner: &str) 
             } else {
                 Vec::new()
             },
+            gc_when_unaliased: false,
             deleting: false,
             parent_volume_id: None,
             publish_state: crate::volume::VolumePublishState::Published,

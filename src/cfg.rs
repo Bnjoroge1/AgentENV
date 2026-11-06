@@ -460,6 +460,14 @@ pub struct VolumeConfig {
     /// Maximum number of persistent volumes a sandbox may mount.
     #[config(default = 4usize)]
     pub max_volume_count: usize,
+    /// Byte budget for node-local volume layer data under `<volumes>/data/`.
+    /// `0` (default) disables eviction entirely, matching the previous
+    /// behaviour of keeping every materialized backing on disk.
+    #[config(default = 0u64)]
+    pub max_local_data_bytes: u64,
+    /// How often the node-local volume data evictor re-scans, in seconds.
+    #[config(default = 60u64)]
+    pub local_eviction_interval_secs: u64,
 }
 
 /// Managed scratch drive settings.

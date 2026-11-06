@@ -29,5 +29,5 @@ Administrators can change these limits in the [`[volume]` configuration](../../c
 Where to Go Next:
 
 - [Create and Mount Volumes](./create-and-mount.md) — create empty, forked, or image-backed volumes and mount them in sandboxes.
-- [Manage Volumes](./manage.md) — list, inspect, and delete volumes.
+- [Manage Volumes](./manage.md) — list, inspect, delete, and compact volumes and run store garbage collection.
 - [Sandbox Forks and Snapshots](./sandbox-forks-and-snapshots.md) — understand how mounted volumes behave during sandbox fork and snapshot operations.

@@ -174,7 +174,12 @@ where
             "/volumes/{volume_id}/promote",
             post(volumes_volume_id_promote_post::<I, A, E, C>),
         )
+        .route(
+            "/volumes/{volume_id}/compact",
+            post(volumes_volume_id_compact_post::<I, A, E, C>),
+        )
         .route("/storage/health", get(storage_health_get::<I, A, E, C>))
+        .route("/storage/gc", post(storage_gc_post::<I, A, E, C>))
         .with_state(api_impl)
 }
 
@@ -8707,4 +8712,215 @@ fn response_with_status_code_only(code: StatusCode) -> Result<Response, StatusCo
         .status(code)
         .body(Body::empty())
         .map_err(|_| code)
+}
+
+/// Build a JSON response from a model, mirroring the generated handlers.
+async fn json_response<T>(status: StatusCode, body: T) -> Result<Response, StatusCode>
+where
+    T: serde::Serialize + Send + 'static,
+{
+    let content = tokio::task::spawn_blocking(move || serde_json::to_vec(&body))
+        .await
+        .unwrap()
+        .map_err(|e| {
+            error!(error = ?e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(Body::from(content))
+        .map_err(|e| {
+            error!(error = ?e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+#[derive(validator::Validate)]
+#[allow(dead_code)]
+struct StorageGcPostBodyValidator<'a> {
+    #[validate(nested)]
+    body: &'a models::StorageGcRequest,
+}
+
+#[tracing::instrument(skip_all)]
+fn storage_gc_post_validation(
+    body: models::StorageGcRequest,
+) -> std::result::Result<(models::StorageGcRequest,), ValidationErrors> {
+    let b = StorageGcPostBodyValidator { body: &body };
+    b.validate()?;
+    Ok((body,))
+}
+
+/// StorageGcPost - POST /storage/gc
+#[tracing::instrument(skip_all)]
+async fn storage_gc_post<I, A, E, C>(
+    method: Method,
+    TypedHeader(host): TypedHeader<Host>,
+    cookies: CookieJar,
+    headers: HeaderMap,
+    State(api_impl): State<I>,
+    Json(body): Json<models::StorageGcRequest>,
+) -> Result<Response, StatusCode>
+where
+    I: AsRef<A> + Send + Sync,
+    A: apis::storage::Storage<E, Claims = C>
+        + apis::ApiKeyAuthHeader<Claims = C>
+        + apis::ApiAuthBasic<Claims = C>
+        + Send
+        + Sync,
+    E: std::fmt::Debug + Send + Sync + 'static,
+{
+    let claims_in_header = api_impl
+        .as_ref()
+        .extract_claims_from_header(&headers, "X-Team-ID")
+        .await;
+    let claims_in_auth_header = api_impl
+        .as_ref()
+        .extract_claims_from_auth_header(apis::BasicAuthKind::Bearer, &headers, "authorization")
+        .await;
+    let claims = None.or(claims_in_header).or(claims_in_auth_header);
+    let Some(claims) = claims else {
+        return response_with_status_code_only(StatusCode::UNAUTHORIZED);
+    };
+
+    #[allow(clippy::redundant_closure)]
+    let validation = tokio::task::spawn_blocking(move || storage_gc_post_validation(body))
+        .await
+        .unwrap();
+    let Ok((body,)) = validation else {
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Body::from(validation.unwrap_err().to_string()))
+            .map_err(|_| StatusCode::BAD_REQUEST);
+    };
+
+    let result = api_impl
+        .as_ref()
+        .storage_gc_post(&method, &host, &cookies, &claims, &body)
+        .await;
+
+    match result {
+        Ok(
+            apis::storage::StorageGcPostResponse::Status200_SuccessfullyRanStorageGarbageCollection(
+                body,
+            ),
+        ) => json_response(StatusCode::OK, body).await,
+        Ok(apis::storage::StorageGcPostResponse::Status400_BadRequest(body)) => {
+            json_response(StatusCode::BAD_REQUEST, body).await
+        }
+        Ok(apis::storage::StorageGcPostResponse::Status401_AuthenticationError(body)) => {
+            json_response(StatusCode::UNAUTHORIZED, body).await
+        }
+        Ok(apis::storage::StorageGcPostResponse::Status500_ServerError(body)) => {
+            json_response(StatusCode::INTERNAL_SERVER_ERROR, body).await
+        }
+        Err(why) => {
+            api_impl
+                .as_ref()
+                .handle_error(&method, &host, &cookies, why)
+                .await
+        }
+    }
+}
+
+#[derive(validator::Validate)]
+#[allow(dead_code)]
+struct VolumesVolumeIdCompactPostBodyValidator<'a> {
+    #[validate(nested)]
+    body: &'a models::VolumeCompactRequest,
+}
+
+#[tracing::instrument(skip_all)]
+fn volumes_volume_id_compact_post_validation(
+    path_params: models::VolumesVolumeIdCompactPostPathParams,
+    body: models::VolumeCompactRequest,
+) -> std::result::Result<
+    (
+        models::VolumesVolumeIdCompactPostPathParams,
+        models::VolumeCompactRequest,
+    ),
+    ValidationErrors,
+> {
+    path_params.validate()?;
+    let b = VolumesVolumeIdCompactPostBodyValidator { body: &body };
+    b.validate()?;
+    Ok((path_params, body))
+}
+
+/// VolumesVolumeIdCompactPost - POST /volumes/{volumeID}/compact
+#[tracing::instrument(skip_all)]
+async fn volumes_volume_id_compact_post<I, A, E, C>(
+    method: Method,
+    TypedHeader(host): TypedHeader<Host>,
+    cookies: CookieJar,
+    headers: HeaderMap,
+    Path(path_params): Path<models::VolumesVolumeIdCompactPostPathParams>,
+    State(api_impl): State<I>,
+    Json(body): Json<models::VolumeCompactRequest>,
+) -> Result<Response, StatusCode>
+where
+    I: AsRef<A> + Send + Sync,
+    A: apis::volumes::Volumes<E, Claims = C>
+        + apis::ApiKeyAuthHeader<Claims = C>
+        + apis::ApiAuthBasic<Claims = C>
+        + Send
+        + Sync,
+    E: std::fmt::Debug + Send + Sync + 'static,
+{
+    let claims_in_header = api_impl
+        .as_ref()
+        .extract_claims_from_header(&headers, "X-Team-ID")
+        .await;
+    let claims_in_auth_header = api_impl
+        .as_ref()
+        .extract_claims_from_auth_header(apis::BasicAuthKind::Bearer, &headers, "authorization")
+        .await;
+    let claims = None.or(claims_in_header).or(claims_in_auth_header);
+    let Some(claims) = claims else {
+        return response_with_status_code_only(StatusCode::UNAUTHORIZED);
+    };
+
+    #[allow(clippy::redundant_closure)]
+    let validation = tokio::task::spawn_blocking(move || {
+        volumes_volume_id_compact_post_validation(path_params, body)
+    })
+    .await
+    .unwrap();
+    let Ok((path_params, body)) = validation else {
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Body::from(validation.unwrap_err().to_string()))
+            .map_err(|_| StatusCode::BAD_REQUEST);
+    };
+
+    let result = api_impl
+        .as_ref()
+        .volumes_volume_id_compact_post(&method, &host, &cookies, &claims, &path_params, &body)
+        .await;
+
+    match result {
+        Ok(apis::volumes::VolumesVolumeIdCompactPostResponse::Status200_SuccessfullyCompactedTheVolumeAlias(
+            body,
+        )) => json_response(StatusCode::OK, body).await,
+        Ok(apis::volumes::VolumesVolumeIdCompactPostResponse::Status400_BadRequest(body)) => {
+            json_response(StatusCode::BAD_REQUEST, body).await
+        }
+        Ok(apis::volumes::VolumesVolumeIdCompactPostResponse::Status401_AuthenticationError(body)) => {
+            json_response(StatusCode::UNAUTHORIZED, body).await
+        }
+        Ok(apis::volumes::VolumesVolumeIdCompactPostResponse::Status404_NotFound(body)) => {
+            json_response(StatusCode::NOT_FOUND, body).await
+        }
+        Ok(apis::volumes::VolumesVolumeIdCompactPostResponse::Status412_AliasMovedDuringCompaction(body)) => {
+            json_response(StatusCode::PRECONDITION_FAILED, body).await
+        }
+        Ok(apis::volumes::VolumesVolumeIdCompactPostResponse::Status409_Conflict(body)) => {
+            json_response(StatusCode::CONFLICT, body).await
+        }
+        Ok(apis::volumes::VolumesVolumeIdCompactPostResponse::Status500_ServerError(body)) => {
+            json_response(StatusCode::INTERNAL_SERVER_ERROR, body).await
+        }
+        Err(why) => api_impl.as_ref().handle_error(&method, &host, &cookies, why).await,
+    }
 }

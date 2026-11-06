@@ -1,23 +1,29 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use overlaybd::config::{ImageConfig, LayerConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use self::gc::{pin_objects, unpin_objects};
 use crate::repository::backends::common::pending_layer_file_name;
-use crate::repository::{BlobKey, DocumentKey, LayerRole, Repository, RepositoryError};
+use crate::repository::{
+    BlobKey, BlobLocation, DocumentKey, LayerRole, Repository, RepositoryError,
+};
 use crate::snapshot::OverlaybdLayerRef;
+use crate::types::ManagedLayer;
 
 mod catalog;
+pub(crate) mod gc;
 pub use crate::types::VolumeMode;
 pub use catalog::{VolumeAliasMove, VolumeCatalog, VolumeRecordPage};
+pub use gc::{GcPins, StorageGcReport};
 
 pub const DEFAULT_VOLUME_SIZE_MB: u64 = 64 * 1024;
 pub const DEFAULT_VOLUME_PAGE_SIZE: usize = 100;
@@ -29,6 +35,35 @@ pub(crate) use crate::repository::is_valid_volume_component;
 pub struct VolumePage {
     pub records: Vec<VolumeRecord>,
     pub next_token: Option<String>,
+}
+
+/// Terminal state of one volume compaction attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VolumeCompactionState {
+    /// The alias was moved to a new single-layer volume.
+    Swapped,
+    /// The alias moved between chain resolution and the CAS; the newly built
+    /// volume was rolled back.
+    Conflict,
+    /// The alias target already has at most one layer; nothing to do.
+    Noop,
+}
+
+/// Outcome of compacting the layer chain behind a volume alias.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeCompaction {
+    pub state: VolumeCompactionState,
+    /// Number of backing layers on the alias target before compaction.
+    pub depth_before: usize,
+    /// Total declared size of the target's layers before compaction.
+    pub bytes_before: u64,
+    /// Size of the merged layer after compaction (`0` unless `state` is
+    /// `Swapped`).
+    pub bytes_after: u64,
+    /// Volume backing the alias after the attempt: the new volume id on
+    /// `Swapped`, the winning target on `Conflict`, the unchanged target on
+    /// `Noop`.
+    pub target: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -69,6 +104,12 @@ pub struct VolumeRecord {
     /// Repository-owned layers; the image config path is only a node-local cache.
     pub backing_layers: Vec<OverlaybdLayerRef>,
     pub read_only_mounts: Vec<String>,
+    /// Whether store-level GC may delete this volume once no external alias
+    /// targets it, it is not reserved, and the grace period has passed.
+    /// Defaults to `false` so records written before this field existed keep
+    /// the historical never-collected behaviour.
+    #[serde(default)]
+    pub gc_when_unaliased: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) deleting: bool,
     /// Volume this chain was cloned or published from, when known.
@@ -123,6 +164,32 @@ impl VolumeRecord {
             ));
         }
         Ok(())
+    }
+
+    /// Builds the repository record for a compacted successor: same identity
+    /// fields and GC opt-in as this volume, backed by exactly `layer`. The
+    /// generated name uses only volume-component-safe characters so it can be
+    /// claimed in the volume alias namespace.
+    pub(crate) fn compacted_successor(&self, layer: OverlaybdLayerRef) -> Self {
+        VolumeRecord {
+            id: format!("vol_{}", Uuid::now_v7().simple()),
+            name: format!("compact-{}", Uuid::now_v7().simple()),
+            mode: self.mode,
+            size_mb: self.size_mb,
+            // The merged layer is uploaded after the record exists so a
+            // concurrent sweep treats the in-progress compaction as a root.
+            status: VolumeStatus::Uploading,
+            reserved_by_sandbox_id: None,
+            backing_image_config: None,
+            backing_layers: vec![layer],
+            read_only_mounts: Vec::new(),
+            gc_when_unaliased: self.gc_when_unaliased,
+            deleting: false,
+            // The successor replaces this volume as the alias target; keep the
+            // lineage so outage-mode chain walks and GC see the parent.
+            parent_volume_id: Some(self.id.clone()),
+            publish_state: VolumePublishState::Published,
+        }
     }
 }
 
@@ -197,6 +264,15 @@ pub struct VolumeManager {
     limits: VolumeLimits,
 }
 
+/// Node-local volume data eviction policy. `max_local_data_bytes == 0`
+/// disables eviction entirely (the historical behaviour of keeping every
+/// materialized backing on disk).
+#[derive(Clone, Copy, Debug)]
+pub struct VolumeEviction {
+    pub max_local_data_bytes: u64,
+    pub interval: Duration,
+}
+
 /// Pending-publish record persisted at `<volumes root>/pending/<volume_id>.json`.
 /// The JSON shape is contractual — the host-eviction code pins every digest
 /// listed in `layers`, so do not add or rename fields.
@@ -230,6 +306,7 @@ struct LocalVolumeLease {
 pub struct VolumeLimits {
     pub max_size_mb: u64,
     pub max_mounts: usize,
+    pub eviction: VolumeEviction,
 }
 
 impl Default for VolumeLimits {
@@ -238,6 +315,10 @@ impl Default for VolumeLimits {
         Self {
             max_size_mb: config.max_size_mb,
             max_mounts: config.max_volume_count,
+            eviction: VolumeEviction {
+                max_local_data_bytes: config.max_local_data_bytes,
+                interval: Duration::from_secs(config.local_eviction_interval_secs.max(1)),
+            },
         }
     }
 }
@@ -272,6 +353,30 @@ impl VolumeManager {
             limits,
         };
         manager.load_local_records().await;
+        if manager.limits.eviction.max_local_data_bytes > 0 {
+            // `tokio::time::interval` panics on a zero period; callers clamp
+            // both the config default and explicit limits to one second. The
+            // task is detached: dropping its handle does not stop the sweeper.
+            let period = manager.limits.eviction.interval.max(Duration::from_secs(1));
+            let sweeper = manager.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(period);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // The first tick completes immediately; sweep on the interval
+                // instead of while startup recovery is still running.
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    match sweeper.evict_local_data().await {
+                        Ok(0) => {}
+                        Ok(freed) => debug!(bytes = freed, "reclaimed node-local volume data"),
+                        Err(error) => {
+                            warn!(%error, "node-local volume data eviction sweep failed")
+                        }
+                    }
+                }
+            });
+        }
         Ok(manager)
     }
 
@@ -330,6 +435,39 @@ impl VolumeManager {
 
     pub fn limits(&self) -> VolumeLimits {
         self.limits
+    }
+
+    /// Returns the repository backing this manager.
+    pub fn repository(&self) -> Arc<dyn Repository> {
+        Arc::clone(&self.repository)
+    }
+
+    /// Objects this host holds that a store sweep must not delete: every
+    /// pending publication's volume, its parent, and its staged managed-layer
+    /// digests. Partially uploaded pending layers are otherwise invisible to
+    /// the store's live set until the deferred publisher finishes.
+    pub async fn gc_pins(&self) -> GcPins {
+        let mut pins = GcPins::default();
+        let pending_dir = self.pending_dir();
+        let mut entries = match tokio::fs::read_dir(&pending_dir).await {
+            Ok(entries) => entries,
+            Err(_) => return pins,
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension() != Some(std::ffi::OsStr::new("json")) {
+                continue;
+            }
+            let Some(pending) = self.read_json_file::<PendingPublishRecord>(&path).await else {
+                continue;
+            };
+            pins.volume_ids.push(pending.volume_id);
+            if let Some(parent) = pending.parent_volume_id {
+                pins.volume_ids.push(parent);
+            }
+            pins.layer_digests.extend(pending.layers);
+        }
+        pins
     }
 
     /// Resolves `reference` to a record. Resolution order:
@@ -582,6 +720,450 @@ impl VolumeManager {
         Ok(record)
     }
 
+    /// Evicts node-local volume data under `<root>/data/` until it fits within
+    /// [`VolumeEviction::max_local_data_bytes`], least recently modified first.
+    ///
+    /// Eviction is a cache operation: committed backings are re-materialized
+    /// from the repository on their next use. Data that this host cannot
+    /// re-fetch is pinned instead:
+    ///
+    /// * volumes with a local reservation, read-only mount, or in-flight
+    ///   publication,
+    /// * volumes created on this host whose backing has not been published yet
+    ///   (`backing_layers` is empty),
+    /// * volumes named by a pending publication record under `<root>/pending/`
+    ///   together with their parent, and
+    /// * any directory holding a layer file named by a pending record's
+    ///   `layers` digests.
+    ///
+    /// Returns the number of bytes freed. The budget is soft: bytes held by
+    /// pinned directories still count, so the sweep can end above it.
+    ///
+    /// [`VolumeManager::open_with_repository_and_limits`] starts a background
+    /// task that runs this sweep every [`VolumeEviction::interval`]; the
+    /// interval sweep is the only automatic trigger, so callers that need a
+    /// sweep sooner call this directly.
+    pub async fn evict_local_data(&self) -> Result<u64, VolumeError> {
+        let budget = self.limits.eviction.max_local_data_bytes;
+        if budget == 0 {
+            return Ok(0);
+        }
+        let pinned = self.pinned_local_volumes().await;
+        let data_root = self.root.join("data");
+        let mut entries = match tokio::fs::read_dir(&data_root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(VolumeError::Storage(error.to_string())),
+        };
+        let mut candidates = Vec::new();
+        let mut total = 0u64;
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(
+                        path = %data_root.display(),
+                        %error,
+                        "failed to enumerate node-local volume data"
+                    );
+                    break;
+                }
+            };
+            let file_type = match entry.file_type().await {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    warn!(
+                        path = %entry.path().display(),
+                        %error,
+                        "failed to inspect node-local volume data"
+                    );
+                    continue;
+                }
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .await
+                .ok()
+                .and_then(|metadata| metadata.modified().ok());
+            let (size, holds_pinned_layer) =
+                local_data_size(&entry.path(), &pinned.layer_files).await;
+            total = total.saturating_add(size);
+            let volume_id = entry.file_name().to_string_lossy().into_owned();
+            if pinned.volume_ids.contains(&volume_id) || holds_pinned_layer {
+                continue;
+            }
+            candidates.push(LocalDataCandidate {
+                volume_id,
+                path: entry.path(),
+                size,
+                modified,
+            });
+        }
+        // Oldest first; entries without a readable mtime sort as oldest.
+        candidates.sort_by_key(|candidate| candidate.modified);
+
+        let mut freed = 0u64;
+        for candidate in candidates {
+            if total <= budget {
+                break;
+            }
+            match tokio::fs::remove_dir_all(&candidate.path).await {
+                Ok(()) => {
+                    total = total.saturating_sub(candidate.size);
+                    freed = freed.saturating_add(candidate.size);
+                    self.forget_local_backing(&candidate.volume_id, &candidate.path)
+                        .await;
+                    debug!(
+                        volume_id = %candidate.volume_id,
+                        bytes = candidate.size,
+                        "evicted node-local volume data"
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    total = total.saturating_sub(candidate.size);
+                }
+                Err(error) => {
+                    warn!(
+                        volume_id = %candidate.volume_id,
+                        path = %candidate.path.display(),
+                        %error,
+                        "failed to evict node-local volume data"
+                    );
+                }
+            }
+        }
+        if freed > 0 {
+            info!(
+                budget_bytes = budget,
+                resident_bytes = total,
+                freed_bytes = freed,
+                "evicted node-local volume data"
+            );
+        } else {
+            debug!(
+                budget_bytes = budget,
+                resident_bytes = total,
+                "node-local volume data within budget"
+            );
+        }
+        Ok(freed)
+    }
+
+    /// Collects the volume ids and layer file names whose node-local data must
+    /// survive a sweep.
+    async fn pinned_local_volumes(&self) -> PinnedLocalVolumes {
+        let mut pinned = PinnedLocalVolumes::default();
+        {
+            let records = self.records.read().await;
+            for (volume_id, record) in records.iter() {
+                if record.reserved_by_sandbox_id.is_some()
+                    || !record.read_only_mounts.is_empty()
+                    || record.status == VolumeStatus::Uploading
+                    || record.backing_layers.is_empty()
+                {
+                    pinned.volume_ids.insert(volume_id.clone());
+                }
+            }
+        }
+        let pending_root = self.root.join("pending");
+        let mut entries = match tokio::fs::read_dir(&pending_root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return pinned,
+            Err(error) => {
+                warn!(
+                    path = %pending_root.display(),
+                    %error,
+                    "failed to enumerate pending volume records"
+                );
+                return pinned;
+            }
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(
+                        path = %pending_root.display(),
+                        %error,
+                        "failed to enumerate pending volume records"
+                    );
+                    break;
+                }
+            };
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            match self.read_json_file::<PendingPublishRecord>(&path).await {
+                Some(record) => {
+                    // Pending layers are pinned because eviction maps a layer
+                    // digest to the local file holding its bytes: the pending
+                    // volume's directory carries them, and its parent's does
+                    // too for the layers it was built from.
+                    pinned.volume_ids.insert(record.volume_id);
+                    if let Some(parent_volume_id) = record.parent_volume_id {
+                        pinned.volume_ids.insert(parent_volume_id);
+                    }
+                    for digest in record.layers {
+                        pinned.layer_files.insert(pending_layer_file_name(&digest));
+                    }
+                }
+                None => pin_local_data_by_stem(&mut pinned.volume_ids, &path),
+            }
+        }
+        pinned
+    }
+
+    /// Drops a volume's cached record when its materialized backing lived in
+    /// the evicted directory, so the next use re-fetches it from the
+    /// repository instead of trusting the stale local path.
+    async fn forget_local_backing(&self, volume_id: &str, directory: &Path) {
+        let stale = self
+            .records
+            .read()
+            .await
+            .get(volume_id)
+            .is_some_and(|record| {
+                record
+                    .backing_image_config
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(directory))
+            });
+        if stale {
+            self.records.write().await.remove(volume_id);
+        }
+    }
+
+    /// Merges the layer chain behind `alias` into a single managed layer,
+    /// publishes a successor volume backed by it, and CAS-moves the alias to
+    /// that volume.
+    ///
+    /// The pre-existing chain is never modified: the merged layer is new, and
+    /// its ancestors are reclaimed by store garbage collection once no live
+    /// record references them. A lost compare-and-swap rolls the successor
+    /// record back and reports the winning target.
+    pub async fn compact(&self, alias: &str) -> Result<VolumeCompaction, VolumeError> {
+        validate_alias(alias)?;
+        if self.primary_unavailable() {
+            return Err(VolumeError::StoreUnavailable(
+                "volume compaction requires primary object storage".to_owned(),
+            ));
+        }
+        let target_bytes = self
+            .repository
+            .get_document(DocumentKey::VolumeAlias(alias.to_owned()))
+            .await
+            .map_err(repository_error)?
+            .ok_or_else(|| VolumeError::NotFound(alias.to_owned()))?;
+        let target: String = serde_json::from_slice(&target_bytes)
+            .map_err(|error| VolumeError::Storage(format!("parse volume alias: {error}")))?;
+        validate_volume_id(&target)?;
+        let record = self.get(&target).await?;
+        let depth_before = record.backing_layers.len();
+        let bytes_before: u64 = record
+            .backing_layers
+            .iter()
+            .map(|layer| match layer {
+                OverlaybdLayerRef::Managed(managed) => managed.size,
+                OverlaybdLayerRef::External(external) => external.size,
+            })
+            .sum();
+        if depth_before <= 1 {
+            return Ok(VolumeCompaction {
+                state: VolumeCompactionState::Noop,
+                depth_before,
+                bytes_before,
+                bytes_after: 0,
+                target: Some(record.id),
+            });
+        }
+        match record.status {
+            VolumeStatus::Uploading => return Err(VolumeError::Uploading(record.id.clone())),
+            VolumeStatus::Failed => return Err(VolumeError::Failed(record.id.clone())),
+            VolumeStatus::Ready => {}
+        }
+        if record.publish_state != VolumePublishState::Published {
+            return Err(VolumeError::PendingPublish(format!(
+                "volume '{}' is not in the shared store",
+                record.id
+            )));
+        }
+
+        let scratch = self.data_dir(&format!("compact-{}", Uuid::now_v7().simple()));
+        tokio::fs::create_dir_all(&scratch)
+            .await
+            .map_err(|error| VolumeError::Storage(error.to_string()))?;
+        let result = self
+            .compact_record(alias, &record, depth_before, bytes_before, &scratch)
+            .await;
+        if let Err(error) = tokio::fs::remove_dir_all(&scratch).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    path = %scratch.display(),
+                    %error,
+                    "failed to clean volume compaction scratch dir"
+                );
+            }
+        }
+        result
+    }
+
+    async fn compact_record(
+        &self,
+        alias: &str,
+        record: &VolumeRecord,
+        depth_before: usize,
+        bytes_before: u64,
+        scratch: &Path,
+    ) -> Result<VolumeCompaction, VolumeError> {
+        let mut layers = Vec::with_capacity(depth_before);
+        for (index, layer) in record.backing_layers.iter().enumerate() {
+            let OverlaybdLayerRef::Managed(managed) = layer else {
+                return Err(VolumeError::Storage(
+                    "compaction of external volume layers is unsupported".to_owned(),
+                ));
+            };
+            let key = BlobKey::Layer {
+                digest: managed.digest.clone(),
+                role: LayerRole::Rootfs,
+            };
+            let path = match self
+                .repository
+                .locate_blob(&key)
+                .map_err(repository_error)?
+            {
+                BlobLocation::Local(path) if path.exists() => path,
+                _ => {
+                    let destination = scratch.join(format!("{index}.commit"));
+                    self.repository
+                        .fetch_blob(&key, &destination)
+                        .await
+                        .map_err(repository_error)?;
+                    destination
+                }
+            };
+            layers.push(LayerConfig {
+                file: path.display().to_string(),
+                ..LayerConfig::default()
+            });
+        }
+
+        let output = scratch.join("compacted.commit");
+        let mode = crate::overlaybd::OverlaybdCompactOutput::from_publish_compression_config(
+            &self.repository.publish_policy().compression,
+        );
+        let merged_path = crate::overlaybd::compact_layers(&layers, &output, mode)
+            .await
+            .map_err(|error| VolumeError::Storage(format!("compact volume layers: {error:#}")))?
+            .ok_or_else(|| {
+                VolumeError::Storage(format!(
+                    "volume '{}' compaction produced no output",
+                    record.id
+                ))
+            })?;
+        let prepared =
+            crate::snapshot::recontainerize::prepare_layer_upload(&merged_path, mode, None)
+                .await
+                .map_err(repository_error)?;
+        let merged = ManagedLayer {
+            digest: prepared.digest().to_owned(),
+            size: prepared.size(),
+            uuid: None,
+        };
+        let successor = record.compacted_successor(OverlaybdLayerRef::Managed(merged.clone()));
+        let pin = vec![merged.digest.clone()];
+        pin_objects(
+            self.repository.as_ref(),
+            &successor.id,
+            Some(&record.id),
+            &pin,
+        )
+        .await
+        .map_err(repository_error)?;
+
+        let outcome = async {
+            self.repository
+                .create_volume(successor.clone())
+                .await
+                .map_err(repository_error)?;
+            self.repository
+                .upload_managed_layer(&merged.digest, prepared.path())
+                .await
+                .map_err(repository_error)?;
+            let mut ready = successor.clone();
+            ready.status = VolumeStatus::Ready;
+            self.repository
+                .put_volume(ready)
+                .await
+                .map_err(repository_error)?;
+            match catalog::promote_alias(
+                self.repository.as_ref(),
+                alias,
+                &successor.id,
+                Some(&record.id),
+            )
+            .await
+            .map_err(repository_error)?
+            {
+                VolumeAliasMove::Promoted => Ok(VolumeCompaction {
+                    state: VolumeCompactionState::Swapped,
+                    depth_before,
+                    bytes_before,
+                    bytes_after: merged.size,
+                    target: Some(successor.id.clone()),
+                }),
+                VolumeAliasMove::Conflict { current_target } => {
+                    warn!(
+                        volume_id = %successor.id,
+                        alias = %alias,
+                        current_target = %current_target,
+                        "compaction lost the alias CAS; rolling back the successor"
+                    );
+                    if let Err(error) = self.repository.delete_volume(&successor.id).await {
+                        warn!(
+                            volume_id = %successor.id,
+                            %error,
+                            "failed to roll back compacted volume after alias conflict"
+                        );
+                    }
+                    Ok(VolumeCompaction {
+                        state: VolumeCompactionState::Conflict,
+                        depth_before,
+                        bytes_before,
+                        bytes_after: 0,
+                        target: (!current_target.is_empty()).then_some(current_target),
+                    })
+                }
+            }
+        }
+        .await;
+        if let Err(error) = unpin_objects(self.repository.as_ref(), &successor.id).await {
+            warn!(
+                volume_id = %successor.id,
+                %error,
+                "failed to remove compaction pin"
+            );
+        }
+        if outcome.is_err() {
+            // The merged layer may be partially uploaded; the record exists
+            // only when create_volume succeeded. Never leave an Uploading
+            // record that would root garbage forever.
+            if let Err(error) = self.repository.delete_volume(&successor.id).await {
+                debug!(
+                    volume_id = %successor.id,
+                    %error,
+                    "no compacted successor record to roll back"
+                );
+            }
+        }
+        outcome
+    }
+
     pub async fn create(
         &self,
         name: String,
@@ -590,6 +1172,21 @@ impl VolumeManager {
         source_config: Option<PathBuf>,
         size_mb: u64,
     ) -> Result<VolumeRecord, VolumeError> {
+        self.create_with_options(name, mode, from_volume, source_config, size_mb, false)
+            .await
+    }
+
+    /// Creates a volume like [`VolumeManager::create`], additionally carrying
+    /// the `gc_when_unaliased` opt-in persisted on the volume record.
+    pub async fn create_with_options(
+        &self,
+        name: String,
+        mode: VolumeMode,
+        from_volume: Option<String>,
+        source_config: Option<PathBuf>,
+        size_mb: u64,
+        gc_when_unaliased: bool,
+    ) -> Result<VolumeRecord, VolumeError> {
         self.create_with_source_owner(
             name,
             mode,
@@ -597,6 +1194,7 @@ impl VolumeManager {
             source_config,
             size_mb,
             None,
+            gc_when_unaliased,
         )
         .await
     }
@@ -617,10 +1215,12 @@ impl VolumeManager {
             None,
             size_mb,
             Some(owner),
+            false,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_with_source_owner(
         &self,
         name: String,
@@ -629,6 +1229,7 @@ impl VolumeManager {
         source_config: Option<PathBuf>,
         size_mb: u64,
         reserved_owner: Option<&str>,
+        gc_when_unaliased: bool,
     ) -> Result<VolumeRecord, VolumeError> {
         validate_name(&name)?;
         if size_mb == 0 {
@@ -718,6 +1319,7 @@ impl VolumeManager {
             backing_image_config,
             backing_layers,
             read_only_mounts: Vec::new(),
+            gc_when_unaliased,
             deleting: false,
             parent_volume_id,
             publish_state: VolumePublishState::Published,
@@ -821,6 +1423,7 @@ impl VolumeManager {
             None,
             size_mb,
             Some(child_owner),
+            false,
         )
         .await
     }
@@ -857,6 +1460,7 @@ impl VolumeManager {
             backing_image_config: None,
             backing_layers,
             read_only_mounts: Vec::new(),
+            gc_when_unaliased: false,
             deleting: false,
             parent_volume_id: None,
             publish_state: VolumePublishState::Published,
@@ -1714,9 +2318,24 @@ impl VolumeManager {
                 }
             }
             // The published record's layers stay: they describe the chain the
-            // volume was cloned from and may pin shared ancestors.
+            // volume was cloned from and may pin shared ancestors. The store
+            // reservation is released here (the commit path does it through
+            // replace_owner_for); on outage it lingers until reconcile.
             self.release_local_owner(volume_id, owner).await?;
             self.records.write().await.remove(volume_id);
+            match self
+                .repository
+                .replace_volume_owner_for(volume_id, owner, None)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    let error = repository_error(error);
+                    if !matches!(error, VolumeError::StoreUnavailable(_)) {
+                        return Err(error);
+                    }
+                }
+            }
             info!(volume_id = %volume_id, "volume backing discarded without upload");
         }
         Ok(())
@@ -1988,6 +2607,88 @@ impl VolumeManager {
     }
 }
 
+/// Volume ids and layer file names pinned against a node-local data sweep.
+#[derive(Default)]
+struct PinnedLocalVolumes {
+    volume_ids: HashSet<String>,
+    /// File names ([`pending_layer_file_name`]) of staged layer bytes.
+    layer_files: HashSet<String>,
+}
+
+/// One node-local volume data directory eligible for eviction.
+struct LocalDataCandidate {
+    volume_id: String,
+    path: PathBuf,
+    size: u64,
+    /// Directory mtime; `None` when unavailable, treated as oldest.
+    modified: Option<SystemTime>,
+}
+
+/// Recursively sums the regular-file bytes below `directory` and reports
+/// whether any file is named by `pinned_files`. Hard-linked layers are counted
+/// once per directory, so this can over-estimate what a removal actually
+/// frees; erring high only evicts earlier.
+async fn local_data_size(directory: &Path, pinned_files: &HashSet<String>) -> (u64, bool) {
+    let mut total = 0u64;
+    let mut holds_pinned = false;
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                debug!(
+                    path = %directory.display(),
+                    %error,
+                    "failed to size node-local volume data"
+                );
+                continue;
+            }
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    debug!(
+                        path = %directory.display(),
+                        %error,
+                        "failed to size node-local volume data"
+                    );
+                    break;
+                }
+            };
+            if !holds_pinned
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| pinned_files.contains(name))
+            {
+                holds_pinned = true;
+            }
+            match entry.file_type().await {
+                Ok(file_type) if file_type.is_dir() => stack.push(entry.path()),
+                Ok(file_type) if file_type.is_file() => {
+                    if let Ok(metadata) = entry.metadata().await {
+                        total = total.saturating_add(metadata.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (total, holds_pinned)
+}
+
+/// Pins the volume id named by a pending record's file name when the record
+/// itself cannot be parsed.
+fn pin_local_data_by_stem(pinned: &mut HashSet<String>, path: &Path) {
+    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        if is_valid_volume_component(stem) {
+            pinned.insert(stem.to_owned());
+        }
+    }
+}
+
 fn repository_error(error: RepositoryError) -> VolumeError {
     match error {
         RepositoryError::VolumeNotFound { lookup } => VolumeError::NotFound(lookup),
@@ -2074,19 +2775,25 @@ fn local_host_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
 
+    use overlaybd::backend::local::LocalFile;
     use overlaybd::config::{ImageConfig, LayerConfig};
+    use overlaybd::index_file::{CommitArgs, LSMTFile};
+    use overlaybd::virtual_file::VirtualFile;
 
     use super::{
-        PendingPublishRecord, VolumeError, VolumeManager, VolumeMode, VolumePublishState,
-        VolumeRecord, VolumeStatus,
+        pending_layer_file_name, PendingPublishRecord, VolumeCompactionState, VolumeError,
+        VolumeEviction, VolumeLimits, VolumeManager, VolumeMode, VolumePublishState, VolumeRecord,
+        VolumeStatus,
     };
     use crate::digest::sha256_digest;
     use crate::repository::{DocumentKey, RepositoryError};
     use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
     use crate::snapshot::{ManagedLayer, OverlaybdLayerRef};
-    use crate::volume::{catalog, VolumeAliasMove};
+    use crate::volume::{catalog, VolumeAliasMove, VolumeCatalog};
 
     async fn manager_at(root: &Path) -> VolumeManager {
         let backend = PosixFsBackend::new(PosixFsBackendConfig {
@@ -2098,6 +2805,110 @@ mod tests {
         VolumeManager::open_with_repository(root.join("volumes/catalog"), backend.repository())
             .await
             .expect("volume manager")
+    }
+
+    /// Opens a manager whose eviction budget is `max_local_data_bytes`, with a
+    /// sweep interval long enough that only explicit sweeps run during a test.
+    async fn manager_with_budget(root: &Path, max_local_data_bytes: u64) -> VolumeManager {
+        let backend = PosixFsBackend::new(PosixFsBackendConfig {
+            root: root.join("repository"),
+            cache_root: Some(root.join("cache")),
+            runtime_cache_root: Some(root.join("runtime")),
+        })
+        .expect("POSIX snapshot backend");
+        VolumeManager::open_with_repository_and_limits(
+            root.join("volumes/catalog"),
+            backend.repository(),
+            VolumeLimits {
+                eviction: VolumeEviction {
+                    max_local_data_bytes,
+                    interval: Duration::from_secs(3600),
+                },
+                ..VolumeLimits::default()
+            },
+        )
+        .await
+        .expect("volume manager")
+    }
+
+    /// Creates `bytes` of node-local volume data under the manager root.
+    fn write_local_data(root: &Path, volume_id: &str, bytes: usize) -> PathBuf {
+        let directory = root.join("volumes/data").join(volume_id);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("base.commit"), vec![0u8; bytes]).unwrap();
+        directory
+    }
+
+    fn set_directory_modified(directory: &Path, modified: SystemTime) {
+        std::fs::File::open(directory)
+            .expect("open volume data directory")
+            .set_modified(modified)
+            .expect("set volume data directory mtime");
+    }
+
+    /// One sealed raw overlaybd layer holding the given page writes.
+    async fn sealed_layer(dir: &Path, name: &str, vsize: u64, writes: &[(u64, u8)]) -> PathBuf {
+        let data = Arc::new(
+            LocalFile::new(dir.join(format!("{name}.data"))).expect("create layer data file"),
+        );
+        let index = Arc::new(
+            LocalFile::new(dir.join(format!("{name}.index"))).expect("create layer index file"),
+        );
+        let layer = LSMTFile::create(data, Some(index), vsize, false)
+            .await
+            .expect("create layer");
+        for (offset, byte) in writes {
+            layer
+                .write_at(*offset, &[*byte; 4096])
+                .await
+                .expect("write layer page");
+        }
+        let commit_path = dir.join(format!("{name}.commit"));
+        let output: Arc<dyn VirtualFile> =
+            Arc::new(LocalFile::new(&commit_path).expect("create layer commit output"));
+        layer
+            .commit_with_args(CommitArgs::new(output))
+            .await
+            .expect("commit raw layer");
+        commit_path
+    }
+
+    /// Creates a published two-layer volume and moves `alias` onto it.
+    async fn two_layer_chain(root: &Path, manager: &VolumeManager) -> VolumeRecord {
+        let vsize = 3 * 4096u64;
+        let base = sealed_layer(root, "chain-base", vsize, &[(0, 0x11)]).await;
+        let top = sealed_layer(root, "chain-top", vsize, &[(4096, 0x22)]).await;
+        let config = ImageConfig {
+            lowers: vec![
+                LayerConfig {
+                    file: base.to_string_lossy().into_owned(),
+                    ..LayerConfig::default()
+                },
+                LayerConfig {
+                    file: top.to_string_lossy().into_owned(),
+                    ..LayerConfig::default()
+                },
+            ],
+            ..ImageConfig::default()
+        };
+        let path = root.join("chain-source.json");
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let record = manager
+            .create(
+                "chain".to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                Some(path),
+                1024,
+            )
+            .await
+            .expect("publish chain volume");
+        assert_eq!(record.backing_layers.len(), 2);
+        manager
+            .promote(&record.id, "cache-head", None)
+            .await
+            .expect("promote chain alias");
+        record
     }
 
     async fn published_volume(root: &Path, manager: &VolumeManager) -> VolumeRecord {
@@ -2449,6 +3260,7 @@ mod tests {
                 backing_image_config: None,
                 backing_layers: Vec::new(),
                 read_only_mounts: Vec::new(),
+                gc_when_unaliased: false,
                 deleting: false,
                 parent_volume_id: None,
                 publish_state: VolumePublishState::Pending,
@@ -2493,6 +3305,7 @@ mod tests {
                 uuid: None,
             })],
             read_only_mounts: Vec::new(),
+            gc_when_unaliased: false,
             deleting: false,
             parent_volume_id: None,
             publish_state: VolumePublishState::Pending,
@@ -2636,5 +3449,281 @@ mod tests {
                 .mode,
             VolumeMode::ReadOnly
         );
+    }
+
+    #[tokio::test]
+    async fn compact_swaps_alias_to_a_single_layer_successor() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_at(temp.path()).await;
+        let record = two_layer_chain(temp.path(), &manager).await;
+
+        let compacted = manager.compact("cache-head").await.expect("compact");
+        assert_eq!(compacted.state, VolumeCompactionState::Swapped);
+        assert_eq!(compacted.depth_before, 2);
+        assert!(compacted.bytes_before > 0);
+        assert!(compacted.bytes_after > 0);
+        let successor_id = compacted.target.clone().expect("successor id");
+
+        let successor = manager.get(&successor_id).await.expect("successor record");
+        assert_eq!(successor.backing_layers.len(), 1);
+        assert_eq!(
+            successor.parent_volume_id.as_deref(),
+            Some(record.id.as_str())
+        );
+        assert_eq!(
+            manager.get("cache-head").await.expect("alias target").id,
+            successor.id
+        );
+        // The previous chain is untouched and remains usable.
+        let previous = manager.get(&record.id).await.expect("old record");
+        assert_eq!(previous.backing_layers, record.backing_layers);
+
+        let noop = manager.compact("cache-head").await.expect("second compact");
+        assert_eq!(noop.state, VolumeCompactionState::Noop);
+        assert_eq!(noop.depth_before, 1);
+        assert_eq!(noop.bytes_after, 0);
+        assert_eq!(noop.target.as_deref(), Some(successor.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn compact_rejects_unknown_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_at(temp.path()).await;
+
+        assert!(matches!(
+            manager.compact("missing-head").await,
+            Err(VolumeError::NotFound(alias)) if alias == "missing-head"
+        ));
+        assert!(matches!(
+            manager.compact("../escape").await,
+            Err(VolumeError::InvalidAlias(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn eviction_pins_pending_volume_and_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        // The three data directories total 192 bytes; a 100 byte budget can
+        // only be met by evicting the single unpinned one.
+        let manager = manager_with_budget(temp.path(), 100).await;
+        for volume_id in ["vol_a", "vol_b", "vol_c"] {
+            write_local_data(temp.path(), volume_id, 64);
+        }
+        let pending = temp.path().join("volumes/pending");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(
+            pending.join("vol_c.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "volumeId": "vol_c",
+                "parentVolumeId": "vol_b",
+                "alias": "cache-0000000000000000",
+                "expectedTarget": serde_json::Value::Null,
+                "layers": ["sha256:abc"],
+                "createdAtUnixMs": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(manager.evict_local_data().await.unwrap(), 64);
+        assert!(!manager.data_dir("vol_a").exists());
+        assert!(manager.data_dir("vol_b").exists());
+        assert!(manager.data_dir("vol_c").exists());
+    }
+
+    #[tokio::test]
+    async fn eviction_never_evicts_a_pending_layers_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 1).await;
+        let pinned = write_local_data(temp.path(), "vol_pinned", 64);
+        // A directory holding a file named by a pending record's layer digest
+        // must survive even when the volume id itself is not pinned.
+        std::fs::write(
+            pinned.join(pending_layer_file_name("sha256:abc")),
+            vec![0u8; 32],
+        )
+        .unwrap();
+        let candidate = write_local_data(temp.path(), "vol_other", 64);
+        let pending = temp.path().join("volumes/pending");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(
+            pending.join("vol_pending.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "volumeId": "vol_pending",
+                "parentVolumeId": serde_json::Value::Null,
+                "alias": serde_json::Value::Null,
+                "expectedTarget": serde_json::Value::Null,
+                "layers": ["sha256:abc"],
+                "createdAtUnixMs": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let freed = manager.evict_local_data().await.unwrap();
+        assert!(pinned.exists());
+        assert!(!candidate.exists());
+        assert!(freed > 0);
+    }
+
+    #[tokio::test]
+    async fn eviction_pins_pending_volume_by_file_stem_when_record_is_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 100).await;
+        let pinned = write_local_data(temp.path(), "vol_pinned", 64);
+        let candidate = write_local_data(temp.path(), "vol_other", 64);
+        let pending = temp.path().join("volumes/pending");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(pending.join("vol_pinned.json"), b"not json").unwrap();
+
+        assert_eq!(manager.evict_local_data().await.unwrap(), 64);
+        assert!(pinned.exists());
+        assert!(!candidate.exists());
+    }
+
+    #[tokio::test]
+    async fn eviction_never_removes_reserved_volume_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 1).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        manager.reserve(&volume.id, "sandbox-1").await.unwrap();
+
+        assert!(manager.data_dir(&volume.id).exists());
+        assert_eq!(manager.evict_local_data().await.unwrap(), 0);
+        assert!(manager.data_dir(&volume.id).exists());
+    }
+
+    #[tokio::test]
+    async fn eviction_never_removes_unpublished_local_volume_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 1).await;
+        let directory = write_local_data(temp.path(), "vol_local", 64);
+        manager
+            .cache_record(VolumeRecord {
+                id: "vol_local".to_owned(),
+                name: "local".to_owned(),
+                mode: VolumeMode::Exclusive,
+                size_mb: 1024,
+                status: VolumeStatus::Ready,
+                reserved_by_sandbox_id: None,
+                backing_image_config: Some(directory.join("image.json")),
+                backing_layers: Vec::new(),
+                read_only_mounts: Vec::new(),
+                gc_when_unaliased: false,
+                deleting: false,
+                parent_volume_id: None,
+                publish_state: VolumePublishState::Published,
+            })
+            .await;
+
+        assert_eq!(manager.evict_local_data().await.unwrap(), 0);
+        assert!(directory.exists());
+    }
+
+    #[tokio::test]
+    async fn eviction_prefers_least_recently_modified_volume_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 64).await;
+        let old = write_local_data(temp.path(), "vol_old", 64);
+        let new = write_local_data(temp.path(), "vol_new", 64);
+        set_directory_modified(
+            &old,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
+        );
+        set_directory_modified(&new, SystemTime::now());
+
+        assert_eq!(manager.evict_local_data().await.unwrap(), 64);
+        assert!(!old.exists());
+        assert!(new.exists());
+    }
+
+    #[tokio::test]
+    async fn eviction_with_zero_budget_is_a_noop() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 0).await;
+        let directory = write_local_data(temp.path(), "vol_kept", 64);
+
+        assert_eq!(manager.evict_local_data().await.unwrap(), 0);
+        assert!(directory.exists());
+    }
+
+    #[tokio::test]
+    async fn evicted_published_volume_data_is_refetched_on_next_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 1).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        assert!(manager.data_dir(&volume.id).exists());
+
+        assert!(manager.evict_local_data().await.unwrap() > 0);
+        assert!(!manager.data_dir(&volume.id).exists());
+        assert!(!manager.records.read().await.contains_key(&volume.id));
+
+        let record = manager.materialize_backing(&volume.id).await.unwrap();
+        let config_path = record
+            .backing_image_config
+            .expect("re-fetched backing config");
+        assert!(config_path.exists());
+        assert!(config_path.starts_with(manager.data_dir(&volume.id)));
+        assert_eq!(record.backing_layers, volume.backing_layers);
+    }
+
+    #[tokio::test]
+    async fn pending_publications_pin_their_volumes_and_layers_for_gc() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_at(temp.path()).await;
+        let pending = temp.path().join("volumes/pending");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(
+            pending.join("vol_child.json"),
+            serde_json::to_vec(&PendingPublishRecord {
+                volume_id: "vol_child".to_owned(),
+                parent_volume_id: Some("vol_parent".to_owned()),
+                alias: Some("cache-head".to_owned()),
+                expected_target: Some("vol_parent".to_owned()),
+                layers: vec!["sha256:abc".to_owned()],
+                created_at_unix_ms: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pins = manager.gc_pins().await;
+        assert_eq!(pins.volume_ids, vec!["vol_child", "vol_parent"]);
+        assert_eq!(pins.layer_digests, vec!["sha256:abc"]);
+    }
+
+    #[tokio::test]
+    async fn discard_releases_the_store_reservation() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_at(temp.path()).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        manager.reserve(&volume.id, "sandbox-1").await.unwrap();
+        assert_eq!(
+            manager
+                .repository()
+                .as_ref()
+                .get_volume(&volume.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .reserved_by_sandbox_id
+                .as_deref(),
+            Some("sandbox-1")
+        );
+
+        manager
+            .discard_volumes("sandbox-1", std::slice::from_ref(&volume.id))
+            .await
+            .expect("discard volume backing");
+
+        let stored = manager
+            .repository()
+            .as_ref()
+            .get_volume(&volume.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.reserved_by_sandbox_id, None);
+        assert!(!manager.data_dir(&volume.id).exists());
     }
 }

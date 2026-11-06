@@ -44,6 +44,26 @@ pub enum VolumesPostResponse {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
 #[allow(clippy::large_enum_variant)]
+pub enum VolumesVolumeIdCompactPostResponse {
+    /// Successfully compacted the volume alias
+    Status200_SuccessfullyCompactedTheVolumeAlias(models::VolumeCompaction),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Alias moved during compaction; retry
+    Status412_AliasMovedDuringCompaction(models::VolumeCompaction),
+    /// Conflict
+    Status409_Conflict(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum VolumesVolumeIdDeleteResponse {
     /// Successfully deleted a team volume
     Status204_SuccessfullyDeletedATeamVolume,
@@ -126,6 +146,19 @@ pub trait Volumes<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::Error
     /// Delete team volume.
     ///
     /// VolumesVolumeIdDelete - DELETE /volumes/{volumeID}
+    /// Compact a volume alias.
+    ///
+    /// VolumesVolumeIdCompactPost - POST /volumes/{volumeID}/compact
+    async fn volumes_volume_id_compact_post(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::VolumesVolumeIdCompactPostPathParams,
+        body: &models::VolumeCompactRequest,
+    ) -> Result<VolumesVolumeIdCompactPostResponse, E>;
     async fn volumes_volume_id_delete(
         &self,
 

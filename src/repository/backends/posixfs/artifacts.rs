@@ -65,6 +65,68 @@ impl PosixFsArtifactStore {
         self.root.join(key.posix_path())
     }
 
+    /// Lists every managed layer under `<root>/managed-layers`, as
+    /// `(digest, size in bytes)`. Files whose name is not a plain
+    /// `sha256:<hex>` encoding are not managed layers and are ignored.
+    pub(crate) fn list_managed_layers(&self) -> RepositoryResult<Vec<(String, u64)>> {
+        let directory = self.root.join(BlobKey::LAYERS_DIR);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(RepositoryError::backend(
+                    format!("read '{}'", directory.display()),
+                    error,
+                ))
+            }
+        };
+        let mut layers = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                RepositoryError::backend(format!("read '{}'", directory.display()), error)
+            })?;
+            let file_name = entry.file_name();
+            let Some(stem) = file_name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".overlaybd.commit"))
+            else {
+                continue;
+            };
+            let Some(hex) = stem.strip_prefix("sha256_") else {
+                continue;
+            };
+            let digest = format!("sha256:{hex}");
+            if !digest::is_sha256_digest(&digest) {
+                continue;
+            }
+            let metadata = entry.metadata().map_err(|error| {
+                RepositoryError::backend(format!("inspect '{}'", entry.path().display()), error)
+            })?;
+            if !metadata.is_file() {
+                continue;
+            }
+            layers.push((digest, metadata.len()));
+        }
+        Ok(layers)
+    }
+
+    /// Removes one managed layer. Missing layers are success.
+    pub(crate) fn delete_managed_layer(&self, digest_ref: &str) -> RepositoryResult<()> {
+        let key = BlobKey::Layer {
+            digest: digest_ref.to_owned(),
+            role: crate::repository::LayerRole::Rootfs,
+        };
+        let path = self.blob_path(&key);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(RepositoryError::backend(
+                format!("delete managed layer '{}'", path.display()),
+                error,
+            )),
+        }
+    }
+
     /// Stores one snapshot file, creating the snapshot's directory.
     fn put_snapshot_bytes(
         &self,

@@ -30,6 +30,9 @@ enum Sub {
         from_volume: Option<String>,
         #[arg(long)]
         image: Option<String>,
+        /// Allow garbage collection to delete this volume once no alias targets it.
+        #[arg(long = "gc-when-unaliased")]
+        gc_when_unaliased: bool,
     },
     /// List volumes.
     #[command(visible_alias = "ls")]
@@ -49,6 +52,8 @@ enum Sub {
         #[arg(long, default_value = "none")]
         expect: String,
     },
+    /// Merge the layer chain behind a volume alias into a single layer.
+    Compact { alias: String },
 }
 
 fn parse_volume_size_mb(value: &str) -> std::result::Result<u64, String> {
@@ -84,6 +89,7 @@ pub fn run(args: Args) -> Result<()> {
             mode,
             from_volume,
             image,
+            gc_when_unaliased,
         } => {
             let volume = client.create_volume(&CreateVolume {
                 name: &name,
@@ -91,6 +97,7 @@ pub fn run(args: Args) -> Result<()> {
                 mode: Some(mode.as_str()),
                 from_volume: from_volume.as_deref(),
                 image: image.as_deref(),
+                gc_when_unaliased: gc_when_unaliased.then_some(true),
             })?;
             println!("Created volume {} ({})", volume.name, volume.volume_id);
             Ok(())
@@ -126,6 +133,24 @@ pub fn run(args: Args) -> Result<()> {
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&response)?);
+            Ok(())
+        }
+        Sub::Compact { alias } => {
+            let result = client.compact_volume(&alias)?;
+            match result.state.as_str() {
+                "swapped" => println!(
+                    "Compacted {alias}: swapped (depth {} -> 1, {} -> {} bytes)",
+                    result.depth_before, result.bytes_before, result.bytes_after
+                ),
+                "conflict" => println!(
+                    "Compacted {alias}: conflict (current target {})",
+                    result.target.as_deref().unwrap_or("<none>")
+                ),
+                state => println!(
+                    "Compacted {alias}: {state} (depth {}, {} bytes)",
+                    result.depth_before, result.bytes_before
+                ),
+            }
             Ok(())
         }
     }

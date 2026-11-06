@@ -2003,8 +2003,103 @@ components:
         image:
           type: string
           description: OCI or OverlayBD image reference for the initial content.
+        gcWhenUnaliased:
+          type: boolean
+          default: false
+          description: >-
+            Allow repository garbage collection to delete this volume once no
+            external volume alias targets it, it is not reserved, and the GC
+            grace period has passed. Volumes created without this flag keep
+            the historical never-collected behaviour.
       required:
         - name
+
+    VolumeCompactRequest:
+      type: object
+      properties:
+        alias:
+          type: string
+          description: Name of the volume alias (head) whose target layer chain to compact.
+      required:
+        - alias
+
+    VolumeCompaction:
+      type: object
+      properties:
+        state:
+          type: string
+          description: Outcome of the compaction attempt (`swapped`, `conflict`, or `noop`).
+        depthBefore:
+          type: integer
+          format: uint64
+          description: Number of backing layers on the alias target before compaction.
+        bytesBefore:
+          type: integer
+          format: uint64
+          description: Total declared size of the target's layers before compaction.
+        bytesAfter:
+          type: integer
+          format: uint64
+          description: Size of the merged layer after compaction (`0` unless the state is `swapped`).
+        target:
+          type: string
+          description: >-
+            Volume backing the alias after the attempt: the new volume ID on
+            `swapped`, the winning target on `conflict`, or the unchanged
+            target on `noop`.
+      required:
+        - state
+        - depthBefore
+        - bytesBefore
+        - bytesAfter
+
+    StorageGcRequest:
+      type: object
+      properties:
+        graceSecs:
+          type: integer
+          format: uint64
+          description: Seconds an object must have remained unreferenced before it may be deleted.
+        dryRun:
+          type: boolean
+          default: false
+          description: Report what garbage collection would delete without deleting anything.
+      required:
+        - graceSecs
+
+    StorageGcReport:
+      type: object
+      properties:
+        markedLayers:
+          type: integer
+          format: uint64
+          description: Managed-layer objects still referenced by live records or aliases.
+        unreferencedLayers:
+          type: integer
+          format: uint64
+          description: Managed-layer objects found unreferenced during this pass.
+        deletedLayers:
+          type: integer
+          format: uint64
+          description: Managed-layer objects deleted this pass; with `dryRun`, the count that would have been deleted.
+        deletedVolumes:
+          type: integer
+          format: uint64
+          description: Volume records deleted this pass; with `dryRun`, the count that would have been deleted.
+        bytesFreed:
+          type: integer
+          format: uint64
+          description: Bytes of managed-layer objects freed this pass.
+        leaseHeld:
+          type: boolean
+          description: Whether this run held the store-wide garbage-collection lease. `false` means another runner's lease is live and nothing was marked or deleted.
+      required:
+        - markedLayers
+        - unreferencedLayers
+        - deletedLayers
+        - deletedVolumes
+        - bytesFreed
+        - leaseHeld
 
 tags:
   - name: admin
@@ -3751,5 +3846,94 @@ paths:
           $ref: "#/components/responses/409"
         "503":
           $ref: "#/components/responses/503"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /volumes/{volumeID}/compact:
+    post:
+      summary: Compact a volume alias
+      description: >-
+        Merges the layer chain behind `alias` into a single managed layer,
+        publishes a successor volume, and CAS-moves the alias to it. The
+        pre-existing chain is never modified; store garbage collection
+        reclaims it. An alias whose target already has at most one layer is
+        reported as `noop` (200). A lost compare-and-swap is reported as `412`
+        with the winning target; retry later.
+      tags: [volumes]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/volumeID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VolumeCompactRequest"
+      responses:
+        "200":
+          description: Successfully compacted the volume alias
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VolumeCompaction"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "412":
+          description: >-
+            The alias moved between chain resolution and the compare-and-swap;
+            the response reports the winning target. Retry later.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VolumeCompaction"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /storage/gc:
+    post:
+      summary: Run storage garbage collection
+      description: >-
+        Runs one repository-level garbage-collection pass over managed layers
+        and gc-able volume records. Roots are volume head aliases and their
+        ancestor chains, reserved volumes attached to running jobs, pending
+        publication records, in-progress compactions, and snapshot/template
+        records (including memory and vm-state artifacts). Single runner per
+        store: when another runner holds the store-wide CAS lease, nothing is
+        marked or deleted and the response reports `leaseHeld: false`.
+      tags: [storage]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StorageGcRequest"
+      responses:
+        "200":
+          description: Successfully ran storage garbage collection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageGcReport"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
         "500":
           $ref: "#/components/responses/500"

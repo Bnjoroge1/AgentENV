@@ -18,6 +18,7 @@ aenv volume create <name> [options]
 | `--mode <exclusive\|ro>` | `exclusive` | Access mode for the new volume. |
 | `--from-volume <volume>` | None | Create a copy-on-write fork from an existing volume ID or name. Conflicts with `--image`. |
 | `--image <image>` | None | Initialize the volume from an OCI image. Conflicts with `--from-volume`. |
+| `--gc-when-unaliased` | Off | Allow repository garbage collection to delete this volume once no external volume alias targets it, it is not reserved, and the GC grace period has passed. |
 
 ### Access Modes
 
@@ -31,6 +32,27 @@ A volume's mode is selected when the volume is created and cannot be changed.
 An exclusive volume is reserved by its mounted sandbox. Another sandbox cannot
 mount or delete it until that reservation is released. A read-only volume can
 be mounted by multiple sandboxes at the same time, but guest writes fail.
+
+### Volume Garbage Collection Opt-In
+
+Volumes are permanent by default: nothing collects them except an explicit
+`aenv volume delete`. Pass `--gc-when-unaliased` to make a volume collectable
+once no external volume alias targets it, it is not reserved, and the grace
+period of the collection pass has passed:
+
+```bash
+aenv volume create cache-acme-api-1 --mode exclusive \
+  --from-volume cache-acme-api --gc-when-unaliased
+```
+
+Read the flag as "this volume belongs to a chain that an alias manages, not to
+a user". Orchestrators that create one volume per job and move a head alias to
+the winner set it on every clone; the losing volume of a race is then reclaimed
+by the next collection pass without an explicit delete. Volumes created
+without the flag keep the historical never-collected behaviour.
+
+Collecting is done by [store garbage collection](./manage.md#garbage-collection),
+not by the create path.
 
 ### Create an Empty Volume
 

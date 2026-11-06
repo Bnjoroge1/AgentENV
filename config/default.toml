@@ -228,6 +228,13 @@ poll_ms = 3
 max_size_mb = 262144
 # Maximum number of persistent volumes a sandbox may mount.
 max_volume_count = 4
+# Byte budget for node-local volume layer data under <volumes>/data/.
+# 0 disables eviction; committed backings are re-materialized from the
+# repository on their next mount.
+max_local_data_bytes = 0
+# Seconds between node-local volume data eviction sweeps when the budget is
+# greater than zero.
+local_eviction_interval_secs = 60
 
 [drive]
 # Managed scratch drives are disabled by default. Enabling them requires an

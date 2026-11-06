@@ -967,6 +967,36 @@ impl OssClient {
         .with_context(|| format!("oss list primary '{prefix}'"))
     }
 
+    /// List all files recursively under a prefix from the primary only,
+    /// returning repository-relative keys and their sizes.
+    pub(crate) async fn list_objects_primary(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let target = ReadTarget::new(prefix, &self.prefix);
+        self.run_with_operator(|operator| {
+            let target = target.clone();
+            async move {
+                let entries = operator
+                    .list_with(&target.full_key())
+                    .recursive(true)
+                    .await?;
+                let strip = target.strip_prefix();
+                Ok(entries
+                    .into_iter()
+                    .filter(|entry| !entry.metadata().mode().is_dir())
+                    .map(|entry| {
+                        let path = entry.path().to_string();
+                        let key = match strip.as_deref() {
+                            Some(strip) => path.strip_prefix(strip).unwrap_or(&path).to_string(),
+                            None => path,
+                        };
+                        (key, entry.metadata().content_length())
+                    })
+                    .collect())
+            }
+        })
+        .await
+        .with_context(|| format!("oss list objects primary '{prefix}'"))
+    }
+
     /// Whether the outage signal is active: a fallback mirror is configured and
     /// the primary has failed since the last successful primary operation.
     /// Volume operations key every outage decision off this flag so no second

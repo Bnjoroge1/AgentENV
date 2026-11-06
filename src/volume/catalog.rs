@@ -554,6 +554,7 @@ mod tests {
             backing_image_config: None,
             backing_layers: Vec::new(),
             read_only_mounts: Vec::new(),
+            gc_when_unaliased: false,
             deleting: false,
             parent_volume_id: None,
             publish_state: crate::volume::VolumePublishState::Published,

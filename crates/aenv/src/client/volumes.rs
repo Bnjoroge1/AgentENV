@@ -54,11 +54,42 @@ pub struct CreateVolume<'a> {
     pub from_volume: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gc_when_unaliased: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactVolumeResult {
+    pub state: String,
+    pub depth_before: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CompactVolume<'a> {
+    alias: &'a str,
 }
 
 impl Client {
     pub fn create_volume(&self, request: &CreateVolume<'_>) -> Result<Volume> {
         Ok(handle_status(self.post("/volumes").send_json(request))?.into_json()?)
+    }
+
+    /// Compacts the chain behind `alias`. A lost compare-and-swap answers
+    /// HTTP 412 with the same report shape as a successful attempt, so that
+    /// status is parsed rather than treated as a transport failure.
+    pub fn compact_volume(&self, alias: &str) -> Result<CompactVolumeResult> {
+        validate_volume_reference(alias)?;
+        let path = format!("/volumes/{alias}/compact");
+        match self.post(&path).send_json(&CompactVolume { alias }) {
+            Ok(response) => Ok(response.into_json()?),
+            Err(ureq::Error::Status(412, response)) => Ok(response.into_json()?),
+            Err(error) => Err(handle_status(Err(error)).unwrap_err()),
+        }
     }
 
     pub fn list_volumes(&self) -> Result<Vec<Volume>> {
@@ -124,13 +155,39 @@ pub(crate) fn validate_volume_reference(volume: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_volume_reference, CreateVolume};
+    use super::{validate_volume_reference, CompactVolumeResult, CreateVolume};
 
     #[test]
     fn rejects_unsafe_volume_references() {
         assert!(validate_volume_reference("../volume").is_err());
         assert!(validate_volume_reference("volume/name").is_err());
         assert!(validate_volume_reference("volume_name-1").is_ok());
+    }
+
+    #[test]
+    fn compact_volume_result_parses_camel_case_response() {
+        let result: CompactVolumeResult = serde_json::from_value(serde_json::json!({
+            "state": "swapped",
+            "depthBefore": 3,
+            "bytesBefore": 4096,
+            "bytesAfter": 1024,
+            "target": "vol_1"
+        }))
+        .unwrap();
+        assert_eq!(result.state, "swapped");
+        assert_eq!(result.depth_before, 3);
+        assert_eq!(result.bytes_before, 4096);
+        assert_eq!(result.bytes_after, 1024);
+        assert_eq!(result.target.as_deref(), Some("vol_1"));
+
+        let noop: CompactVolumeResult = serde_json::from_value(serde_json::json!({
+            "state": "noop",
+            "depthBefore": 1,
+            "bytesBefore": 4096,
+            "bytesAfter": 0
+        }))
+        .unwrap();
+        assert_eq!(noop.target, None);
     }
 
     #[test]
@@ -141,6 +198,7 @@ mod tests {
             mode: Some("exclusive"),
             from_volume: Some("parent"),
             image: None,
+            gc_when_unaliased: Some(true),
         };
         assert_eq!(
             serde_json::to_value(request).unwrap(),
@@ -148,7 +206,8 @@ mod tests {
                 "name": "my-data",
                 "sizeMB": 2048,
                 "mode": "exclusive",
-                "fromVolume": "parent"
+                "fromVolume": "parent",
+                "gcWhenUnaliased": true
             })
         );
     }

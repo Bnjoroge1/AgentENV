@@ -351,6 +351,8 @@ Configure `AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED` with the same value on every run
 |-----|------|---------|-------------|
 | `max_size_mb` | integer | `262144` | Maximum persistent volume size in MiB (256 GiB). |
 | `max_volume_count` | integer | `4` | Maximum number of persistent volumes that one sandbox may mount. Must be between 1 and the Firecracker extra-drive limit. |
+| `max_local_data_bytes` | integer | `0` | Byte budget for node-local volume layer data under `<volumes>/data/`. `0` disables eviction. When greater than zero, a background sweep evicts least-recently-modified backings until the directory fits the budget; committed backings are re-materialized from the repository on their next mount. Volumes that are reserved, mounted read-only, uploading, or unpublished, and volumes named by a `pending/*.json` publication record together with their parent, and any data directory holding a layer file named by a pending record, are pinned and never evicted; their bytes still count against the budget, so the budget is soft. |
+| `local_eviction_interval_secs` | integer | `60` | Seconds between node-local volume data eviction sweeps. Only used when `max_local_data_bytes` is greater than zero; values below 1 are clamped to 1. |
 
 ## `[drive]`
 
@@ -632,6 +634,22 @@ region = "auto"
 addressing_style = "virtual"
 ```
 
+### Durability requirement for the primary store
+
+AgentENV assumes the primary object store fsyncs acknowledged writes. A
+single-node RustFS 1.0.x deployment must therefore run with:
+
+```bash
+RUSTFS_DURABILITY_MODE=strict
+RUSTFS_NEW_BUCKET_DURABILITY_MODE=inherit
+```
+
+Without `strict`, small objects such as volume alias and volume record JSON are
+acknowledged before they reach disk, so an acknowledged alias move or record
+write can be lost when the node crashes. Managed layer blobs are
+content-addressed and re-uploadable, but catalog objects (aliases, records,
+catalog heads, GC tracking state, and the GC lease) are not.
+
 ### `[backend.oss.fallback]` (read-only mirror)
 
 Optional read-only mirror for the OSS backend. A site that runs a single
@@ -695,6 +713,22 @@ Storage health:
   publications queued while the primary was unavailable.
 - The same report is available on the CLI as `aenv storage health`
   (`--output json` for the raw payload).
+
+Mirror maintenance:
+
+- The mirror is a versioned bucket and replication preserves versions. Every
+  overwritten catalog object — a volume alias move, a rewritten volume or
+  snapshot record, the GC tracking state — leaves its previous version behind
+  forever unless the bucket expires it. Configure a lifecycle rule on the
+  mirror bucket that expires **noncurrent versions** (for example after 7
+  days). Without it, mirror storage grows with every alias move even when no
+  new layers are written.
+- Garbage collection is per store: AgentENV never orchestrates across the
+  primary and the mirror. Mirror-side GC is the same code pointed at the
+  mirror endpoint, run as a second AgentENV/CLI invocation at the mirror (for
+  example `aenv storage gc` with the OSS backend pointed at the mirror). Run
+  it rarely; the mirror only needs space reclamation after the primary has
+  deleted layers and replication has deleted them there too.
 
 ### Volume outage durability
 

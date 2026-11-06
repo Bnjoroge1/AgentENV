@@ -13,7 +13,7 @@ use agentenv::overlaybd::OverlaybdP2pRuntime;
 use agentenv::sandbox::{FirecrackerPool, FirecrackerSandboxFactory, UblkDeviceManager};
 use agentenv::snapshot::SnapshotManager;
 use agentenv::template::TemplateBuilder;
-use agentenv::volume::{VolumeLimits, VolumeManager};
+use agentenv::volume::{VolumeEviction, VolumeLimits, VolumeManager};
 use axum::serve::ListenerExt;
 use clap::Parser;
 use tokio::sync::oneshot;
@@ -192,6 +192,12 @@ async fn main() -> anyhow::Result<()> {
             VolumeLimits {
                 max_size_mb: config.volume.max_size_mb,
                 max_mounts: config.volume.max_volume_count,
+                eviction: VolumeEviction {
+                    max_local_data_bytes: config.volume.max_local_data_bytes,
+                    interval: std::time::Duration::from_secs(
+                        config.volume.local_eviction_interval_secs.max(1),
+                    ),
+                },
             },
         )
         .await?,

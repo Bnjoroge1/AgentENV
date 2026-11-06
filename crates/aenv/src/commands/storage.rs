@@ -16,12 +16,29 @@ enum Sub {
         #[arg(long, value_enum)]
         output: Option<Format>,
     },
+    /// Run repository-level garbage collection over managed layers and volumes.
+    Gc {
+        /// Report what would be deleted without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds an object must have been unreferenced before it may be deleted.
+        #[arg(long = "grace-secs", default_value_t = 86400)]
+        grace_secs: u64,
+    },
 }
 
 pub fn run(args: Args) -> Result<()> {
     let client = Client::from_env()?;
     match args.cmd {
         Sub::Health { output } => health(&client, output::resolve(output)),
+        Sub::Gc {
+            dry_run,
+            grace_secs,
+        } => {
+            let report = client.storage_gc(grace_secs, dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
     }
 }
 

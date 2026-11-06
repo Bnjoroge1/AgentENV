@@ -26,6 +26,12 @@ pub enum DocumentKey {
     ImageTag(ImageTag),
     /// The record of one imageOnly build.
     ImageBuild(SnapshotId),
+    /// The store-wide garbage-collection lease: one runner sweeps at a time.
+    GcLease,
+    /// First-seen timestamps for objects observed unreferenced by GC.
+    GcTracking,
+    /// Pin keeping the objects of an in-progress operation alive for GC.
+    GcPin(String),
 }
 
 /// A validated `sha256:<hex>` image digest. Only [`DocumentKey::image`]
@@ -54,6 +60,9 @@ impl DocumentKey {
             Self::Image(digest) => format!("{IMAGES_PREFIX}{}.json", digest.0),
             Self::ImageTag(tag) => format!("{}{}.json", image_tags_prefix(tag.name()), tag.tag()),
             Self::ImageBuild(id) => format!("{IMAGE_BUILDS_PREFIX}{id}.json"),
+            Self::GcLease => "storage/gc/lease.json".to_owned(),
+            Self::GcTracking => "storage/gc/tracking.json".to_owned(),
+            Self::GcPin(id) => format!("storage/gc/pins/{id}.json"),
         }
     }
 
@@ -80,7 +89,9 @@ impl DocumentKey {
             Self::Image(digest) => format!("{IMAGES_PREFIX}{}.lock", digest.0),
             Self::ImageTag(tag) => format!("{}{}.lock", image_tags_prefix(tag.name()), tag.tag()),
             Self::ImageBuild(id) => format!("{IMAGE_BUILDS_PREFIX}{id}.lock"),
-            Self::BuildLog(_) => format!("{}.lock", self.path()),
+            Self::BuildLog(_) | Self::GcLease | Self::GcTracking | Self::GcPin(_) => {
+                format!("{}.lock", self.path())
+            }
         }
     }
 }
@@ -100,6 +111,8 @@ pub(crate) fn is_valid_volume_component(value: &str) -> bool {
 }
 
 const VOLUME_RECORDS_PREFIX: &str = "volumes/records/";
+const VOLUME_ALIASES_PREFIX: &str = "volumes/aliases/";
+const GC_PINS_PREFIX: &str = "storage/gc/pins/";
 const IMAGES_PREFIX: &str = "images/descriptions/";
 const IMAGE_TAGS_PREFIX: &str = "images/tags/";
 const IMAGE_BUILDS_PREFIX: &str = "images/builds/";
@@ -109,7 +122,11 @@ const SNAPSHOT_RECORDS_PREFIX: &str = "catalog/records/";
 #[derive(Clone, Copy, Debug)]
 pub enum DocumentCollection {
     VolumeRecords,
+    VolumeAliases,
     SnapshotRecords,
+    /// Pins written by in-progress operations; garbage collection reads them
+    /// and never deletes their objects.
+    GcPins,
 }
 
 impl DocumentCollection {
@@ -117,7 +134,9 @@ impl DocumentCollection {
     pub(crate) fn prefix(self) -> &'static str {
         match self {
             Self::VolumeRecords => VOLUME_RECORDS_PREFIX,
+            Self::VolumeAliases => VOLUME_ALIASES_PREFIX,
             Self::SnapshotRecords => SNAPSHOT_RECORDS_PREFIX,
+            Self::GcPins => GC_PINS_PREFIX,
         }
     }
 
@@ -126,14 +145,28 @@ impl DocumentCollection {
     pub(crate) fn key(self, id: &str) -> Option<DocumentKey> {
         match self {
             Self::VolumeRecords => Some(DocumentKey::VolumeRecord(id.to_owned())),
+            Self::VolumeAliases => {
+                is_valid_volume_component(id).then(|| DocumentKey::VolumeAlias(id.to_owned()))
+            }
             Self::SnapshotRecords => SnapshotId::parse(id).ok().map(DocumentKey::SnapshotRecord),
+            Self::GcPins => {
+                is_valid_volume_component(id).then(|| DocumentKey::GcPin(id.to_owned()))
+            }
         }
     }
 
     /// Extracts the ID from a file name under [`Self::prefix`].
     pub(crate) fn id_from_file_name(self, file_name: &str) -> Option<&str> {
         match self {
-            Self::VolumeRecords | Self::SnapshotRecords => file_name.strip_suffix(".json"),
+            // POSIX repositories store aliases without the object-store
+            // `.json` suffix; lock files share the directory.
+            Self::VolumeAliases => {
+                let name = file_name.strip_suffix(".json").unwrap_or(file_name);
+                (!name.ends_with(".lock") && is_valid_volume_component(name)).then_some(name)
+            }
+            Self::VolumeRecords | Self::SnapshotRecords | Self::GcPins => {
+                file_name.strip_suffix(".json")
+            }
         }
     }
 }
@@ -255,6 +288,23 @@ mod tests {
         assert_eq!(
             snapshot_alias.posix_lock_path(),
             "catalog/aliases/base-image.lock"
+        );
+        let lease = DocumentKey::GcLease;
+        assert_eq!(lease.path(), "storage/gc/lease.json");
+        assert_eq!(lease.posix_path(), lease.path());
+        assert_eq!(lease.posix_lock_path(), "storage/gc/lease.json.lock");
+        assert_eq!(DocumentKey::GcTracking.path(), "storage/gc/tracking.json");
+        let pin = DocumentKey::GcPin("vol_compact".to_owned());
+        assert_eq!(pin.path(), "storage/gc/pins/vol_compact.json");
+        let aliases = DocumentCollection::VolumeAliases;
+        assert_eq!(aliases.prefix(), "volumes/aliases/");
+        assert_eq!(aliases.id_from_file_name("head.json"), Some("head"));
+        assert_eq!(aliases.id_from_file_name("head"), Some("head"));
+        assert_eq!(aliases.id_from_file_name("head.lock"), None);
+        assert!(aliases.key("../head").is_none());
+        assert_eq!(
+            DocumentCollection::GcPins.id_from_file_name("vol_pin.json"),
+            Some("vol_pin")
         );
         let snapshots = DocumentCollection::SnapshotRecords;
         assert!(snapshot.path().starts_with(snapshots.prefix()));
