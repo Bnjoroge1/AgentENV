@@ -246,8 +246,17 @@ where
                     .map(|paused_state| (metadata.id, Arc::clone(paused_state)))
             })
             .collect();
+        let restored_ids: Vec<SandboxId> = persisted.iter().map(|metadata| metadata.id).collect();
         for metadata in persisted {
             store.add(metadata).await?;
+        }
+        // A sandbox is persisted only once it is paused, so a `Ready` entry whose
+        // sandbox was not restored has nothing left to return.
+        let reconciled = persister
+            .reconcile_creates_at_startup(&restored_ids)
+            .await?;
+        if reconciled > 0 {
+            info!(removed = reconciled, "reconciled create journal at startup");
         }
 
         let orchestrator = Arc::new(Self {

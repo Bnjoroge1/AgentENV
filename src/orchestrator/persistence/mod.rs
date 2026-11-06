@@ -185,6 +185,23 @@ pub trait SandboxPersister: Send + Sync {
     async fn finish_create(&self, _key: &str, _phase: CreatePhase) -> PersistenceResult<()> {
         Ok(())
     }
+
+    /// Releases create journal entries that cannot survive a restart.
+    ///
+    /// Called once at startup, after [`Self::load_all`], with the IDs of every
+    /// sandbox restored from persistence. A `Reserved` or `Launching` entry is
+    /// removed because no VM survives a restart, so its key can launch again. A
+    /// `Ready` entry is removed unless its sandbox was restored, because a replay
+    /// would return a sandbox that no longer exists. `Failed` entries are kept so
+    /// replays keep reporting the recorded failure. Returns how many were removed.
+    ///
+    /// The default keeps no journal and removes nothing.
+    async fn reconcile_creates_at_startup(
+        &self,
+        _restored: &[SandboxId],
+    ) -> PersistenceResult<usize> {
+        Ok(0)
+    }
 }
 
 #[derive(Default)]

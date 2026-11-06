@@ -540,6 +540,55 @@ impl SandboxPersister for FileBackedSandboxPersister {
         record.phase = phase;
         self.put_create_record(&record).await
     }
+
+    async fn reconcile_creates_at_startup(
+        &self,
+        restored: &[SandboxId],
+    ) -> PersistenceResult<usize> {
+        let _guard = self.create_lock.lock().await;
+        let restored: HashSet<SandboxId> = restored.iter().copied().collect();
+        let db = self.db().await?;
+        let entries = db
+            .entries()
+            .await
+            .map_err(|source| SandboxPersistenceError::store("scan create records", source))?;
+        let mut removed = 0;
+        for (key, bytes) in entries {
+            if !key.starts_with(CREATE_OP_KEY_PREFIX.as_bytes()) {
+                continue;
+            }
+            let record = match serde_json::from_slice::<CreateRecord>(&bytes) {
+                Ok(record) if record.version == CREATE_RECORD_VERSION => record,
+                _ => {
+                    // Kept untouched: this build cannot tell what it means.
+                    warn!(
+                        record_key = %String::from_utf8_lossy(&key),
+                        "keeping unreadable create record"
+                    );
+                    continue;
+                }
+            };
+            let replayable = match &record.phase {
+                CreatePhase::Reserved | CreatePhase::Launching => false,
+                CreatePhase::Ready => restored.contains(&record.sandbox_id),
+                CreatePhase::Failed { .. } => true,
+            };
+            if replayable {
+                continue;
+            }
+            info!(
+                key = %record.key,
+                sandbox_id = %record.sandbox_id,
+                phase = %record.phase,
+                "removing create journal entry that cannot survive a restart"
+            );
+            db.delete(key)
+                .await
+                .map_err(|source| SandboxPersistenceError::store("remove create record", source))?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]
@@ -1113,6 +1162,131 @@ mod tests {
         assert_eq!(record.fingerprint, "fingerprint-c");
         assert_eq!(record.sandbox_id, sandbox_id);
         assert_eq!(record.phase, CreatePhase::Reserved);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_removes_reserved_and_launching_entries() -> Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        persister
+            .reserve_create("reserved-key", "fingerprint-e")
+            .await?;
+        persister
+            .reserve_create("launching-key", "fingerprint-f")
+            .await?;
+        persister.mark_create_launching("launching-key").await?;
+
+        assert_eq!(persister.reconcile_creates_at_startup(&[]).await?, 2);
+        assert!(persister.get_create_record("reserved-key").await?.is_none());
+        assert!(persister
+            .get_create_record("launching-key")
+            .await?
+            .is_none());
+        // The key is free again, so a replay reserves a new sandbox ID.
+        assert!(matches!(
+            persister
+                .reserve_create("launching-key", "fingerprint-f")
+                .await?,
+            CreateReservation::Reserved { .. }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_keeps_failed_entries() -> Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        persister
+            .reserve_create("failed-key", "fingerprint-g")
+            .await?;
+        persister.mark_create_launching("failed-key").await?;
+        persister
+            .finish_create(
+                "failed-key",
+                CreatePhase::Failed {
+                    message: "boot failed".to_string(),
+                },
+            )
+            .await?;
+
+        assert_eq!(persister.reconcile_creates_at_startup(&[]).await?, 0);
+        assert!(matches!(
+            persister.reserve_create("failed-key", "fingerprint-g").await?,
+            CreateReservation::Failed { ref message, .. } if message == "boot failed"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_keeps_ready_entry_only_when_its_sandbox_was_restored() -> Result<()>
+    {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let CreateReservation::Reserved {
+            sandbox_id: restored_id,
+        } = persister
+            .reserve_create("restored-key", "fingerprint-h")
+            .await?
+        else {
+            panic!("fresh key should reserve");
+        };
+        persister.mark_create_launching("restored-key").await?;
+        persister
+            .finish_create("restored-key", CreatePhase::Ready)
+            .await?;
+        let CreateReservation::Reserved {
+            sandbox_id: lost_id,
+        } = persister
+            .reserve_create("lost-key", "fingerprint-i")
+            .await?
+        else {
+            panic!("fresh key should reserve");
+        };
+        persister.mark_create_launching("lost-key").await?;
+        persister
+            .finish_create("lost-key", CreatePhase::Ready)
+            .await?;
+
+        // Only the restored sandbox came back from persistence.
+        assert_eq!(
+            persister
+                .reconcile_creates_at_startup(&[restored_id])
+                .await?,
+            1
+        );
+        assert_eq!(
+            persister
+                .reserve_create("restored-key", "fingerprint-h")
+                .await?,
+            CreateReservation::Ready {
+                sandbox_id: restored_id
+            }
+        );
+        assert!(persister.get_create_record("lost-key").await?.is_none());
+        assert!(matches!(
+            persister.reserve_create("lost-key", "fingerprint-i").await?,
+            CreateReservation::Reserved { sandbox_id } if sandbox_id != lost_id
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_keeps_unreadable_entries() -> Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let db = persister.db().await?;
+        db.put(
+            FileBackedSandboxPersister::create_op_key("garbled-key"),
+            b"{not json".to_vec(),
+        )
+        .await?;
+
+        assert_eq!(persister.reconcile_creates_at_startup(&[]).await?, 0);
+        assert!(db
+            .get(FileBackedSandboxPersister::create_op_key("garbled-key"))
+            .await?
+            .is_some());
         Ok(())
     }
 }

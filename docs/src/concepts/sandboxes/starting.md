@@ -114,9 +114,12 @@ after a timeout instead of risking a second sandbox:
 |---|---|
 | First request under this `requestID` | The sandbox is created as usual. |
 | Same `requestID`, same request, original create succeeded | `201` with the sandbox the first attempt created. |
+| Same `requestID`, same request, original create succeeded before a server restart | `201` with that sandbox if it survived the restart. A graceful shutdown pauses running sandboxes and restores them. After a crash a running sandbox is gone, so the replay launches a new one. |
 | Same `requestID`, different request describing a different machine | `409`; the key belongs to the original request. |
 | Same `requestID`, original create failed | `409` with the recorded failure. Resend a new sandbox with a new `requestID`. |
-| Same `requestID`, original create is still in flight | `500` saying the create is still launching; retry later. If the original attempt was interrupted by a server restart, nothing completes its journal entry, so the key keeps answering `500`; send a new `requestID`. |
+| Same `requestID`, original create is still in flight | `500` saying the create is still launching; retry later. |
+| Same `requestID`, original create was interrupted by a crash or restart before it finished | The interrupted attempt is discarded at startup, so the replay launches a new sandbox and answers `201`. |
+| Same `requestID`, original sandbox has since been deleted | `500` until the server restarts; send a new `requestID`. |
 
 A `requestID` is not a sandbox ID: it is any string the caller chooses to
 identify one create request, and it is deduplicated per node. Retrying a create

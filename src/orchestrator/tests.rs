@@ -1429,6 +1429,198 @@ async fn idempotent_create_replay_while_launching_remains_an_operation_conflict(
 }
 
 #[tokio::test]
+async fn idempotent_create_replay_after_restart_launches_when_running_sandbox_was_lost(
+) -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+    // A crash leaves the running sandbox unpersisted, so the restarted process
+    // has no sandbox for the journaled key.
+    let first = {
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        orchestrator
+            .create_sandbox_idempotent(keyed_create_request("restart-running", 60))
+            .await?
+    };
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    assert!(restarted.get_sandbox(&first.id).await?.is_none());
+    let replay = restarted
+        .create_sandbox_idempotent(keyed_create_request("restart-running", 60))
+        .await?;
+    assert_ne!(replay.id, first.id);
+    assert_eq!(replay.state, SandboxState::Running);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idempotent_create_replay_after_restart_returns_restored_paused_sandbox() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+    // One request, so the replay fingerprints the same shape a second process
+    // would deserialize from the same body.
+    let request = keyed_create_request("restart-paused", 60);
+    let first = {
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        let created = orchestrator
+            .create_sandbox_idempotent(request.clone())
+            .await?;
+        orchestrator.pause_sandbox(created.id).await?;
+        created
+    };
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let replay = restarted.create_sandbox_idempotent(request).await?;
+    assert_eq!(replay.id, first.id);
+    assert_eq!(replay.state, SandboxState::Paused);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idempotent_create_replay_after_restart_keeps_recorded_failure() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+    let request = keyed_create_request("restart-failed", 60);
+    {
+        let behavior = Arc::new(MockBehavior::new());
+        behavior.push_action(
+            MockOperation::StartNowait,
+            MockAction::Fail {
+                message: "forced launch failure".to_string(),
+            },
+        );
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::with_behavior(behavior),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        orchestrator
+            .create_sandbox_idempotent(request.clone())
+            .await
+            .expect_err("launch failure should propagate");
+    }
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let replay = restarted
+        .create_sandbox_idempotent(request)
+        .await
+        .expect_err("a failed create must not relaunch after a restart");
+    assert!(matches!(
+        replay,
+        OrchestratorError::CreateRequestAlreadyFailed { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn idempotent_create_replay_after_restart_relaunches_interrupted_creates() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+    // Journal entries left behind by a process that died mid-launch. Reusing the
+    // requests keeps the fingerprint stable, as it is for one client body.
+    let requests: Vec<CreateSandboxRequest> = ["restart-reserved", "restart-launching"]
+        .into_iter()
+        .map(|key| keyed_create_request(key, 60))
+        .collect();
+    {
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        for request in &requests {
+            let key = request.request_key.as_deref().expect("keyed request");
+            let fingerprint = create_request_fingerprint(request)?;
+            orchestrator
+                .persister
+                .reserve_create(key, &fingerprint)
+                .await?;
+        }
+        orchestrator
+            .persister
+            .mark_create_launching("restart-launching")
+            .await?;
+    }
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    for request in requests {
+        let sandbox = restarted.create_sandbox_idempotent(request).await?;
+        assert_eq!(sandbox.state, SandboxState::Running);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idempotent_create_replay_after_delete_conflicts_until_restart() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+    let request = keyed_create_request("deleted-sandbox", 60);
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root.clone()),
+    );
+    let created = orchestrator
+        .create_sandbox_idempotent(request.clone())
+        .await?;
+    orchestrator.delete_sandbox(created.id).await?;
+    // The journal still names the deleted sandbox, so the replay must not hand
+    // it back; it is a conflict, not a fresh launch, until the next restart.
+    let replay = orchestrator
+        .create_sandbox_idempotent(request.clone())
+        .await
+        .expect_err("a replay must not return a deleted sandbox");
+    assert!(matches!(
+        replay,
+        OrchestratorError::SandboxOperationConflict { .. }
+    ));
+    drop(orchestrator);
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let fresh = restarted.create_sandbox_idempotent(request).await?;
+    assert_ne!(fresh.id, created.id);
+    assert_eq!(fresh.state, SandboxState::Running);
+    Ok(())
+}
+
+#[tokio::test]
 async fn pause_uses_runtime_config_when_source_config_was_evicted() -> Result<()> {
     setup();
     let temp = TempDir::new().expect("tempdir");
