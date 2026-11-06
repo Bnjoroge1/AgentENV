@@ -1852,12 +1852,97 @@ components:
         status:
           type: string
           description: Availability state (`ready`, `uploading`, or `failed`).
+        publishState:
+          type: string
+          enum: [published, pending, discarded]
+          description: Whether the volume chain is durable in the shared store.
+        parentVolumeId:
+          type: string
+          nullable: true
+          description: Volume from which this volume was cloned.
+        layerCount:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Number of logical lower layers in the volume chain.
       required:
         - volumeID
         - name
         - mode
         - sizeMB
         - status
+        - publishState
+        - layerCount
+
+    VolumePromoteRequest:
+      type: object
+      required: [alias, expectedTarget]
+      properties:
+        alias:
+          type: string
+          pattern: "^[a-zA-Z0-9_-]+$"
+        expectedTarget:
+          type: string
+          nullable: true
+          description: Current alias target, or null to require the alias absent.
+
+    VolumePromoteResponse:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [promoted, conflict, pending]
+        alias:
+          type: string
+        volumeId:
+          type: string
+        currentTarget:
+          type: string
+          nullable: true
+
+    StorageHealth:
+      type: object
+      description: >
+        Point-in-time health of the repository object storage. Reported for
+        the node-local primary store, the configured S3-compatible fallback,
+        and the pending publication queue.
+      required:
+        - fallbackConfigured
+        - pendingPublishes
+      properties:
+        primary:
+          type: string
+          nullable: true
+          enum:
+            - up
+            - degraded
+            - down
+          description: >
+            Availability of the primary object store. `up` when the last
+            primary operation succeeded, `degraded` when primary reads still
+            succeed but a recent conditional write failed with an
+            availability error, and `down` while the read breaker bypasses
+            the primary. `null` when the backend has no remote object store.
+        fallbackConfigured:
+          type: boolean
+          description: Whether an S3-compatible fallback store is configured.
+        breakerOpenUntil:
+          type: integer
+          format: int64
+          nullable: true
+          description: >
+            Unix milliseconds until which the read breaker bypasses the
+            primary. `null` when the breaker is closed or half-open.
+        lastError:
+          type: string
+          nullable: true
+          description: Most recent primary failure or conditional-write degradation.
+        pendingPublishes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of volume publications waiting to be flushed to the shared store.
 
     NewVolume:
       type: object
@@ -1895,6 +1980,7 @@ tags:
   - name: snapshots
   - name: volumes
   - name: drives
+  - name: storage
 
 paths:
   /health:
@@ -2346,6 +2432,14 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
+        - name: volumes
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [commit, discard]
+            default: commit
+          description: Whether exclusive volume uppers are committed or discarded.
       responses:
         "204":
           description: The sandbox was killed successfully
@@ -3403,6 +3497,76 @@ paths:
           $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /volumes/{volumeID}/promote:
+    post:
+      summary: Promote a volume alias
+      description: Compare-and-swap the alias target to this volume.
+      tags: [volumes]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/volumeID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VolumePromoteRequest"
+      responses:
+        "200":
+          description: Alias promoted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VolumePromoteResponse"
+        "202":
+          description: Promotion recorded for deferred publication.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VolumePromoteResponse"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          description: Alias target conflict.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VolumePromoteResponse"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /storage/health:
+    get:
+      summary: Storage health
+      description: Report object storage health for the repository primary and fallback.
+      tags: [storage]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      responses:
+        "200":
+          description: Successfully retrieved storage health
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageHealth"
+        "401":
+          $ref: "#/components/responses/401"
         "500":
           $ref: "#/components/responses/500"
 

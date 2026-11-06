@@ -423,6 +423,7 @@ impl ParsedOssUrl {
             endpoint: self.endpoint.clone(),
             region: self.region.clone(),
             addressing_style: self.addressing_style,
+            enable_versioning: false,
             timeout: Some(timeout),
             max_retries: Some(retry_count as usize),
         }

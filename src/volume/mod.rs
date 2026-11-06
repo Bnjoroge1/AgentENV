@@ -4,18 +4,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::repository::{Repository, RepositoryError};
+use crate::repository::backends::common::pending_layer_file_name;
+use crate::repository::{BlobKey, DocumentKey, LayerRole, Repository, RepositoryError};
 use crate::snapshot::OverlaybdLayerRef;
 
 mod catalog;
 pub use crate::types::VolumeMode;
-pub use catalog::{VolumeCatalog, VolumeRecordPage};
+pub use catalog::{VolumeAliasMove, VolumeCatalog, VolumeRecordPage};
 
 pub const DEFAULT_VOLUME_SIZE_MB: u64 = 64 * 1024;
 pub const DEFAULT_VOLUME_PAGE_SIZE: usize = 100;
@@ -38,6 +40,21 @@ pub enum VolumeStatus {
     Failed,
 }
 
+/// Publication state of a volume record relative to the durable store.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumePublishState {
+    /// The record and all of its layers exist in the store.
+    #[default]
+    Published,
+    /// The chain is sealed node-locally while the primary store is (or was)
+    /// unavailable; the deferred publisher replays it later.
+    Pending,
+    /// The pending publication was dropped — the alias moved on or the caller
+    /// chose to discard — and only the store-side parent chain survives.
+    Discarded,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeRecord {
@@ -54,6 +71,12 @@ pub struct VolumeRecord {
     pub read_only_mounts: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) deleting: bool,
+    /// Volume this chain was cloned or published from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_volume_id: Option<String>,
+    /// Whether this record's chain is fully in the store or still local.
+    #[serde(default)]
+    pub publish_state: VolumePublishState,
 }
 
 impl VolumeRecord {
@@ -146,14 +169,61 @@ pub enum VolumeError {
     InvalidPageLimit,
     #[error("volume catalog storage failed: {0}")]
     Storage(String),
+    #[error("invalid volume alias: {0}")]
+    InvalidAlias(String),
+    #[error("volume alias conflict: {alias} currently targets {current_target}")]
+    AliasConflict {
+        alias: String,
+        current_target: String,
+    },
+    #[error("primary object store is unavailable: {0}")]
+    StoreUnavailable(String),
+    #[error("volume is waiting for pending layers: {0}")]
+    PendingPublish(String),
 }
 
 #[derive(Clone)]
 pub struct VolumeManager {
     records: Arc<RwLock<HashMap<String, VolumeRecord>>>,
+    /// Host-local catalog for outage-created records, pending-publish
+    /// manifests, and staged layer bytes. Never written to the store.
+    local_root: PathBuf,
+    /// Node identity recorded on local reservations so they can be told apart
+    /// from store `reservedBySandboxId` entries at reconcile time.
+    host_id: String,
     root: PathBuf,
     repository: Arc<dyn Repository>,
+    pending_publish_lock: Arc<Mutex<()>>,
     limits: VolumeLimits,
+}
+
+/// Pending-publish record persisted at `<volumes root>/pending/<volume_id>.json`.
+/// The JSON shape is contractual — the host-eviction code pins every digest
+/// listed in `layers`, so do not add or rename fields.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPublishRecord {
+    pub volume_id: String,
+    pub parent_volume_id: Option<String>,
+    /// Alias this chain must be promoted onto once the store returns.
+    pub alias: Option<String>,
+    /// CAS `expectedTarget` recorded at promote time.
+    pub expected_target: Option<String>,
+    /// Managed-layer digests of the sealed chain, including locally held
+    /// ancestors the store may lack.
+    pub layers: Vec<String>,
+    #[serde(default)]
+    pub created_at_unix_ms: u64,
+}
+
+/// Host-local reservation record persisted at
+/// `<volumes root>/local/leases/<volume_id>.json` while the primary store is
+/// unreachable. Reconciled into the store record when the backing publishes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalVolumeLease {
+    owner: String,
+    host_id: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,29 +261,258 @@ impl VolumeManager {
             .ok_or_else(|| anyhow::anyhow!("volume catalog path has no parent"))?
             .to_path_buf();
         limits.max_mounts = limits.max_mounts.min(crate::cfg::MAX_VOLUME_MOUNTS);
-        Ok(Self {
+        let local_root = root.join("local");
+        let manager = Self {
             records: Arc::new(RwLock::new(HashMap::new())),
+            local_root,
+            host_id: local_host_id(),
             root,
             repository,
+            pending_publish_lock: Arc::new(Mutex::new(())),
             limits,
-        })
+        };
+        manager.load_local_records().await;
+        Ok(manager)
+    }
+
+    /// Loads host-local volume records written during a store outage so
+    /// pending volumes survive daemon restarts.
+    async fn load_local_records(&self) {
+        let records_dir = self.local_records_dir();
+        let mut entries = match tokio::fs::read_dir(&records_dir).await {
+            Ok(entries) => entries,
+            Err(_) => return, // No local catalog yet.
+        };
+        let mut loaded = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".image.json"))
+            {
+                continue;
+            }
+            if path.extension() != Some(std::ffi::OsStr::new("json")) {
+                continue;
+            }
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => match serde_json::from_slice::<VolumeRecord>(&bytes) {
+                    Ok(record) => loaded.push(record),
+                    Err(error) => warn!(
+                        %error,
+                        path = %path.display(),
+                        "skipping unreadable local volume record"
+                    ),
+                },
+                Err(error) => warn!(
+                    %error,
+                    path = %path.display(),
+                    "skipping unreadable local volume record"
+                ),
+            }
+        }
+        if loaded.is_empty() {
+            return;
+        }
+        let mut records = self.records.write().await;
+        for record in loaded {
+            records.insert(record.id.clone(), record);
+        }
+    }
+
+    /// Host-local pending-publish records written while the primary store is
+    /// unavailable. The directory may not exist yet; readers treat that as
+    /// zero records.
+    pub fn pending_dir(&self) -> PathBuf {
+        self.root.join("pending")
     }
 
     pub fn limits(&self) -> VolumeLimits {
         self.limits
     }
 
+    /// Resolves `reference` to a record. Resolution order:
+    /// 1. Host-local records (pending publish state, outage-created volumes).
+    /// 2. The store via `get_volume` — handles IDs and unique names on healthy
+    ///    backends.
+    /// 3. On `StoreUnavailable` only: walk the mirror's alias and record
+    ///    versions and return the newest chain whose managed layers are all
+    ///    present — including ancestors that live only in this host's local
+    ///    catalog.
     pub async fn get(&self, reference: &str) -> Result<VolumeRecord, VolumeError> {
-        let mut record = self
+        if !self.primary_unavailable() {
+            self.publish_pending_publications().await;
+        }
+        if let Some(record) = self.local_record(reference).await {
+            return Ok(record);
+        }
+        match self.repository.get_volume(reference).await {
+            Ok(Some(mut record)) => {
+                validate_volume_id(&record.id)?;
+                let local = self.records.read().await;
+                record.backing_image_config = current_local_backing(&record, &local);
+                Ok(record)
+            }
+            Ok(None) => Err(VolumeError::NotFound(reference.to_owned())),
+            Err(error) => {
+                let error = repository_error(error);
+                if matches!(error, VolumeError::StoreUnavailable(_)) {
+                    if let Some(record) = self.resolve_outage_head(reference).await? {
+                        return Ok(record);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Host-local record lookup by ID or name, among records this host wrote
+    /// during an outage and has not finished reconciling.
+    async fn local_record(&self, reference: &str) -> Option<VolumeRecord> {
+        let records = self.records.read().await;
+        records
+            .values()
+            .find(|record| record.id == reference || record.name == reference)
+            .filter(|record| {
+                // Local record files shadow the store copy while anything
+                // host-local remains: pending publication, a promotion intent,
+                // or a reservation recorded during an outage.
+                self.local_volume_record_path(&record.id).exists()
+                    || record.publish_state != VolumePublishState::Published
+                    || self.pending_record_path(&record.id).exists()
+                    || self.local_lease_path(&record.id).exists()
+            })
+            .cloned()
+            .map(|mut record| {
+                let image_config = self.local_volume_image_config_path(&record.id);
+                if image_config.exists() {
+                    record.backing_image_config = Some(image_config);
+                }
+                record
+            })
+    }
+
+    /// Outage-mode reference resolution against the versioned mirror.
+    ///
+    /// `reference` may be a head alias or a volume ID/name. Returns the newest
+    /// usable head: alias versions are walked newest→oldest and, for each, the
+    /// newest complete record version across the union of store and host-local
+    /// ancestors wins. A chain is complete when its record exists and every
+    /// managed layer digest resolves — locally staged pending bytes count as
+    /// present.
+    async fn resolve_outage_head(
+        &self,
+        reference: &str,
+    ) -> Result<Option<VolumeRecord>, VolumeError> {
+        if is_valid_volume_component(reference) {
+            if let Some(volume_id) = self.local_pending_head(reference).await {
+                if let Some(record) = self.resolve_outage_record(&volume_id).await? {
+                    return Ok(Some(record));
+                }
+            }
+            let alias_versions = self
+                .repository
+                .mirrored_document_versions(DocumentKey::VolumeAlias(reference.to_owned()))
+                .await
+                .map_err(repository_error)?;
+            for alias_version in &alias_versions {
+                let target: String = match serde_json::from_slice(&alias_version.data) {
+                    Ok(target) => target,
+                    Err(_) => continue, // Corrupt mirror version; try older.
+                };
+                if let Some(record) = self.resolve_outage_record(&target).await? {
+                    return Ok(Some(record));
+                }
+            }
+        }
+        self.resolve_outage_record(reference).await
+    }
+
+    /// Newest complete record for `volume_id`, preferring this host's pending
+    /// copy over mirror versions, then mirror record versions newest→oldest
+    /// filtered by managed-layer completeness.
+    async fn resolve_outage_record(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<VolumeRecord>, VolumeError> {
+        // Mirror keys are derived from the reference, so reject anything that
+        // is not a single path component before building one.
+        if !is_valid_volume_component(volume_id) {
+            return Ok(None);
+        }
+        if let Some(record) = self.local_record(volume_id).await {
+            if record.publish_state == VolumePublishState::Pending
+                && !self.volume_chain_complete(&record).await?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(record));
+        }
+        let record_versions = self
             .repository
-            .get_volume(reference)
+            .mirrored_document_versions(DocumentKey::VolumeRecord(volume_id.to_owned()))
             .await
-            .map_err(repository_error)?
-            .ok_or_else(|| VolumeError::NotFound(reference.to_owned()))?;
-        validate_volume_id(&record.id)?;
-        let local = self.records.read().await;
-        record.backing_image_config = current_local_backing(&record, &local);
-        Ok(record)
+            .map_err(repository_error)?;
+        for version in &record_versions {
+            let mut record: VolumeRecord = match serde_json::from_slice(&version.data) {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
+            if !self.volume_chain_complete(&record).await? {
+                continue;
+            }
+            let local = self.records.read().await;
+            record.backing_image_config = current_local_backing(&record, &local);
+            drop(local);
+            return Ok(Some(record));
+        }
+        Ok(None)
+    }
+
+    /// Every managed layer digest in `record`'s chain resolves: the store has
+    /// it or this host staged it locally while sealing during the outage.
+    async fn volume_chain_complete(&self, record: &VolumeRecord) -> Result<bool, VolumeError> {
+        for layer in &record.backing_layers {
+            let OverlaybdLayerRef::Managed(layer) = layer else {
+                continue; // External layers resolve at pull time, not here.
+            };
+            if self.local_managed_layer_present(&layer.digest).await {
+                continue;
+            }
+            if !self
+                .repository
+                .has_blob(&BlobKey::Layer {
+                    digest: layer.digest.clone(),
+                    role: LayerRole::Rootfs,
+                })
+                .await
+                .map_err(repository_error)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn local_managed_layer_present(&self, digest: &str) -> bool {
+        let file_name = pending_layer_file_name(digest);
+        let pending = self.pending_dir();
+        let mut entries = match tokio::fs::read_dir(pending).await {
+            Ok(entries) => entries,
+            Err(_) => return false,
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry
+                .file_type()
+                .await
+                .is_ok_and(|file_type| file_type.is_dir())
+                && entry.path().join(&file_name).exists()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub async fn list_page(
@@ -256,15 +555,20 @@ impl VolumeManager {
             return Ok(record);
         }
         let destination = self.data_dir(&record.id).join("image.json");
+        // Pending records keep staged layer bytes under the host-local dir;
+        // bind them into the runnable config instead of the store URL.
+        let local_dir = (record.publish_state != VolumePublishState::Published)
+            .then(|| self.local_volume_layer_dir(&record.id));
         debug!(
             volume_id = %record.id,
             layer_count = record.backing_layers.len(),
             "materializing volume backing"
         );
-        let path = crate::repository::materialize_volume_backing(
+        let path = crate::repository::materialize_volume_backing_with_local(
             self.repository.as_ref(),
             &record.backing_layers,
             &destination,
+            local_dir.as_deref(),
         )
         .await
         .map_err(repository_error)?;
@@ -340,7 +644,10 @@ impl VolumeManager {
         }
         match self.get(&name).await {
             Ok(_) => return Err(VolumeError::NameConflict(name)),
-            Err(VolumeError::NotFound(_)) => {}
+            // NotFound means the name is free; StoreUnavailable means the
+            // catalog can't be checked — local create proceeds and the
+            // deferred publisher resolves conflicts on recovery.
+            Err(VolumeError::NotFound(_) | VolumeError::StoreUnavailable(_)) => {}
             Err(error) => return Err(error),
         }
 
@@ -352,6 +659,7 @@ impl VolumeManager {
             "creating volume"
         );
         let mut backing_layers = Vec::new();
+        let mut parent_volume_id = None;
         let backing_image_config = if let Some((reference, source_owner)) = from_volume {
             let mut parent = match self.get(&reference).await {
                 Ok(parent) => parent,
@@ -373,11 +681,16 @@ impl VolumeManager {
             if parent.size_mb != size_mb {
                 return Err(VolumeError::SizeMismatch);
             }
-            if parent.reserved_by_sandbox_id.is_none() && !parent.backing_layers.is_empty() {
+            parent_volume_id = Some(parent.id.clone());
+            if parent.publish_state == VolumePublishState::Published
+                && parent.reserved_by_sandbox_id.is_none()
+                && !parent.backing_layers.is_empty()
+            {
                 // Committed layers are immutable and repository-owned. Materializing
                 // the child on mount preserves their descriptors without copying or
-                // republishing the parent's local files. Reserved parents may have
-                // newer local writes, so they still need the local clone below.
+                // republishing the parent's local files. Reserved or pending parents
+                // still need the local clone below — pending parents because their
+                // digests may not exist in the store yet.
                 backing_layers = parent.backing_layers;
                 None
             } else {
@@ -406,6 +719,8 @@ impl VolumeManager {
             backing_layers,
             read_only_mounts: Vec::new(),
             deleting: false,
+            parent_volume_id,
+            publish_state: VolumePublishState::Published,
         };
         let create_result = async {
             if reserved_owner.is_none() {
@@ -420,6 +735,19 @@ impl VolumeManager {
         }
         .await;
         if let Err(error) = create_result {
+            if matches!(error, VolumeError::StoreUnavailable(_)) {
+                // Outage create: keep the volume host-local with `pending`
+                // publish state; the deferred publisher reconciles it.
+                record.reserved_by_sandbox_id = reserved_owner.map(str::to_owned);
+                self.seal_pending_record(&mut record, None, None).await?;
+                info!(
+                    volume_id = %record.id,
+                    mode = ?record.mode,
+                    size_mb = record.size_mb,
+                    "volume created locally (primary store unavailable)"
+                );
+                return Ok(record);
+            }
             if let Some(config) = record.backing_image_config.as_ref() {
                 if let Some(directory) = config.parent() {
                     let _ = tokio::fs::remove_dir_all(directory).await;
@@ -437,12 +765,24 @@ impl VolumeManager {
     }
 
     pub async fn delete(&self, reference: &str) -> Result<(), VolumeError> {
-        let record = self.get(reference).await?;
+        let mut record = self.get(reference).await?;
         if let Some(owner) = record.reserved_by_sandbox_id.as_deref() {
             return Err(VolumeError::Reserved(owner.to_owned()));
         }
         if let Some(owner) = record.read_only_mounts.first() {
             return Err(VolumeError::Reserved(owner.clone()));
+        }
+        if record.publish_state == VolumePublishState::Pending {
+            // Never reached the store: dropping the staged delta and marking
+            // the local record discarded is the whole delete.
+            self.discard_pending_volume(&mut record).await?;
+            info!(volume_id = %record.id, "pending volume discarded");
+            return Ok(());
+        }
+        if record.publish_state == VolumePublishState::Discarded {
+            self.remove_local_volume(&record.id).await?;
+            info!(volume_id = %record.id, "discarded volume record removed");
+            return Ok(());
         }
         debug!(volume_id = %record.id, "deleting volume");
         self.repository
@@ -503,7 +843,7 @@ impl VolumeManager {
         }
         match self.get(&name).await {
             Ok(_) => return Err(VolumeError::NameConflict(name)),
-            Err(VolumeError::NotFound(_)) => {}
+            Err(VolumeError::NotFound(_) | VolumeError::StoreUnavailable(_)) => {}
             Err(error) => return Err(error),
         }
 
@@ -518,6 +858,8 @@ impl VolumeManager {
             backing_layers,
             read_only_mounts: Vec::new(),
             deleting: false,
+            parent_volume_id: None,
+            publish_state: VolumePublishState::Published,
         };
         debug!(
             volume_id = %record.id,
@@ -567,11 +909,53 @@ impl VolumeManager {
             VolumeStatus::Failed => return Err(VolumeError::Failed(record.id.clone())),
             VolumeStatus::Ready => {}
         }
+        if record.publish_state == VolumePublishState::Discarded {
+            return Err(VolumeError::PendingPublish(record.id.clone()));
+        }
+
+        // During an outage, reservations are host-local. A pending record is
+        // already local even when the primary has recovered but its publish
+        // has not completed.
+        if self.primary_unavailable() || record.publish_state != VolumePublishState::Published {
+            if record.mode == VolumeMode::ReadOnly {
+                if !record.read_only_mounts.iter().any(|entry| entry == owner) {
+                    record.read_only_mounts.push(owner.to_owned());
+                }
+            } else if let Some(existing) = record.reserved_by_sandbox_id.as_deref() {
+                if existing != owner {
+                    return Err(VolumeError::Reserved(existing.to_owned()));
+                }
+            } else {
+                record.reserved_by_sandbox_id = Some(owner.to_owned());
+            }
+            if record.publish_state == VolumePublishState::Published {
+                self.write_lease(&record.id, owner).await?;
+            }
+            self.write_local_record(&record).await?;
+            self.cache_record(record).await;
+            return Ok(());
+        }
+
         if record.mode == VolumeMode::ReadOnly {
-            self.repository
+            match self
+                .repository
                 .reserve_read_only_volume(&record.id, owner)
                 .await
-                .map_err(repository_error)?;
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    let error = repository_error(error);
+                    if matches!(error, VolumeError::StoreUnavailable(_)) {
+                        if !record.read_only_mounts.iter().any(|entry| entry == owner) {
+                            record.read_only_mounts.push(owner.to_owned());
+                        }
+                        self.write_local_record(&record).await?;
+                        self.cache_record(record).await;
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+            }
             if !record.read_only_mounts.iter().any(|entry| entry == owner) {
                 record.read_only_mounts.push(owner.to_owned());
             }
@@ -579,13 +963,27 @@ impl VolumeManager {
             self.cache_record(record).await;
             return Ok(());
         }
-        if let Some(existing) = self
-            .repository
-            .reserve_volume(&record.id, owner)
-            .await
-            .map_err(repository_error)?
-        {
-            return Err(VolumeError::Reserved(existing));
+
+        match self.repository.reserve_volume(&record.id, owner).await {
+            Ok(Some(existing)) => return Err(VolumeError::Reserved(existing)),
+            Ok(None) => {}
+            Err(error) => {
+                let error = repository_error(error);
+                if matches!(error, VolumeError::StoreUnavailable(_)) {
+                    if let Some(existing) = record.reserved_by_sandbox_id.as_deref() {
+                        if existing != owner {
+                            return Err(VolumeError::Reserved(existing.to_owned()));
+                        }
+                    } else {
+                        record.reserved_by_sandbox_id = Some(owner.to_owned());
+                    }
+                    self.write_lease(&record.id, owner).await?;
+                    self.write_local_record(&record).await?;
+                    self.cache_record(record).await;
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
         record.reserved_by_sandbox_id = Some(owner.to_owned());
         debug!(volume_id = %record.id, "exclusive volume reserved");
@@ -600,10 +998,68 @@ impl VolumeManager {
         volume_ids: &[String],
     ) -> Result<(), VolumeError> {
         for volume_id in volume_ids {
-            self.repository
+            let mut local = self.get(volume_id).await?;
+            let local_state = local.publish_state != VolumePublishState::Published
+                || self.pending_record_path(volume_id).exists()
+                || self.primary_unavailable();
+            if local_state {
+                match new_owner {
+                    None => {
+                        if self.read_local_record(volume_id).await.is_some() {
+                            self.release_local_owner(volume_id, owner).await?;
+                        } else if local.replace_owner(owner, None) {
+                            self.write_local_record(&local).await?;
+                            self.cache_record(local).await;
+                        }
+                    }
+                    Some(new_owner) => {
+                        if local.replace_owner(owner, Some(new_owner)) {
+                            if local.publish_state == VolumePublishState::Published {
+                                self.write_lease(volume_id, new_owner).await?;
+                            }
+                            self.write_local_record(&local).await?;
+                            self.cache_record(local).await;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            match self
+                .repository
                 .replace_volume_owner_for(volume_id, owner, new_owner)
                 .await
-                .map_err(repository_error)?;
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    let error = repository_error(error);
+                    if matches!(error, VolumeError::StoreUnavailable(_)) {
+                        match new_owner {
+                            None => {
+                                if self.read_local_record(volume_id).await.is_some() {
+                                    self.release_local_owner(volume_id, owner).await?;
+                                } else if local.replace_owner(owner, None) {
+                                    self.write_local_record(&local).await?;
+                                    self.cache_record(local).await;
+                                }
+                            }
+                            Some(new_owner) => {
+                                if local.replace_owner(owner, Some(new_owner)) {
+                                    self.write_lease(volume_id, new_owner).await?;
+                                    self.write_local_record(&local).await?;
+                                    self.cache_record(local).await;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+            if new_owner.is_none() {
+                self.remove_lease(volume_id).await;
+                self.remove_local_record(volume_id).await;
+            }
             if let Some(record) = self.records.write().await.get_mut(volume_id) {
                 record.replace_owner(owner, new_owner);
             }
@@ -711,10 +1167,23 @@ impl VolumeManager {
             if record.reserved_by_sandbox_id.as_deref() != Some(owner) {
                 continue;
             }
+
+            // A host-local record must never attempt a primary write while
+            // the breaker is open. Seal directly and leave the pending file
+            // for the recovery publisher.
+            if record.publish_state != VolumePublishState::Published || self.primary_unavailable() {
+                self.seal_pending_record(&mut record, None, None).await?;
+                continue;
+            }
+
             // Publish the state transition before uploading any writable
             // upper layer so other nodes cannot mount stale content.
             record.status = VolumeStatus::Uploading;
             if let Err(error) = self.persist_catalog(&record).await {
+                if matches!(error, VolumeError::StoreUnavailable(_)) {
+                    self.seal_pending_record(&mut record, None, None).await?;
+                    continue;
+                }
                 self.mark_publication_failed(record, "mark_uploading", &error)
                     .await;
                 return Err(error);
@@ -722,12 +1191,20 @@ impl VolumeManager {
             self.cache_record(record.clone()).await;
             debug!(volume_id = %record.id, "publishing volume backing");
             if let Err(error) = self.publish_backing(&mut record).await {
+                if matches!(error, VolumeError::StoreUnavailable(_)) {
+                    self.seal_pending_record(&mut record, None, None).await?;
+                    continue;
+                }
                 self.mark_publication_failed(record, "publish_backing", &error)
                     .await;
                 return Err(error);
             }
             record.status = VolumeStatus::Ready;
             if let Err(error) = self.persist_catalog(&record).await {
+                if matches!(error, VolumeError::StoreUnavailable(_)) {
+                    self.seal_pending_record(&mut record, None, None).await?;
+                    continue;
+                }
                 self.mark_publication_failed(record, "mark_ready", &error)
                     .await;
                 return Err(error);
@@ -780,10 +1257,621 @@ impl VolumeManager {
     }
 
     async fn persist_catalog(&self, record: &VolumeRecord) -> Result<(), VolumeError> {
+        if record.publish_state != VolumePublishState::Published || self.primary_unavailable() {
+            return self.write_local_record(record).await;
+        }
         self.repository
             .put_volume(record.clone())
             .await
             .map_err(repository_error)
+    }
+
+    // ---- host-local catalog paths ----
+
+    /// `<volumes root>/local/records` — durable records for volumes that only
+    /// exist on this host (outage-created or awaiting deferred publish).
+    fn local_records_dir(&self) -> PathBuf {
+        self.local_root.join("records")
+    }
+
+    fn local_volume_record_path(&self, volume_id: &str) -> PathBuf {
+        self.local_records_dir().join(format!("{volume_id}.json"))
+    }
+
+    /// Runnable `image.json` for a pending volume, pointing at staged layers.
+    fn local_volume_image_config_path(&self, volume_id: &str) -> PathBuf {
+        self.local_records_dir()
+            .join(format!("{volume_id}.image.json"))
+    }
+
+    /// `<volumes root>/pending/<volume_id>.layers/` — staged commit files.
+    fn local_volume_layer_dir(&self, volume_id: &str) -> PathBuf {
+        self.pending_dir().join(format!("{volume_id}.layers"))
+    }
+
+    /// `<volumes root>/pending/<volume_id>.json` — contract pending record.
+    fn pending_record_path(&self, volume_id: &str) -> PathBuf {
+        self.pending_dir().join(format!("{volume_id}.json"))
+    }
+
+    /// Staged commit file for one managed-layer digest.
+    pub(crate) fn pending_layer_path(&self, volume_id: &str, digest: &str) -> PathBuf {
+        self.local_volume_layer_dir(volume_id)
+            .join(pending_layer_file_name(digest))
+    }
+
+    /// `<volumes root>/local/leases/<volume_id>.json` — host-local reservation.
+    fn local_lease_path(&self, volume_id: &str) -> PathBuf {
+        self.local_root
+            .join("leases")
+            .join(format!("{volume_id}.json"))
+    }
+
+    async fn write_json_file(
+        &self,
+        path: &Path,
+        value: &impl Serialize,
+    ) -> Result<(), VolumeError> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| VolumeError::Storage(error.to_string()))?;
+        }
+        let temporary = path.with_extension(format!("tmp-{}", Uuid::now_v7().simple()));
+        let bytes = serde_json::to_vec_pretty(value)
+            .map_err(|error| VolumeError::Storage(error.to_string()))?;
+        tokio::fs::write(&temporary, bytes)
+            .await
+            .map_err(|error| VolumeError::Storage(error.to_string()))?;
+        tokio::fs::rename(&temporary, path)
+            .await
+            .map_err(|error| VolumeError::Storage(error.to_string()))?;
+        Ok(())
+    }
+
+    async fn read_json_file<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Option<T> {
+        match tokio::fs::read(path).await {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "skipping unreadable volume file");
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    }
+
+    async fn write_local_record(&self, record: &VolumeRecord) -> Result<(), VolumeError> {
+        self.write_json_file(&self.local_volume_record_path(&record.id), record)
+            .await
+    }
+
+    async fn read_local_record(&self, volume_id: &str) -> Option<VolumeRecord> {
+        self.read_json_file(&self.local_volume_record_path(volume_id))
+            .await
+    }
+
+    async fn remove_local_record(&self, volume_id: &str) {
+        let _ = tokio::fs::remove_file(self.local_volume_record_path(volume_id)).await;
+        let _ = tokio::fs::remove_file(self.local_volume_image_config_path(volume_id)).await;
+    }
+
+    async fn write_pending_record(
+        &self,
+        pending: &PendingPublishRecord,
+    ) -> Result<(), VolumeError> {
+        self.write_json_file(&self.pending_record_path(&pending.volume_id), pending)
+            .await
+    }
+
+    async fn read_pending_record(&self, volume_id: &str) -> Option<PendingPublishRecord> {
+        self.read_json_file(&self.pending_record_path(volume_id))
+            .await
+    }
+
+    async fn write_lease(&self, volume_id: &str, owner: &str) -> Result<(), VolumeError> {
+        self.write_json_file(
+            &self.local_lease_path(volume_id),
+            &LocalVolumeLease {
+                owner: owner.to_owned(),
+                host_id: self.host_id.clone(),
+            },
+        )
+        .await
+    }
+
+    async fn read_lease(&self, volume_id: &str) -> Option<LocalVolumeLease> {
+        self.read_json_file(&self.local_lease_path(volume_id)).await
+    }
+
+    async fn remove_lease(&self, volume_id: &str) {
+        let _ = tokio::fs::remove_file(self.local_lease_path(volume_id)).await;
+    }
+
+    // ---- outage-mode seal and deferred publish ----
+
+    /// Whether the repository reports the primary store unreachable and the
+    /// read fallback is serving traffic.
+    fn primary_unavailable(&self) -> bool {
+        self.repository.primary_unavailable()
+    }
+
+    /// Seals the record's writable upper into host-local pending state without
+    /// touching the store: stage every file-backed layer under
+    /// `pending/<id>.layers/`, write a runnable `image.json` that points at
+    /// them, write the local catalog record, then the contract pending file
+    /// last — a crash before the pending file leaves the record out of the
+    /// publisher's scan.
+    async fn seal_pending_record(
+        &self,
+        record: &mut VolumeRecord,
+        alias: Option<String>,
+        expected_target: Option<String>,
+    ) -> Result<(), VolumeError> {
+        let layer_dir = self.local_volume_layer_dir(&record.id);
+        // Ensure a runnable image config exists; records cloned from remote
+        // backing layers may have none yet.
+        if record
+            .backing_image_config
+            .as_ref()
+            .is_none_or(|path| !path.exists())
+        {
+            let destination = self.data_dir(&record.id).join("image.json");
+            let synthesized = crate::repository::materialize_volume_backing_with_local(
+                self.repository.as_ref(),
+                &record.backing_layers,
+                &destination,
+                Some(layer_dir.as_path()),
+            )
+            .await
+            .map_err(repository_error)?;
+            record.backing_image_config = Some(synthesized);
+        }
+        let layers = crate::snapshot::store::prepare_volume_backing_locally(
+            self.repository.as_ref(),
+            record
+                .backing_image_config
+                .as_deref()
+                .expect("image config ensured"),
+            &layer_dir,
+        )
+        .await
+        .map_err(repository_error)?;
+        record.backing_layers = layers.clone();
+        // Rewrite the runnable config to point at the staged bytes so mounts
+        // keep working if the source data dir is later removed.
+        let local_config = self.local_volume_image_config_path(&record.id);
+        crate::repository::materialize_volume_backing_with_local(
+            self.repository.as_ref(),
+            &layers,
+            &local_config,
+            Some(layer_dir.as_path()),
+        )
+        .await
+        .map_err(repository_error)?;
+        record.backing_image_config = Some(local_config);
+        record.status = VolumeStatus::Ready;
+        record.publish_state = VolumePublishState::Pending;
+        self.write_local_record(record).await?;
+        self.write_pending_record(&PendingPublishRecord {
+            volume_id: record.id.clone(),
+            parent_volume_id: record.parent_volume_id.clone(),
+            alias,
+            expected_target,
+            layers: layers
+                .iter()
+                .filter_map(|layer| match layer {
+                    OverlaybdLayerRef::Managed(layer) => Some(layer.digest.clone()),
+                    OverlaybdLayerRef::External(_) => None,
+                })
+                .collect(),
+            created_at_unix_ms: now_unix_ms(),
+        })
+        .await?;
+        self.cache_record(record.clone()).await;
+        Ok(())
+    }
+
+    /// Refreshes only the alias promotion intent of an existing pending record
+    /// (a promote arriving after the seal). Keeps the pinned layer list.
+    async fn update_pending_alias(
+        &self,
+        volume_id: &str,
+        alias: String,
+        expected_target: Option<String>,
+    ) -> Result<(), VolumeError> {
+        let mut pending = self.read_pending_record(volume_id).await.ok_or_else(|| {
+            VolumeError::Storage(format!("missing pending record for volume '{volume_id}'"))
+        })?;
+        pending.alias = Some(alias);
+        pending.expected_target = expected_target;
+        self.write_pending_record(&pending).await
+    }
+
+    /// Marks a pending volume discarded and drops its staged bytes and pinned
+    /// record, keeping the host-local catalog record so `GET` can still report
+    /// `publishState: discarded`.
+    async fn discard_pending_volume(&self, record: &mut VolumeRecord) -> Result<(), VolumeError> {
+        let _ = tokio::fs::remove_file(self.pending_record_path(&record.id)).await;
+        let layer_dir = self.local_volume_layer_dir(&record.id);
+        if let Err(error) = tokio::fs::remove_dir_all(&layer_dir).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(volume_id = %record.id, %error, "failed to drop pending layer dir");
+            }
+        }
+        record.publish_state = VolumePublishState::Discarded;
+        self.write_local_record(record).await?;
+        self.cache_record(record.clone()).await;
+        Ok(())
+    }
+
+    /// Best-effort deferred publish sweep. Runs when the primary recovered
+    /// (breaker cleared) and from the server's pending publisher; opportunistic
+    /// calls short-circuit while the outage signal is up or nothing is pending.
+    pub async fn publish_pending_publications(&self) {
+        if self.primary_unavailable() {
+            return;
+        }
+        let _publish_guard = self.pending_publish_lock.lock().await;
+        let pending_dir = self.pending_dir();
+        let mut entries = match tokio::fs::read_dir(&pending_dir).await {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        let mut volume_ids = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension() == Some(std::ffi::OsStr::new("json")) {
+                if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                    volume_ids.push(stem.to_owned());
+                }
+            }
+        }
+        for volume_id in volume_ids {
+            if self.primary_unavailable() {
+                break; // Store went down again mid-sweep.
+            }
+            if let Err(error) = self.publish_pending_volume(&volume_id).await {
+                warn!(volume_id = %volume_id, %error, "pending volume publish failed");
+            }
+        }
+    }
+
+    /// Publishes one pending volume: upload staged layers the store lacks,
+    /// write the durable record, CAS the alias, discard on conflict, then
+    /// remove the pending file last. Idempotent across restarts because the
+    /// pending file is the last thing removed.
+    async fn publish_pending_volume(&self, volume_id: &str) -> Result<(), VolumeError> {
+        let Some(pending) = self.read_pending_record(volume_id).await else {
+            return Ok(());
+        };
+        let Some(mut record) = self.read_local_record(volume_id).await else {
+            // Orphaned pending file without a catalog record — drop it so the
+            // sweep does not spin on it forever.
+            let _ = tokio::fs::remove_file(self.pending_record_path(volume_id)).await;
+            return Ok(());
+        };
+        if record.publish_state == VolumePublishState::Discarded {
+            let _ = tokio::fs::remove_file(self.pending_record_path(volume_id)).await;
+            return Ok(());
+        }
+
+        for layer in &pending.layers {
+            let key = BlobKey::Layer {
+                digest: layer.clone(),
+                role: LayerRole::Rootfs,
+            };
+            if self
+                .repository
+                .has_blob_on_primary(&key)
+                .await
+                .map_err(repository_error)?
+            {
+                continue;
+            }
+            let staged = self.pending_layer_path(volume_id, layer);
+            if !staged.exists() {
+                return Err(VolumeError::Storage(format!(
+                    "pending layer '{}' staged bytes missing for volume '{volume_id}'",
+                    layer
+                )));
+            }
+            self.repository
+                .upload_managed_layer(layer, &staged)
+                .await
+                .map_err(repository_error)?;
+        }
+
+        record.publish_state = VolumePublishState::Published;
+        record.status = VolumeStatus::Ready;
+        // Reconcile the reservation the host kept locally into the durable
+        // record at publish time.
+        if let Some(lease) = self.read_lease(volume_id).await {
+            record.reserved_by_sandbox_id = Some(lease.owner);
+        }
+        let exists = self
+            .repository
+            .get_volume(volume_id)
+            .await
+            .map_err(repository_error)?
+            .is_some();
+        if exists {
+            let mut uploading = record.clone();
+            uploading.status = VolumeStatus::Uploading;
+            self.repository
+                .put_volume(uploading)
+                .await
+                .map_err(repository_error)?;
+            self.repository
+                .put_volume(record.clone())
+                .await
+                .map_err(repository_error)?;
+        } else if let Err(error) = self
+            .repository
+            .create_volume(record.clone())
+            .await
+            .map_err(repository_error)
+        {
+            if matches!(error, VolumeError::NameConflict(_)) {
+                warn!(
+                    volume_id = %record.id,
+                    "pending volume name taken during outage; discarding"
+                );
+                self.discard_pending_volume(&mut record).await?;
+                return Ok(());
+            }
+            return Err(error);
+        }
+
+        if record.mode == VolumeMode::ReadOnly {
+            for owner in &record.read_only_mounts {
+                self.repository
+                    .reserve_read_only_volume(&record.id, owner)
+                    .await
+                    .map_err(repository_error)?;
+            }
+        } else if let Some(owner) = record.reserved_by_sandbox_id.as_deref() {
+            if let Some(existing) = self
+                .repository
+                .reserve_volume(&record.id, owner)
+                .await
+                .map_err(repository_error)?
+            {
+                return Err(VolumeError::Reserved(existing));
+            }
+        }
+
+        if let Some(alias) = pending.alias.as_deref() {
+            match catalog::promote_alias(
+                self.repository.as_ref(),
+                alias,
+                &record.id,
+                pending.expected_target.as_deref(),
+            )
+            .await
+            .map_err(repository_error)?
+            {
+                VolumeAliasMove::Promoted => {}
+                VolumeAliasMove::Conflict { current_target } => {
+                    warn!(
+                        volume_id = %record.id,
+                        alias = %alias,
+                        current_target = %current_target,
+                        "pending promotion lost to a newer head; deleting and discarding"
+                    );
+                    if let Err(error) = self.repository.delete_volume(&record.id).await {
+                        warn!(
+                            volume_id = %record.id,
+                            %error,
+                            "failed to delete losing pending volume record"
+                        );
+                    }
+                    self.discard_pending_volume(&mut record).await?;
+                    return Ok(());
+                }
+            }
+        }
+
+        // Contract order: pending file last, then node-local leftovers.
+        let _ = tokio::fs::remove_file(self.pending_record_path(volume_id)).await;
+        self.remove_lease(volume_id).await;
+        self.remove_local_record(volume_id).await;
+        let layer_dir = self.local_volume_layer_dir(volume_id);
+        if let Err(error) = tokio::fs::remove_dir_all(&layer_dir).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(volume_id = %volume_id, %error, "failed to drop published pending layers");
+            }
+        }
+        self.records.write().await.remove(volume_id);
+        info!(volume_id = %volume_id, "pending volume published");
+        Ok(())
+    }
+
+    /// Drops the writable upper of an exclusive volume without uploading —
+    /// the `volumes=discard` sandbox-delete policy.
+    pub async fn discard_volumes(
+        &self,
+        owner: &str,
+        volume_ids: &[String],
+    ) -> Result<(), VolumeError> {
+        for volume_id in volume_ids {
+            let mut record = self.get(volume_id).await?;
+            if !record.mounted_by(owner) {
+                continue;
+            }
+            if record.publish_state != VolumePublishState::Published {
+                // Outage-sealed chain: nothing reached the store; drop staged
+                // bytes and mark the local record discarded.
+                self.discard_pending_volume(&mut record).await?;
+                self.release_local_owner(volume_id, owner).await?;
+                continue;
+            }
+            let data_dir = self.data_dir(volume_id);
+            if let Err(error) = tokio::fs::remove_dir_all(&data_dir).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(VolumeError::Storage(error.to_string()));
+                }
+            }
+            // The published record's layers stay: they describe the chain the
+            // volume was cloned from and may pin shared ancestors.
+            self.release_local_owner(volume_id, owner).await?;
+            self.records.write().await.remove(volume_id);
+            info!(volume_id = %volume_id, "volume backing discarded without upload");
+        }
+        Ok(())
+    }
+
+    /// Releases a host-local lease or pending-record reservation without
+    /// touching the store; store reconciliation happens on publish.
+    async fn release_local_owner(&self, volume_id: &str, owner: &str) -> Result<(), VolumeError> {
+        self.remove_lease(volume_id).await;
+        if let Some(mut local) = self.read_local_record(volume_id).await {
+            local.replace_owner(owner, None);
+            if local.publish_state == VolumePublishState::Published
+                && local.reserved_by_sandbox_id.is_none()
+                && local.read_only_mounts.is_empty()
+                && self.read_pending_record(volume_id).await.is_none()
+            {
+                self.remove_local_record(volume_id).await;
+            } else {
+                self.write_local_record(&local).await?;
+            }
+        }
+        if let Some(record) = self.records.write().await.get_mut(volume_id) {
+            record.replace_owner(owner, None);
+        }
+        Ok(())
+    }
+
+    /// CAS-moves `alias` onto `volume`. Returns `Pending` when the primary is
+    /// unavailable — the intent is persisted in the pending record and the
+    /// deferred publisher replays the CAS on recovery.
+    pub async fn promote(
+        &self,
+        reference: &str,
+        alias: &str,
+        expected_target: Option<&str>,
+    ) -> Result<PromoteOutcome, VolumeError> {
+        validate_alias(alias)?;
+        if let Some(expected) = expected_target {
+            validate_volume_id(expected)?;
+        }
+        let mut record = self.get(reference).await?;
+        match record.status {
+            // Promoting a chain that is still uploading could publish an
+            // incomplete chain; refuse rather than wait.
+            VolumeStatus::Uploading => return Err(VolumeError::Uploading(record.id.clone())),
+            VolumeStatus::Failed => return Err(VolumeError::Failed(record.id.clone())),
+            VolumeStatus::Ready => {}
+        }
+
+        if self.primary_unavailable() || record.publish_state != VolumePublishState::Published {
+            if record.publish_state == VolumePublishState::Discarded {
+                return Err(VolumeError::PendingPublish(format!(
+                    "volume '{}' publication was discarded",
+                    record.id
+                )));
+            }
+            // Ensure a pending record exists carrying the sealed chain, then
+            // attach the promotion intent to it.
+            if self.read_pending_record(&record.id).await.is_none() {
+                self.seal_pending_record(&mut record, None, None).await?;
+            }
+            self.update_pending_alias(
+                &record.id,
+                alias.to_owned(),
+                expected_target.map(str::to_owned),
+            )
+            .await?;
+            return Ok(PromoteOutcome::Pending {
+                alias: alias.to_owned(),
+            });
+        }
+
+        match catalog::promote_alias(self.repository.as_ref(), alias, &record.id, expected_target)
+            .await
+        {
+            Ok(VolumeAliasMove::Promoted) => Ok(PromoteOutcome::Promoted {
+                alias: alias.to_owned(),
+                volume_id: record.id,
+            }),
+            Ok(VolumeAliasMove::Conflict { current_target }) => Ok(PromoteOutcome::Conflict {
+                alias: alias.to_owned(),
+                current_target,
+            }),
+            Err(error) => {
+                let error = repository_error(error);
+                if matches!(error, VolumeError::StoreUnavailable(_)) {
+                    if self.read_pending_record(&record.id).await.is_none() {
+                        self.seal_pending_record(&mut record, None, None).await?;
+                    }
+                    self.update_pending_alias(
+                        &record.id,
+                        alias.to_owned(),
+                        expected_target.map(str::to_owned),
+                    )
+                    .await?;
+                    return Ok(PromoteOutcome::Pending {
+                        alias: alias.to_owned(),
+                    });
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Head-alias target among this host's pending chains descending from
+    /// `alias` — preferred over the mirror's head during outage resolution.
+    async fn local_pending_head(&self, alias: &str) -> Option<String> {
+        let pending_dir = self.pending_dir();
+        let mut entries = tokio::fs::read_dir(&pending_dir).await.ok()?;
+        let mut newest: Option<(u64, String)> = None;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension() != Some(std::ffi::OsStr::new("json")) {
+                continue;
+            }
+            let Some(pending) = self.read_json_file::<PendingPublishRecord>(&path).await else {
+                continue;
+            };
+            if pending.alias.as_deref() != Some(alias) {
+                continue;
+            }
+            // Candidate only if the sealed chain is still complete locally or
+            // in the mirror. Incomplete newest chains are skipped so an older
+            // complete pending head can still be selected.
+            if let Some(record) = self.read_local_record(&pending.volume_id).await {
+                if record.publish_state == VolumePublishState::Pending
+                    && self.volume_chain_complete(&record).await.unwrap_or(false)
+                {
+                    let newer = newest
+                        .as_ref()
+                        .is_none_or(|(stamp, _)| pending.created_at_unix_ms >= *stamp);
+                    if newer {
+                        newest = Some((pending.created_at_unix_ms, pending.volume_id.clone()));
+                    }
+                }
+            }
+        }
+        newest.map(|(_, volume_id)| volume_id)
+    }
+
+    /// Removes a volume's node-local artifacts entirely (local record, staged
+    /// layers, pending file, lease). Used when a pending volume is deleted for
+    /// real rather than discarded.
+    async fn remove_local_volume(&self, volume_id: &str) -> Result<(), VolumeError> {
+        self.records.write().await.remove(volume_id);
+        self.remove_lease(volume_id).await;
+        self.remove_local_record(volume_id).await;
+        let _ = tokio::fs::remove_file(self.pending_record_path(volume_id)).await;
+        let layer_dir = self.local_volume_layer_dir(volume_id);
+        if let Err(error) = tokio::fs::remove_dir_all(&layer_dir).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(volume_id = %volume_id, %error, "failed to drop local layer dir");
+            }
+        }
+        Ok(())
     }
 
     async fn create_empty_backing(
@@ -904,6 +1992,7 @@ fn repository_error(error: RepositoryError) -> VolumeError {
     match error {
         RepositoryError::VolumeNotFound { lookup } => VolumeError::NotFound(lookup),
         RepositoryError::VolumeNameConflict { name } => VolumeError::NameConflict(name),
+        RepositoryError::StoreUnavailable { reason } => VolumeError::StoreUnavailable(reason),
         error => VolumeError::Storage(error.to_string()),
     }
 }
@@ -937,16 +2026,67 @@ fn validate_volume_id(id: &str) -> Result<(), VolumeError> {
     }
 }
 
+/// Result of `VolumeManager::promote`, mirroring the three response states.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PromoteOutcome {
+    /// The alias CAS moved to the volume.
+    Promoted { alias: String, volume_id: String },
+    /// The alias already targets something else.
+    Conflict {
+        alias: String,
+        current_target: String,
+    },
+    /// Primary store unavailable; the publish intent is recorded locally and
+    /// the deferred publisher replays the CAS on recovery.
+    Pending { alias: String },
+}
+
+/// Aliases use the same component alphabet as names and ids but carry their
+/// own error variant so API callers get a 400 that names the field.
+fn validate_alias(alias: &str) -> Result<(), VolumeError> {
+    if is_valid_volume_component(alias) {
+        Ok(())
+    } else {
+        Err(VolumeError::InvalidAlias(alias.to_owned()))
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// Best-effort stable node identity for local lease records.
+fn local_host_id() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|hostname| hostname.trim().to_string())
+                .filter(|hostname| !hostname.is_empty())
+        })
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use overlaybd::config::{ImageConfig, LayerConfig};
 
-    use super::{VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus};
+    use super::{
+        PendingPublishRecord, VolumeError, VolumeManager, VolumeMode, VolumePublishState,
+        VolumeRecord, VolumeStatus,
+    };
     use crate::digest::sha256_digest;
+    use crate::repository::{DocumentKey, RepositoryError};
     use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
     use crate::snapshot::{ManagedLayer, OverlaybdLayerRef};
+    use crate::volume::{catalog, VolumeAliasMove};
 
     async fn manager_at(root: &Path) -> VolumeManager {
         let backend = PosixFsBackend::new(PosixFsBackendConfig {
@@ -1235,6 +2375,237 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn pending_publish_record_uses_contract_shape() {
+        let record = PendingPublishRecord {
+            volume_id: "vol_child".to_owned(),
+            parent_volume_id: Some("vol_parent".to_owned()),
+            alias: Some("cache-head".to_owned()),
+            expected_target: None,
+            layers: vec!["sha256:abc".to_owned()],
+            created_at_unix_ms: 42,
+        };
+        let value = serde_json::to_value(record).expect("serialize pending record");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "volumeId": "vol_child",
+                "parentVolumeId": "vol_parent",
+                "alias": "cache-head",
+                "expectedTarget": null,
+                "layers": ["sha256:abc"],
+                "createdAtUnixMs": 42
+            })
+        );
+    }
+
+    #[test]
+    fn pending_publish_state_defaults_to_published() {
+        let record: VolumeRecord = serde_json::from_value(serde_json::json!({
+            "id": "vol_old",
+            "name": "old",
+            "mode": "Exclusive",
+            "sizeMb": 1024,
+            "status": "ready",
+            "reservedBySandboxId": null,
+            "backingLayers": [],
+            "readOnlyMounts": []
+        }))
+        .expect("deserialize legacy volume record");
+        assert_eq!(record.publish_state, VolumePublishState::Published);
+        assert_eq!(record.parent_volume_id, None);
+    }
+
+    #[test]
+    fn unavailable_repository_errors_map_to_the_outage_signal() {
+        assert_eq!(
+            super::repository_error(RepositoryError::StoreUnavailable {
+                reason: "connection refused".to_owned()
+            }),
+            VolumeError::StoreUnavailable("connection refused".to_owned())
+        );
+        assert_eq!(
+            super::repository_error(RepositoryError::VolumeNotFound {
+                lookup: "vol_gone".to_owned()
+            }),
+            VolumeError::NotFound("vol_gone".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn local_pending_head_prefers_newest_complete_pending_chain() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        for (volume_id, created_at_unix_ms) in [("vol_old", 1), ("vol_new", 2)] {
+            let record = VolumeRecord {
+                id: volume_id.to_owned(),
+                name: volume_id.to_owned(),
+                mode: VolumeMode::Exclusive,
+                size_mb: 1024,
+                status: VolumeStatus::Ready,
+                reserved_by_sandbox_id: None,
+                backing_image_config: None,
+                backing_layers: Vec::new(),
+                read_only_mounts: Vec::new(),
+                deleting: false,
+                parent_volume_id: None,
+                publish_state: VolumePublishState::Pending,
+            };
+            manager.write_local_record(&record).await.unwrap();
+            manager
+                .write_pending_record(&PendingPublishRecord {
+                    volume_id: record.id.clone(),
+                    parent_volume_id: None,
+                    alias: Some("cache-head".to_owned()),
+                    expected_target: None,
+                    layers: Vec::new(),
+                    created_at_unix_ms,
+                })
+                .await
+                .unwrap();
+            manager.cache_record(record).await;
+        }
+        assert_eq!(
+            manager.local_pending_head("cache-head").await,
+            Some("vol_new".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_publisher_is_idempotent_after_record_publication() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        let layer_bytes = b"pending layer bytes";
+        let digest = sha256_digest(layer_bytes);
+        let record = VolumeRecord {
+            id: "vol_pending".to_owned(),
+            name: "pending".to_owned(),
+            mode: VolumeMode::Exclusive,
+            size_mb: 1024,
+            status: VolumeStatus::Ready,
+            reserved_by_sandbox_id: None,
+            backing_image_config: None,
+            backing_layers: vec![OverlaybdLayerRef::Managed(ManagedLayer {
+                digest: digest.clone(),
+                size: layer_bytes.len() as u64,
+                uuid: None,
+            })],
+            read_only_mounts: Vec::new(),
+            deleting: false,
+            parent_volume_id: None,
+            publish_state: VolumePublishState::Pending,
+        };
+        manager.write_local_record(&record).await.unwrap();
+        let staged = manager.pending_layer_path(&record.id, &digest);
+        tokio::fs::create_dir_all(staged.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&staged, layer_bytes).await.unwrap();
+        manager
+            .write_pending_record(&PendingPublishRecord {
+                volume_id: record.id.clone(),
+                parent_volume_id: None,
+                alias: None,
+                expected_target: None,
+                layers: vec![digest],
+                created_at_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+        manager.publish_pending_publications().await;
+        assert!(!manager.pending_record_path(&record.id).exists());
+        assert_eq!(
+            manager.get(&record.id).await.unwrap().publish_state,
+            VolumePublishState::Published
+        );
+        manager.publish_pending_publications().await;
+        assert_eq!(
+            manager.get(&record.id).await.unwrap().publish_state,
+            VolumePublishState::Published
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_record_files_are_distinct_from_volume_records() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        assert_ne!(
+            manager.pending_record_path("vol_pending"),
+            manager.local_volume_record_path("vol_pending")
+        );
+        assert_eq!(
+            manager.pending_record_path("vol_pending"),
+            manager.pending_dir().join("vol_pending.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn posix_volume_alias_promotion_is_compare_and_swap() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        let repository = manager.repository.clone();
+        assert_eq!(
+            catalog::promote_alias(repository.as_ref(), "cache-head", &volume.id, None)
+                .await
+                .expect("promote alias"),
+            VolumeAliasMove::Promoted
+        );
+        assert_eq!(
+            catalog::promote_alias(
+                repository.as_ref(),
+                "cache-head",
+                "vol_other",
+                Some("vol_wrong")
+            )
+            .await
+            .expect("read conflict"),
+            VolumeAliasMove::Conflict {
+                current_target: volume.id.clone()
+            }
+        );
+        // Promotion is idempotent for the current target.
+        assert_eq!(
+            catalog::promote_alias(repository.as_ref(), "cache-head", &volume.id, None)
+                .await
+                .expect("idempotent promote"),
+            VolumeAliasMove::Promoted
+        );
+        let recorded = repository
+            .get_document(DocumentKey::VolumeAlias("cache-head".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<String>(&recorded).unwrap(),
+            volume.id
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_drops_local_upper_without_replacing_published_layers() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        let before = volume.backing_layers.clone();
+        manager
+            .reserve(&volume.id, "sandbox")
+            .await
+            .expect("reserve");
+        append_local_layer(&volume);
+        let data_dir = manager.data_dir(&volume.id);
+        assert!(data_dir.exists());
+        manager
+            .discard_volumes("sandbox", std::slice::from_ref(&volume.id))
+            .await
+            .expect("discard");
+        assert!(!data_dir.exists());
+        let stored = manager.get(&volume.id).await.expect("stored volume");
+        // The published record's chain is untouched: discard drops only the
+        // writable upper this host held.
+        assert_eq!(stored.backing_layers, before);
     }
 
     #[tokio::test]

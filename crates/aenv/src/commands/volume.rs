@@ -1,5 +1,5 @@
 use crate::client::{
-    volumes::{CreateVolume, Volume, DEFAULT_VOLUME_SIZE_MB},
+    volumes::{CreateVolume, PromoteVolume, Volume, DEFAULT_VOLUME_SIZE_MB},
     Client,
 };
 use crate::output::{self, Format};
@@ -41,6 +41,14 @@ enum Sub {
     Inspect { volume: String },
     /// Delete a volume by ID or name.
     Delete { volume: String },
+    /// Promote a volume onto a cache head alias.
+    Promote {
+        volume: String,
+        #[arg(long)]
+        alias: String,
+        #[arg(long, default_value = "none")]
+        expect: String,
+    },
 }
 
 fn parse_volume_size_mb(value: &str) -> std::result::Result<u64, String> {
@@ -98,6 +106,26 @@ pub fn run(args: Args) -> Result<()> {
         Sub::Delete { volume } => {
             client.delete_volume(&volume)?;
             println!("Deleted volume {volume}");
+            Ok(())
+        }
+        Sub::Promote {
+            volume,
+            alias,
+            expect,
+        } => {
+            let expected_target = if expect == "none" {
+                None
+            } else {
+                Some(expect.as_str())
+            };
+            let response = client.promote_volume(
+                &volume,
+                &PromoteVolume {
+                    alias: &alias,
+                    expected_target,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
             Ok(())
         }
     }

@@ -1368,9 +1368,20 @@ where
     /// the in-progress operation to finish before proceeding with deletion, preventing
     /// races where an ongoing operation might overwrite the `Killing` state.
     pub async fn delete_sandbox(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
+        self.delete_sandbox_with_volume_policy(sandbox_id, false)
+            .await
+    }
+
+    /// Stops and deletes a sandbox, optionally discarding exclusive volume
+    /// uppers instead of sealing and publishing them.
+    pub async fn delete_sandbox_with_volume_policy(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        discard_volumes: bool,
+    ) -> Result<()> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("delete", sandbox_id, async move {
-            this.delete_sandbox_inner(sandbox_id).await
+            this.delete_sandbox_inner(sandbox_id, discard_volumes).await
         })
         .await
     }
@@ -1389,7 +1400,11 @@ where
         skip(self),
         fields(sandbox_id = %sandbox_id)
     )]
-    async fn delete_sandbox_inner(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
+    async fn delete_sandbox_inner(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        discard_volumes: bool,
+    ) -> Result<()> {
         info!("deleting sandbox");
         let deletion = self.deletion_progress(sandbox_id).await;
         let mut progress = deletion.lock().await;
@@ -1398,7 +1413,12 @@ where
             DeleteProgress::Capture => {}
             _ => {
                 return self
-                    .delete_sandbox_impl(sandbox_id, SandboxState::Killing, &mut progress)
+                    .delete_sandbox_impl(
+                        sandbox_id,
+                        SandboxState::Killing,
+                        &mut progress,
+                        discard_volumes,
+                    )
                     .await
             }
         }
@@ -1479,7 +1499,7 @@ where
             }
         };
 
-        self.delete_sandbox_impl(sandbox_id, previous_state, &mut progress)
+        self.delete_sandbox_impl(sandbox_id, previous_state, &mut progress, discard_volumes)
             .await
     }
 
@@ -1527,6 +1547,7 @@ where
         sandbox_id: SandboxId,
         previous_state: SandboxState,
         progress: &mut DeleteProgress,
+        discard_volumes: bool,
     ) -> Result<()> {
         let metadata = self.store.get(&sandbox_id).await?;
         let optional_cache = metadata
@@ -1538,7 +1559,13 @@ where
         let (handle, removed_route) = self.detach_sandbox_handle_and_route(&sandbox_id).await;
         let mut capture_error = None;
 
-        if matches!(progress, DeleteProgress::Capture) {
+        if discard_volumes && matches!(progress, DeleteProgress::Capture) {
+            // Stop the sandbox without freezing/restacking its writable
+            // volume uppers; cleanup below drops those uppers locally.
+            *progress = DeleteProgress::Stop {
+                capture_failed: false,
+            };
+        } else if matches!(progress, DeleteProgress::Capture) {
             let mut volumes_frozen = false;
             let capture_result: std::result::Result<(), SandboxCaptureError> = async {
                 if let Some(handle) = handle.as_ref() {
@@ -1602,12 +1629,17 @@ where
             if let DeleteProgress::Release { capture_failed } = *progress {
                 if let Some(manager) = self.volume_manager.as_ref() {
                     let owner = sandbox_id.to_string();
-                    // An incomplete restack may leave image.json pointing at old
-                    // layers. Never publish that backing as a successful capture.
-                    if capture_failed {
-                        manager.fail_backings(&owner, &volume_ids).await?;
+                    if discard_volumes {
+                        manager.discard_volumes(&owner, &volume_ids).await?;
+                    } else {
+                        // An incomplete restack may leave image.json pointing at
+                        // old layers. Never publish that backing as a successful
+                        // capture.
+                        if capture_failed {
+                            manager.fail_backings(&owner, &volume_ids).await?;
+                        }
+                        manager.replace_owner_for(&owner, None, &volume_ids).await?;
                     }
-                    manager.replace_owner_for(&owner, None, &volume_ids).await?;
                 }
                 self.release_managed_drives(sandbox_id).await;
                 self.remove_deleted_sandbox(sandbox_id).await?;
@@ -2614,8 +2646,13 @@ where
                         self.pause_sandbox_impl(metadata.id).await
                     }
                     SandboxTimeoutAction::Delete => {
-                        self.delete_sandbox_impl(metadata.id, SandboxState::Running, &mut progress)
-                            .await
+                        self.delete_sandbox_impl(
+                            metadata.id,
+                            SandboxState::Running,
+                            &mut progress,
+                            false,
+                        )
+                        .await
                     }
                 }
                 .map(|_| true),
@@ -3146,7 +3183,7 @@ where
                     }
                     SandboxState::Running => {
                         let result = if metadata.template_builder {
-                            self.delete_sandbox_inner(sandbox_id).await
+                            self.delete_sandbox_inner(sandbox_id, false).await
                         } else {
                             let _drive_owner_guard = self.drive_owner_reconcile.read().await;
                             self.pause_sandbox_inner(sandbox_id).await

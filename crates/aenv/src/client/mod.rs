@@ -3,6 +3,7 @@ pub mod drives;
 pub mod files;
 pub mod sandboxes;
 pub mod snapshots;
+pub mod storage;
 pub mod templates;
 pub mod volumes;
 

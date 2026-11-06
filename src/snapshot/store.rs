@@ -7,6 +7,7 @@ use std::path::Path;
 use overlaybd::config::{load_image_config as load_overlaybd_image_config, LayerConfig};
 use overlaybd::dense_export;
 use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
+use tempfile::NamedTempFile;
 use tracing::{info, warn};
 
 use super::image_export::acr::{AcrDiskImageExporter, DiskImageSubject, SnapshotOciConfigInput};
@@ -17,7 +18,9 @@ use super::{
 };
 use crate::cfg::SnapshotImageStoragePolicy;
 use crate::overlaybd::OverlaybdCompactOutput;
-use crate::repository::backends::common::write_dense_overlaybd_layer_to_file;
+use crate::repository::backends::common::{
+    pending_layer_file_name, write_dense_overlaybd_layer_to_file,
+};
 use crate::repository::{
     BlobBody, BlobKey, LayerRole, Repository, RepositoryError, RepositoryResult, SnapshotFile,
 };
@@ -102,6 +105,107 @@ where
     LayerStore::new(repository)
         .store_disk_layers(image_config_path, LayerRole::Rootfs, true)
         .await
+}
+
+/// Seals a volume's node-local backing without any store access: derives the
+/// layer references the record carries once published and stages every local
+/// layer under `pending_dir`, named by its store-side digest. Deferred
+/// publication replays exactly these bytes.
+pub(crate) async fn prepare_volume_backing_locally<R>(
+    repository: &R,
+    image_config_path: &Path,
+    pending_dir: &Path,
+) -> RepositoryResult<Vec<OverlaybdLayerRef>>
+where
+    R: Repository + ?Sized,
+{
+    let image_config = load_image_config(image_config_path, "overlaybd image config")?;
+    std::fs::create_dir_all(pending_dir).map_err(|error| {
+        RepositoryError::backend(
+            format!("create pending layer dir '{}'", pending_dir.display()),
+            error,
+        )
+    })?;
+    let compression = OverlaybdCompactOutput::from_publish_compression_config(
+        &repository.publish_policy().compression,
+    );
+    let managed_url = repository.managed_layers_repo_blob_url();
+    let mut layers = Vec::with_capacity(image_config.lowers.len());
+    for (index, layer) in image_config.lowers.into_iter().enumerate() {
+        if !layer.file.is_empty() {
+            let layer_path = Path::new(&layer.file);
+            let trusted = (!layer.digest.is_empty() && layer.size > 0)
+                .then_some((layer.digest.as_str(), layer.size));
+            let upload = prepare_layer_upload_with(layer_path, compression, trusted, || {
+                NamedTempFile::new_in(pending_dir).map_err(|error| {
+                    RepositoryError::backend(
+                        format!(
+                            "create pending layer staging file in '{}'",
+                            pending_dir.display()
+                        ),
+                        error,
+                    )
+                })
+            })
+            .await?;
+            let digest = upload.digest().to_owned();
+            let staged = pending_dir.join(pending_layer_file_name(&digest));
+            if !staged.exists() && std::fs::hard_link(upload.path(), &staged).is_err() {
+                std::fs::copy(upload.path(), &staged).map_err(|error| {
+                    RepositoryError::backend(
+                        format!("stage pending layer '{}'", staged.display()),
+                        error,
+                    )
+                })?;
+            }
+            layers.push(OverlaybdLayerRef::Managed(ManagedLayer {
+                digest,
+                size: upload.size(),
+                uuid: (!layer.uuid.is_empty()).then_some(layer.uuid),
+            }));
+            continue;
+        }
+        let repo_blob_url = layer
+            .effective_repo_blob_url(&image_config.repo_blob_url)
+            .to_string();
+        if repo_blob_url.is_empty() {
+            return Err(RepositoryError::Unsupported {
+                feature: format!("overlaybd lower layer {index} without local file or repoBlobUrl"),
+            });
+        }
+        let digest = if !layer.digest.is_empty() {
+            layer.digest
+        } else if !layer.target_digest.is_empty() {
+            layer.target_digest
+        } else {
+            format!("external:{index}")
+        };
+        let uuid = (!layer.uuid.is_empty()).then_some(layer.uuid);
+        if same_blob_url(&repo_blob_url, managed_url.as_deref()) {
+            // Remote lowers already in the managed bucket stay `Managed` so
+            // completeness checks and deferred uploads key by digest.
+            layers.push(OverlaybdLayerRef::Managed(ManagedLayer {
+                digest,
+                size: layer.size,
+                uuid,
+            }));
+        } else {
+            layers.push(OverlaybdLayerRef::External(ExternalLayer {
+                digest,
+                repo_blob_url,
+                size: layer.size,
+            }));
+        }
+    }
+    Ok(layers)
+}
+
+/// Whether two `repoBlobUrl` values name the same layer store.
+fn same_blob_url(left: &str, right: Option<&str>) -> bool {
+    let Some(right) = right else {
+        return false;
+    };
+    left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
 struct LayerStore<'a, R: ?Sized> {

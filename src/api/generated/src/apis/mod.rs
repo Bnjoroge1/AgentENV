@@ -3,6 +3,7 @@ pub mod default;
 pub mod drives;
 pub mod sandboxes;
 pub mod snapshots;
+pub mod storage;
 pub mod templates;
 pub mod volumes;
 

@@ -7,6 +7,13 @@ use overlaybd::dense_export;
 use overlaybd::index_file::CommitArgs;
 use overlaybd::virtual_file::VirtualFile;
 
+/// Node-local file name under a volume's pending-layers directory for the
+/// managed layer `digest`. Deferred publishing looks the file up by this name
+/// after restarts, so the mapping must stay stable.
+pub(crate) fn pending_layer_file_name(digest: &str) -> String {
+    format!("{}.commit", digest.replace([':', '/'], "_"))
+}
+
 pub(crate) async fn write_dense_overlaybd_layer_to_file(
     source: &Path,
     destination: &Path,

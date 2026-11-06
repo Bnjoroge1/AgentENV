@@ -42,6 +42,9 @@ pub struct ObjectStoreOperatorConfig {
     pub endpoint: String,
     pub region: String,
     pub addressing_style: AddressingStyle,
+    /// Whether the bucket keeps object versions (S3 versioning). Enables
+    /// version-aware list and read operations on this operator.
+    pub enable_versioning: bool,
     pub timeout: Option<Duration>,
     pub max_retries: Option<usize>,
 }
@@ -130,6 +133,10 @@ fn s3_builder(config: &ObjectStoreOperatorConfig, credential: Option<&ResolvedCr
 
     if config.addressing_style.uses_virtual_host_style() {
         builder = builder.enable_virtual_host_style();
+    }
+
+    if config.enable_versioning {
+        builder = builder.enable_versioning(true);
     }
 
     if let Some(credential) = credential {

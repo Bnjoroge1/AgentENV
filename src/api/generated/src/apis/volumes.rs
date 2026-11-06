@@ -71,6 +71,26 @@ pub enum VolumesVolumeIdGetResponse {
     Status500_ServerError(models::Error),
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum VolumesVolumeIdPromotePostResponse {
+    /// Alias promoted
+    Status200_AliasPromoted(models::VolumePromoteResponse),
+    /// Promotion recorded for deferred publication
+    Status202_PromotionRecordedForDeferredPublication(models::VolumePromoteResponse),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Alias target conflict
+    Status409_AliasTargetConflict(models::VolumePromoteResponse),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
 /// Volumes
 #[async_trait]
 #[allow(clippy::ptr_arg)]
@@ -128,4 +148,18 @@ pub trait Volumes<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::Error
         claims: &Self::Claims,
         path_params: &models::VolumesVolumeIdGetPathParams,
     ) -> Result<VolumesVolumeIdGetResponse, E>;
+
+    /// Promote a volume alias.
+    ///
+    /// VolumesVolumeIdPromotePost - POST /volumes/{volumeID}/promote
+    async fn volumes_volume_id_promote_post(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::VolumesVolumeIdPromotePostPathParams,
+        body: &models::VolumePromoteRequest,
+    ) -> Result<VolumesVolumeIdPromotePostResponse, E>;
 }

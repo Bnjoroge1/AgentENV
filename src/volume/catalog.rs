@@ -1,6 +1,9 @@
 //! The shared volume catalog: one record per volume plus a name alias, stored
 //! as repository documents so every backend follows the same rules.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tracing::warn;
 
@@ -389,6 +392,75 @@ where
     })
 }
 
+/// Result of one compare-and-swap attempt on a volume alias.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VolumeAliasMove {
+    /// The alias now targets the requested volume.
+    Promoted,
+    /// The alias targets something else, or was required to be absent and is
+    /// not. `current_target` is empty when the alias does not exist.
+    Conflict { current_target: String },
+}
+
+/// Moves `name` onto `volume_id` when its current target equals
+/// `expected_target` (`None` requires the alias to be absent). Promotion is
+/// idempotent: an alias already on `volume_id` reports success without writing.
+pub(crate) async fn promote_alias<R>(
+    repository: &R,
+    name: &str,
+    volume_id: &str,
+    expected_target: Option<&str>,
+) -> RepositoryResult<VolumeAliasMove>
+where
+    R: Repository + ?Sized,
+{
+    validate(name, "alias")?;
+    validate(volume_id, "id")?;
+    if let Some(expected) = expected_target {
+        validate(expected, "id")?;
+    }
+    let key = DocumentKey::VolumeAlias(name.to_owned());
+    let target = encode_alias(volume_id)?;
+    let wanted = volume_id.to_owned();
+    let expected = expected_target.map(str::to_owned);
+    // `update_document` reports the document it applied to, not what it wrote,
+    // so the closure records its own decision. A losing update retries and
+    // overwrites the flag, leaving the state the caller has to judge.
+    let moved = Arc::new(AtomicBool::new(false));
+    let decided = Arc::clone(&moved);
+    let applied_to = repository
+        .update_document(
+            key,
+            Box::new(move |current| {
+                let current = current.map(decode_alias).transpose()?;
+                let movable = match current.as_deref() {
+                    Some(current) => current != wanted && Some(current) == expected.as_deref(),
+                    None => expected.is_none(),
+                };
+                decided.store(movable, Ordering::Relaxed);
+                Ok(if movable {
+                    DocumentChange::Put(target.clone())
+                } else {
+                    DocumentChange::Keep
+                })
+            }),
+        )
+        .await?;
+    if moved.load(Ordering::Relaxed) {
+        return Ok(VolumeAliasMove::Promoted);
+    }
+    let current = applied_to.map(|bytes| decode_alias(&bytes)).transpose()?;
+    Ok(match current.as_deref() {
+        Some(current) if current == volume_id => VolumeAliasMove::Promoted,
+        Some(current) => VolumeAliasMove::Conflict {
+            current_target: current.to_owned(),
+        },
+        None => VolumeAliasMove::Conflict {
+            current_target: String::new(),
+        },
+    })
+}
+
 async fn read_record<R>(repository: &R, volume_id: &str) -> RepositoryResult<Option<VolumeRecord>>
 where
     R: Repository + ?Sized,
@@ -483,6 +555,8 @@ mod tests {
             backing_layers: Vec::new(),
             read_only_mounts: Vec::new(),
             deleting: false,
+            parent_volume_id: None,
+            publish_state: crate::volume::VolumePublishState::Published,
         }
     }
 

@@ -12,7 +12,7 @@ use crate::cfg::{OssBackendConfig, SnapshotImageStoragePolicy, SnapshotPublishCo
 use crate::repository::interfaces::{LayerRole, PublishPolicy, Repository};
 use crate::repository::{
     BlobBody, BlobKey, BlobLocation, DocumentCollection, DocumentKey, DocumentUpdate,
-    RepositoryError, RepositoryResult, SnapshotFile,
+    MirroredDocument, RepositoryError, RepositoryResult, SnapshotFile, StorageHealthReport,
 };
 use crate::types::SnapshotId;
 
@@ -193,6 +193,52 @@ impl Repository for OssRepository {
         collection: DocumentCollection,
     ) -> RepositoryResult<Vec<(String, Vec<u8>)>> {
         documents::read_all(&self.client, collection).await
+    }
+
+    fn primary_unavailable(&self) -> bool {
+        self.client.primary_unavailable()
+    }
+
+    fn storage_health(&self) -> StorageHealthReport {
+        self.client.storage_health()
+    }
+
+    async fn mirrored_document_versions(
+        &self,
+        key: DocumentKey,
+    ) -> RepositoryResult<Vec<MirroredDocument>> {
+        self.client
+            .fallback_object_versions(&key.path())
+            .await
+            .map_err(|error| RepositoryError::backend("read mirrored document", error))
+    }
+
+    /// Deferred publication must decide presence on the primary only. The
+    /// regular `exists` is mirror-aware for immutable layers, which would
+    /// incorrectly report a layer the primary still lacks as present.
+    async fn has_blob_on_primary(&self, key: &BlobKey) -> RepositoryResult<bool> {
+        let object_key = key.path();
+        self.client
+            .exists_on_primary(&object_key)
+            .await
+            .map_err(|error| RepositoryError::backend(format!("check '{object_key}'"), error))
+    }
+
+    async fn upload_managed_layer(&self, digest: &str, path: &Path) -> RepositoryResult<()> {
+        let object_key = BlobKey::Layer {
+            digest: digest.to_owned(),
+            role: LayerRole::Rootfs,
+        }
+        .path();
+        self.client
+            .put_file(&object_key, path, OssUploadArtifact::RootfsLayer)
+            .await
+            .map_err(|error| {
+                RepositoryError::backend(
+                    format!("upload managed layer '{}'", path.display()),
+                    error,
+                )
+            })
     }
 }
 

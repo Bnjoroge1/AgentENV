@@ -12785,6 +12785,23 @@ pub struct Volume {
     #[serde(rename = "status")]
     #[validate(custom(function = "check_xss_string"))]
     pub status: String,
+
+    /// Whether the volume chain is durable in the shared store.
+    #[serde(rename = "publishState")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub publish_state: String,
+
+    /// Volume from which this volume was cloned.
+    #[serde(rename = "parentVolumeId")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_volume_id: Option<Nullable<String>>,
+
+    /// Number of logical lower layers in the volume chain.
+    #[serde(rename = "layerCount")]
+    #[validate(range(min = 0u32))]
+    pub layer_count: u32,
 }
 
 impl Volume {
@@ -12795,6 +12812,8 @@ impl Volume {
         mode: String,
         size_mb: u64,
         status: String,
+        publish_state: String,
+        layer_count: u32,
     ) -> Volume {
         Volume {
             volume_id,
@@ -12802,6 +12821,9 @@ impl Volume {
             mode,
             size_mb,
             status,
+            publish_state,
+            parent_volume_id: None,
+            layer_count,
         }
     }
 }
@@ -12822,6 +12844,19 @@ impl std::fmt::Display for Volume {
             Some(self.size_mb.to_string()),
             Some("status".to_string()),
             Some(self.status.to_string()),
+            Some("publishState".to_string()),
+            Some(self.publish_state.to_string()),
+            self.parent_volume_id.as_ref().map(|parent_volume_id| {
+                [
+                    "parentVolumeId".to_string(),
+                    parent_volume_id
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            Some("layerCount".to_string()),
+            Some(self.layer_count.to_string()),
         ];
 
         write!(
@@ -12848,6 +12883,9 @@ impl std::str::FromStr for Volume {
             pub mode: Vec<String>,
             pub size_mb: Vec<u64>,
             pub status: Vec<String>,
+            pub publish_state: Vec<String>,
+            pub parent_volume_id: Vec<String>,
+            pub layer_count: Vec<u32>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -12889,6 +12927,18 @@ impl std::str::FromStr for Volume {
                     "status" => intermediate_rep.status.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "publishState" => intermediate_rep.publish_state.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "parentVolumeId" => intermediate_rep.parent_volume_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "layerCount" => intermediate_rep.layer_count.push(
+                        <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing Volume".to_string(),
@@ -12928,6 +12978,19 @@ impl std::str::FromStr for Volume {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "status missing in Volume".to_string())?,
+            publish_state: intermediate_rep
+                .publish_state
+                .into_iter()
+                .next()
+                .ok_or_else(|| "publishState missing in Volume".to_string())?,
+            parent_volume_id: std::result::Result::Err(
+                "Nullable types not supported in Volume".to_string(),
+            )?,
+            layer_count: intermediate_rep
+                .layer_count
+                .into_iter()
+                .next()
+                .ok_or_else(|| "layerCount missing in Volume".to_string())?,
         })
     }
 }
@@ -12970,6 +13033,131 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Volume> {
             std::result::Result::Err(e) => std::result::Result::Err(format!(
                 r#"Unable to convert header: {hdr_value:?} to string: {e}"#
             )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumePromoteRequest {
+    /// Alias to move onto the volume.
+    #[serde(rename = "alias")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[validate(length(min = 1))]
+    pub alias: String,
+
+    /// Current alias target, or null to require the alias absent.
+    #[serde(rename = "expectedTarget")]
+    pub expected_target: Nullable<String>,
+}
+
+impl VolumePromoteRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(alias: String, expected_target: Nullable<String>) -> VolumePromoteRequest {
+        VolumePromoteRequest {
+            alias,
+            expected_target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumePromoteResponse {
+    /// Promotion state (`promoted`, `conflict`, or `pending`).
+    #[serde(rename = "state")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub state: String,
+
+    /// Alias the promotion targets.
+    #[serde(rename = "alias")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+
+    /// Volume the alias names.
+    #[serde(rename = "volumeId")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+
+    /// Current alias target reported with a conflict.
+    #[serde(rename = "currentTarget")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_target: Option<Nullable<String>>,
+}
+
+impl VolumePromoteResponse {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(state: String) -> VolumePromoteResponse {
+        VolumePromoteResponse {
+            state,
+            alias: None,
+            volume_id: None,
+            current_target: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumesVolumeIdPromotePostPathParams {
+    pub volume_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdDeleteQueryParams {
+    /// Whether exclusive volume uppers are committed or discarded.
+    #[serde(rename = "volumes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<String>,
+}
+
+/// Point-in-time health of the repository object storage. Reported for the node-local primary store, the configured S3-compatible fallback, and the pending publication queue.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct StorageHealth {
+    /// Availability of the primary object store. `up` when the last primary operation succeeded, `degraded` when primary reads still succeed but a recent conditional write failed with an availability error, and `down` while the read breaker bypasses the primary. `null` when the backend has no remote object store.
+    #[serde(rename = "primary")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary: Option<Nullable<String>>,
+
+    /// Whether an S3-compatible fallback store is configured.
+    #[serde(rename = "fallbackConfigured")]
+    pub fallback_configured: bool,
+
+    /// Unix milliseconds until which the read breaker bypasses the primary. `null` when the breaker is closed or half-open.
+    #[serde(rename = "breakerOpenUntil")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breaker_open_until: Option<Nullable<u64>>,
+
+    /// Most recent primary failure or conditional-write degradation.
+    #[serde(rename = "lastError")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<Nullable<String>>,
+
+    /// Number of volume publications waiting to be flushed to the shared store.
+    #[serde(rename = "pendingPublishes")]
+    #[validate(range(min = 0u64))]
+    pub pending_publishes: u64,
+}
+
+impl StorageHealth {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(fallback_configured: bool, pending_publishes: u64) -> StorageHealth {
+        StorageHealth {
+            primary: None,
+            fallback_configured,
+            breaker_open_until: None,
+            last_error: None,
+            pending_publishes,
         }
     }
 }

@@ -3015,6 +3015,8 @@ async fn volume_deletion_publication_and_terminal_cleanup_failures_are_retryable
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
         deleting: false,
+        parent_volume_id: None,
+        publish_state: crate::volume::VolumePublishState::Published,
     };
     repository.create_volume(volume.clone()).await?;
     let record_path = temp
@@ -3277,6 +3279,8 @@ async fn buildkit_cache_publication_failure_releases_worker_after_stop() -> anyh
         backing_layers: Vec::new(),
         read_only_mounts: Vec::new(),
         deleting: false,
+        parent_volume_id: None,
+        publish_state: crate::volume::VolumePublishState::Published,
     };
     repository.create_volume(volume.clone()).await?;
     let record_path = temp

@@ -90,6 +90,16 @@ download the layer contents during volume creation. Blocks are
 fetched from the OCI registry on demand when the mounted volume
 is read, and then retained in the local remote-block cache.
 
+### During a Primary Store Outage
+
+When an OSS fallback mirror is configured, creating a fork from a volume alias
+and attaching a volume continue without a primary write. AgentENV chooses the
+newest complete chain: host-local pending chains take precedence, then the
+mirror alias and record versions are checked with every managed layer verified.
+The new volume is reported with `publishState: pending`; its sealed layers are
+kept under the host's `volumes/pending` directory and published after the
+primary recovers.
+
 ## Mount Volumes when Starting a Sandbox
 
 Use `aenv start --volume MOUNT_PATH=VOLUME_ID_OR_NAME` to mount a volume while

@@ -8,11 +8,12 @@ use http::Method;
 
 use agentenv_http_server::apis::volumes::*;
 use agentenv_http_server::models;
+use agentenv_http_server::types::Nullable;
 
 use crate::sandbox::{normalize_mount_path, ExtraDrive};
 use crate::volume::{
-    VolumeError, VolumeManager, VolumeMode, VolumeRecord, VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE,
-    DEFAULT_VOLUME_SIZE_MB,
+    PromoteOutcome, VolumeError, VolumeManager, VolumeMode, VolumePublishState, VolumeRecord,
+    VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE, DEFAULT_VOLUME_SIZE_MB,
 };
 
 use super::ApiImpl;
@@ -134,12 +135,24 @@ impl From<VolumeRecord> for models::Volume {
             VolumeMode::ReadOnly => "ro".to_owned(),
             VolumeMode::Exclusive => "exclusive".to_owned(),
         };
+        let publish_state = match record.publish_state {
+            VolumePublishState::Published => "published",
+            VolumePublishState::Pending => "pending",
+            VolumePublishState::Discarded => "discarded",
+        }
+        .to_string();
         models::Volume {
             volume_id: record.id,
             name: record.name,
             mode,
             size_mb: record.size_mb,
             status,
+            publish_state,
+            parent_volume_id: Some(match record.parent_volume_id {
+                Some(parent_volume_id) => Nullable::Present(parent_volume_id),
+                None => Nullable::Null,
+            }),
+            layer_count: record.backing_layers.len() as u32,
         }
     }
 }
@@ -147,6 +160,7 @@ impl From<VolumeRecord> for models::Volume {
 pub(super) fn error_response(error: VolumeError) -> (i32, models::Error) {
     let code = match error {
         VolumeError::InvalidName
+        | VolumeError::InvalidAlias(_)
         | VolumeError::MultipleSources
         | VolumeError::SourceNotFound(_)
         | VolumeError::InvalidSize
@@ -157,10 +171,12 @@ pub(super) fn error_response(error: VolumeError) -> (i32, models::Error) {
         VolumeError::TooManyMountedVolumes { .. } => 400,
         VolumeError::NotFound(_) => 404,
         VolumeError::NameConflict(_)
+        | VolumeError::AliasConflict { .. }
         | VolumeError::Reserved(_)
         | VolumeError::Uploading(_)
-        | VolumeError::Failed(_) => 409,
-        VolumeError::Storage(_) => 500,
+        | VolumeError::Failed(_)
+        | VolumeError::PendingPublish(_) => 409,
+        VolumeError::StoreUnavailable(_) | VolumeError::Storage(_) => 500,
     };
     (code, ApiImpl::error(code, error.to_string()))
 }
@@ -307,6 +323,74 @@ impl Volumes<()> for ApiImpl {
                 match code {
                     404 => Ok(VolumesVolumeIdGetResponse::Status404_NotFound(error)),
                     _ => Ok(VolumesVolumeIdGetResponse::Status500_ServerError(error)),
+                }
+            }
+        }
+    }
+
+    async fn volumes_volume_id_promote_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::VolumesVolumeIdPromotePostPathParams,
+        body: &models::VolumePromoteRequest,
+    ) -> Result<VolumesVolumeIdPromotePostResponse, ()> {
+        let expected_target = match &body.expected_target {
+            Nullable::Null => None,
+            Nullable::Present(value) => Some(value.as_str()),
+        };
+        match self
+            .volume_manager
+            .promote(&path_params.volume_id, &body.alias, expected_target)
+            .await
+        {
+            Ok(PromoteOutcome::Promoted { alias, volume_id }) => {
+                let mut response = models::VolumePromoteResponse::new("promoted".to_owned());
+                response.alias = Some(alias);
+                response.volume_id = Some(volume_id);
+                Ok(VolumesVolumeIdPromotePostResponse::Status200_AliasPromoted(
+                    response,
+                ))
+            }
+            Ok(PromoteOutcome::Pending { .. }) => {
+                let response = models::VolumePromoteResponse::new("pending".to_owned());
+                Ok(
+                    VolumesVolumeIdPromotePostResponse::
+                        Status202_PromotionRecordedForDeferredPublication(response),
+                )
+            }
+            Ok(PromoteOutcome::Conflict {
+                alias: _,
+                current_target,
+            }) => {
+                let mut response = models::VolumePromoteResponse::new("conflict".to_owned());
+                response.current_target = Some(Nullable::Present(current_target));
+                Ok(VolumesVolumeIdPromotePostResponse::Status409_AliasTargetConflict(response))
+            }
+            Err(error) => {
+                let (code, error) = error_response(error);
+                match code {
+                    400 => Ok(VolumesVolumeIdPromotePostResponse::Status400_BadRequest(
+                        error,
+                    )),
+                    404 => Ok(VolumesVolumeIdPromotePostResponse::Status404_NotFound(
+                        error,
+                    )),
+                    409 => Ok(
+                        VolumesVolumeIdPromotePostResponse::Status409_AliasTargetConflict(
+                            models::VolumePromoteResponse {
+                                state: "conflict".to_owned(),
+                                alias: None,
+                                volume_id: None,
+                                current_target: None,
+                            },
+                        ),
+                    ),
+                    _ => Ok(VolumesVolumeIdPromotePostResponse::Status500_ServerError(
+                        error,
+                    )),
                 }
             }
         }

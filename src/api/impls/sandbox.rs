@@ -1846,6 +1846,7 @@ impl Sandboxes<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdDeletePathParams,
+        query_params: &models::SandboxesSandboxIdDeleteQueryParams,
     ) -> Result<SandboxesSandboxIdDeleteResponse, ()> {
         let path_id = &path_params.sandbox_id;
         let Ok(sandbox_id) = SandboxId::parse_str(path_id) else {
@@ -1853,7 +1854,12 @@ impl Sandboxes<()> for ApiImpl {
                 sandbox_not_found(path_id),
             ));
         };
-        match self.orchestrator.delete_sandbox(sandbox_id).await {
+        let discard_volumes = query_params.volumes.as_deref() == Some("discard");
+        match self
+            .orchestrator
+            .delete_sandbox_with_volume_policy(sandbox_id, discard_volumes)
+            .await
+        {
             Ok(_) => {
                 Ok(SandboxesSandboxIdDeleteResponse::Status204_TheSandboxWasKilledSuccessfully)
             }

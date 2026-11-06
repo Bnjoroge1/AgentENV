@@ -15,6 +15,31 @@ pub struct Volume {
     #[serde(rename = "sizeMB")]
     pub size_mb: u64,
     pub status: String,
+    #[serde(default)]
+    pub publish_state: Option<String>,
+    #[serde(default)]
+    pub parent_volume_id: Option<String>,
+    #[serde(default)]
+    pub layer_count: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteVolume<'a> {
+    pub alias: &'a str,
+    pub expected_target: Option<&'a str>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteVolumeResponse {
+    pub state: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub volume_id: Option<String>,
+    #[serde(default)]
+    pub current_target: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +91,20 @@ impl Client {
         validate_volume_reference(volume)?;
         handle_status(self.delete(&format!("/volumes/{volume}")).call())?;
         Ok(())
+    }
+
+    pub fn promote_volume(
+        &self,
+        volume: &str,
+        request: &PromoteVolume<'_>,
+    ) -> Result<PromoteVolumeResponse> {
+        validate_volume_reference(volume)?;
+        validate_volume_reference(request.alias)?;
+        Ok(handle_status(
+            self.post(&format!("/volumes/{volume}/promote"))
+                .send_json(request),
+        )?
+        .into_json()?)
     }
 }
 

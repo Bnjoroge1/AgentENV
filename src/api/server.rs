@@ -21,6 +21,7 @@ where
         + apis::drives::Drives<E, Claims = C>
         + apis::sandboxes::Sandboxes<E, Claims = C>
         + apis::snapshots::Snapshots<E, Claims = C>
+        + apis::storage::Storage<E, Claims = C>
         + apis::templates::Templates<E, Claims = C>
         + apis::volumes::Volumes<E, Claims = C>
         + apis::ApiKeyAuthHeader<Claims = C>

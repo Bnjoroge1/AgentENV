@@ -6,6 +6,7 @@ pub(crate) mod image_build;
 mod pagination;
 mod sandbox;
 mod snapshots;
+mod storage;
 mod template;
 mod template_helpers;
 mod volumes;
@@ -165,7 +166,9 @@ impl ApiImpl {
             | RepositoryError::VolumeNameConflict { .. }
             | RepositoryError::IntegrityMismatch { .. } => Self::error(409, err.to_string()),
             RepositoryError::Unsupported { .. } => Self::error(500, err.to_string()),
-            RepositoryError::Backend { .. } => Self::internal_error(err),
+            RepositoryError::StoreUnavailable { .. } | RepositoryError::Backend { .. } => {
+                Self::internal_error(err)
+            }
         }
     }
 

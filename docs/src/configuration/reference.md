@@ -670,14 +670,48 @@ Read/write semantics:
   always go to the primary. Conditional-write correctness (`If-Match` /
   `If-None-Match` compare-and-swap) is evaluated against the primary only. When
   the primary is down, writes fail exactly as they did before this feature.
-- **Circuit breaker**: after a primary unavailability error, reads route to the
-  mirror for `cooldown_secs` before the primary is probed again, so a burst of
-  reads does not each pay a connect timeout.
+- **Circuit breaker**: reads route to the mirror for `cooldown_secs` after a
+  primary read fails with an availability error, so a burst of reads does not
+  each pay a connect timeout. While the breaker is open, primary-bound calls —
+  including the compare-and-swap reads behind catalog updates — fail fast with
+  an availability error instead of parking behind retries × timeout. A
+  successful primary call closes the breaker again.
 - Data-integrity checks the primary path performs (sizes, digests, ETags) also
   apply to mirror reads.
 - Every failover transition (primary → mirror and mirror → primary) is logged at
   `warn`/`info` with the error cause, and mirror reads are counted under
   `agentenv_snapshot_oss_fallback_reads_total`.
+
+Storage health:
+
+- `GET /storage/health` reports the store's current posture:
+  `{"primary": "up"|"degraded"|"down"|null, "fallbackConfigured": bool,
+  "breakerOpenUntil": <unix ms|null>, "lastError": "..."|null,
+  "pendingPublishes": n}`. `primary` is `down` while the read breaker is open,
+  `degraded` when reads still succeed but a recent conditional write failed
+  with an availability error, `up` otherwise, and `null` when the repository
+  backend has no remote object store (`posix_fs`). `pendingPublishes` counts
+  host-local `*.json` records under `<volumes root>/pending/` — volume
+  publications queued while the primary was unavailable.
+- The same report is available on the CLI as `aenv storage health`
+  (`--output json` for the raw payload).
+
+### Volume outage durability
+
+Cache-volume outage mode uses the versioned mirror to select the newest
+complete alias/record chain. The mirror must preserve S3 object versions; if
+version listing is unavailable, AgentENV only accepts the current chain when
+every managed layer is present. While the primary is down, volume reservations
+and sealed layers are kept under `<home>/volumes/pending/` and published later
+with a primary-only alias CAS.
+
+The primary RustFS deployment MUST use strict durability so acknowledged alias,
+record, and pending-publication objects survive a process or host failure:
+
+```text
+RUSTFS_DURABILITY_MODE=strict
+RUSTFS_NEW_BUCKET_DURABILITY_MODE=inherit
+```
 
 Example:
 

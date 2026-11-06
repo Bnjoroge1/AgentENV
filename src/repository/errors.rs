@@ -1,6 +1,7 @@
 use anyhow::Error as AnyhowError;
 use thiserror::Error;
 
+use super::backends::oss;
 use crate::types::SnapshotId;
 
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
@@ -42,6 +43,9 @@ pub enum RepositoryError {
         actual: String,
     },
 
+    #[error("primary object store is unavailable: {reason}")]
+    StoreUnavailable { reason: String },
+
     #[error("unsupported operation: {feature}")]
     Unsupported { feature: String },
 
@@ -55,9 +59,23 @@ pub enum RepositoryError {
 
 impl RepositoryError {
     pub fn backend(message: impl Into<String>, source: impl Into<AnyhowError>) -> Self {
-        Self::Backend {
-            message: message.into(),
-            source: Some(source.into()),
+        let message = message.into();
+        let source: AnyhowError = source.into();
+        if oss::is_unavailable_error(&source) {
+            return Self::StoreUnavailable {
+                reason: format!("{message}: {source:#}"),
+            };
         }
+        Self::Backend {
+            message,
+            source: Some(source),
+        }
+    }
+
+    /// Whether the operation failed because the primary object store could not
+    /// be reached at all, as opposed to a definitive response (conflict,
+    /// precondition, permission, missing object).
+    pub fn is_store_unavailable(&self) -> bool {
+        matches!(self, Self::StoreUnavailable { .. })
     }
 }

@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,7 @@ use url::Url;
 
 use super::config::NormalizedOssFallback;
 use crate::prometheus::MetricGuard;
+use crate::repository::{MirroredDocument, StorageHealthReport, StorageHealthStatus};
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
 /// upload at 10,000 parts, so this bounds the largest uploadable object
@@ -151,6 +152,57 @@ impl OssReadFallback {
     fn clear(&self) {
         self.unavailable_until.store(0, Ordering::Relaxed);
     }
+
+    /// Unix milliseconds until which the breaker bypasses the primary, or
+    /// `None` while it is closed.
+    fn open_until_ms(&self) -> Option<u64> {
+        let until = self.unavailable_until.load(Ordering::Relaxed);
+        (until > now_unix_millis()).then_some(until)
+    }
+}
+
+/// Shared health observations for `GET /storage/health`.
+///
+/// `last_error` mirrors the latest primary failure, and
+/// `conditional_write_degraded` is set when a compare-and-swap write fails with
+/// an availability error and cleared by the next successful one.
+#[derive(Debug, Default)]
+struct OssStorageHealth {
+    last_error: std::sync::Mutex<Option<String>>,
+    conditional_write_degraded: AtomicBool,
+}
+
+impl OssStorageHealth {
+    fn note_failure(&self, error: &anyhow::Error) {
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(error.to_string());
+    }
+
+    fn note_conditional_write_failure(&self, error: &anyhow::Error) {
+        self.note_failure(error);
+        if is_unavailable_error(error) {
+            self.conditional_write_degraded
+                .store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn note_conditional_write_ok(&self) {
+        self.conditional_write_degraded
+            .store(false, Ordering::Relaxed);
+    }
+
+    fn conditional_write_degraded(&self) -> bool {
+        self.conditional_write_degraded.load(Ordering::Relaxed)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
 }
 
 fn now_unix_millis() -> u64 {
@@ -224,6 +276,8 @@ pub(crate) struct OssClient {
     native_oss: Option<CachedOperator>,
     /// Read-only mirror plus breaker state. `None` = no fallback configured.
     fallback: Option<OssReadFallback>,
+    /// Primary failure observations served by `GET /storage/health`.
+    health: Arc<OssStorageHealth>,
 }
 
 impl OssClient {
@@ -264,6 +318,8 @@ impl OssClient {
                 bucket: bucket.clone(),
                 endpoint,
                 region: region.clone(),
+                // The native OSS API is primary-only and never versioned.
+                enable_versioning: false,
                 timeout: None,
                 max_retries: None,
             })
@@ -272,12 +328,15 @@ impl OssClient {
             build_operator_config(&bucket, &endpoint, &region, addressing_override)?;
         let fallback = match fallback {
             Some(fallback) => {
-                let mirror_config = build_operator_config(
+                let mut mirror_config = build_operator_config(
                     fallback.bucket(),
                     fallback.endpoint(),
                     fallback.region(),
                     fallback.addressing_style(),
                 )?;
+                // Mirror buckets are versioned; outage head selection walks
+                // historical alias and record versions through this operator.
+                mirror_config.enable_versioning = true;
                 let primary_config = ObjectStoreOperatorConfig {
                     // Reads bound the primary attempt so failover does not wait
                     // out the default timeout; a separate cache slot keeps that
@@ -311,6 +370,7 @@ impl OssClient {
             single_attempt,
             native_oss,
             fallback,
+            health: Arc::new(OssStorageHealth::default()),
         })
     }
 
@@ -657,26 +717,36 @@ impl OssClient {
     ) -> Result<bool> {
         let data = data.into();
         let oss_key = self.full_key(key);
-        self.run_with_operator(|operator| {
-            let data = data.clone();
-            let oss_key = oss_key.clone();
-            let etag = etag.map(str::to_owned);
-            async move {
-                let write = operator.write_with(&oss_key, data);
-                let result = match etag.as_deref() {
-                    Some(etag) => write.if_match(etag).await,
+        let result = self
+            .run_with_operator(|operator| {
+                let data = data.clone();
+                let oss_key = oss_key.clone();
+                let etag = etag.map(str::to_owned);
+                async move {
+                    let write = operator.write_with(&oss_key, data);
+                    let result = match etag.as_deref() {
+                        Some(etag) => write.if_match(etag).await,
 
-                    None => write.if_not_exists(true).await,
-                };
-                match result {
-                    Ok(_) => Ok(true),
-                    Err(error) if error.kind() == OpenDalErrorKind::ConditionNotMatch => Ok(false),
-                    Err(error) => Err(error),
+                        None => write.if_not_exists(true).await,
+                    };
+                    match result {
+                        Ok(_) => Ok(true),
+                        Err(error) if error.kind() == OpenDalErrorKind::ConditionNotMatch => {
+                            Ok(false)
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
-            }
-        })
-        .await
-        .with_context(|| format!("oss conditional put '{key}'"))
+            })
+            .await
+            .with_context(|| format!("oss conditional put '{key}'"));
+        match &result {
+            // A compare-and-swap is the durability path catalog heads depend
+            // on; its failures are what `degraded` reports.
+            Ok(_) => self.health.note_conditional_write_ok(),
+            Err(error) => self.health.note_conditional_write_failure(error),
+        }
+        result
     }
 
     /// Writes a small object in attempts that each start before `deadline`
@@ -897,6 +967,153 @@ impl OssClient {
         .with_context(|| format!("oss list primary '{prefix}'"))
     }
 
+    /// Whether the outage signal is active: a fallback mirror is configured and
+    /// the primary has failed since the last successful primary operation.
+    /// Volume operations key every outage decision off this flag so no second
+    /// health mechanism exists.
+    pub(crate) fn primary_unavailable(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.is_tripped())
+    }
+
+    /// Existence check against the primary only; never consults the mirror.
+    /// Deferred publication uses it to decide which layer bytes to upload.
+    pub(crate) async fn exists_on_primary(&self, key: &str) -> Result<bool> {
+        let full_key = self.full_key(key);
+        self.run_with_operator(|operator| {
+            let full_key = full_key.clone();
+            async move { operator.exists(&full_key).await }
+        })
+        .await
+        .with_context(|| format!("oss exists on primary '{key}'"))
+    }
+
+    /// All versions of an object on the mirror, newest first, with data already
+    /// fetched. Stores without object-version support return the current
+    /// version only.
+    pub(crate) async fn fallback_object_versions(
+        &self,
+        key: &str,
+    ) -> Result<Vec<MirroredDocument>> {
+        let Some(fallback) = self.fallback.as_ref() else {
+            return Err(anyhow::anyhow!("oss fallback is not configured"));
+        };
+        let target = ReadTarget::new(key, &fallback.prefix);
+        let full_key = target.full_key();
+        let versions: Vec<(Option<String>, bool, i64)> = self
+            .run_with(
+                &fallback.mirror.config,
+                &fallback.credentials,
+                &fallback.mirror.operator,
+                |operator| {
+                    let full_key = full_key.clone();
+                    async move {
+                        if !operator.info().full_capability().list_with_versions {
+                            // Versioned reads unsupported: surface the current
+                            // version only; callers treat it as the sole
+                            // candidate.
+                            let metadata = match operator.stat(&full_key).await {
+                                Ok(metadata) => metadata,
+                                Err(error) if error.kind() == OpenDalErrorKind::NotFound => {
+                                    return Ok(Vec::new());
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            let last_modified = metadata
+                                .last_modified()
+                                .map(|stamp| stamp.into_inner().as_millisecond())
+                                .unwrap_or_default();
+                            return Ok(vec![(None, true, last_modified)]);
+                        }
+                        let mut lister = operator.lister_with(&full_key).versions(true).await?;
+                        let mut versions = Vec::new();
+                        while let Some(entry) = lister.try_next().await? {
+                            if entry.path() != full_key {
+                                continue;
+                            }
+                            if entry.metadata().is_deleted() {
+                                continue;
+                            }
+                            let metadata = entry.metadata();
+                            versions.push((
+                                metadata.version().map(str::to_owned),
+                                metadata.is_current().unwrap_or(true),
+                                metadata
+                                    .last_modified()
+                                    .map(|stamp| stamp.into_inner().as_millisecond())
+                                    .unwrap_or_default(),
+                            ));
+                        }
+                        // ListObjectVersions order is implementation-defined;
+                        // the contract walks newest to oldest.
+                        versions.sort_by_key(|version| std::cmp::Reverse(version.2));
+                        Ok(versions)
+                    }
+                },
+            )
+            .await
+            .with_context(|| format!("oss list versions for '{key}'"))?;
+
+        let mut objects = Vec::with_capacity(versions.len());
+        for (version_id, is_current, last_modified_unix_ms) in versions {
+            let object = self
+                .run_with(
+                    &fallback.mirror.config,
+                    &fallback.credentials,
+                    &fallback.mirror.operator,
+                    |operator| {
+                        let full_key = full_key.clone();
+                        let version_id = version_id.clone();
+                        async move {
+                            let read = match version_id.as_deref() {
+                                Some(version_id) => {
+                                    operator.read_with(&full_key).version(version_id).await
+                                }
+                                None => operator.read(&full_key).await,
+                            };
+                            read.map(|bytes| bytes.to_bytes())
+                        }
+                    },
+                )
+                .await
+                .with_context(|| format!("oss read version of '{key}'"))?;
+            objects.push(MirroredDocument {
+                data: object,
+                version_id,
+                is_current,
+                last_modified_unix_ms,
+            });
+        }
+        Ok(objects)
+    }
+
+    /// Point-in-time storage health for `GET /storage/health`.
+    ///
+    /// `primary` is `down` while the breaker is open, `degraded` when reads
+    /// still work but a compare-and-swap write failed with an availability
+    /// error, and `up` otherwise.
+    pub(crate) fn storage_health(&self) -> StorageHealthReport {
+        let breaker_open_until_ms = self
+            .fallback
+            .as_ref()
+            .and_then(|fallback| fallback.open_until_ms());
+        let primary = if breaker_open_until_ms.is_some() {
+            StorageHealthStatus::Down
+        } else if self.health.conditional_write_degraded() {
+            StorageHealthStatus::Degraded
+        } else {
+            StorageHealthStatus::Up
+        };
+        StorageHealthReport {
+            primary: Some(primary),
+            fallback_configured: self.fallback.is_some(),
+            breaker_open_until_ms,
+            last_error: self.health.last_error(),
+            pending_publishes: 0,
+        }
+    }
+
     pub(crate) fn is_not_found_error(error: &anyhow::Error) -> bool {
         error.chain().any(|cause| {
             if let Some(opendal_error) = cause.downcast_ref::<OpenDalError>() {
@@ -926,18 +1143,19 @@ impl OssClient {
 
     /// Primary-only operation. Writes, conditional reads, and deletes use this
     /// so they can never touch the fallback.
+    ///
+    /// While the breaker is open the primary attempt is skipped entirely:
+    /// callers observe an unavailability error immediately instead of paying
+    /// the write timeout for every catalog operation during an outage. A
+    /// successful call closes the breaker, which is how volume operations learn
+    /// that the primary recovered.
     async fn run_with_operator<T, F, Fut>(&self, operation: F) -> Result<T>
     where
         F: Fn(Operator) -> Fut,
         Fut: Future<Output = opendal::Result<T>>,
     {
-        self.run_with(
-            &self.operator_config,
-            &self.credentials,
-            &self.cached_operator,
-            operation,
-        )
-        .await
+        self.run_primary_operation(&self.operator_config, &self.cached_operator, operation)
+            .await
     }
 
     async fn run_with_cached<T, F, Fut>(&self, cached: &CachedOperator, operation: F) -> Result<T>
@@ -945,13 +1163,64 @@ impl OssClient {
         F: Fn(Operator) -> Fut,
         Fut: Future<Output = opendal::Result<T>>,
     {
-        self.run_with(
-            &cached.config,
-            &self.credentials,
-            &cached.operator,
-            operation,
-        )
-        .await
+        self.run_primary_operation(&cached.config, &cached.operator, operation)
+            .await
+    }
+
+    /// One primary-bound operation under the fallback breaker.
+    async fn run_primary_operation<T, F, Fut>(
+        &self,
+        config: &ObjectStoreOperatorConfig,
+        cached_operator: &RwLock<Option<OperatorWithCredential>>,
+        operation: F,
+    ) -> Result<T>
+    where
+        F: Fn(Operator) -> Fut,
+        Fut: Future<Output = opendal::Result<T>>,
+    {
+        if self.primary_unavailable() {
+            return Err(anyhow::Error::from(OpenDalError::new(
+                OpenDalErrorKind::Unexpected,
+                "oss primary operation paused: endpoint marked unavailable",
+            ))
+            .context(format!(
+                "oss primary '{}' is marked unavailable",
+                config.endpoint
+            )));
+        }
+        let result = self
+            .run_with(config, &self.credentials, cached_operator, operation)
+            .await;
+        self.observe_primary_result(&result);
+        result
+    }
+
+    /// Records a primary-bound outcome on the breaker and the health report.
+    fn observe_primary_result<T>(&self, result: &Result<T>) {
+        let Some(fallback) = self.fallback.as_ref() else {
+            return;
+        };
+        match result {
+            Ok(_) => {
+                if fallback.has_tripped() {
+                    fallback.clear();
+                    info!(
+                        endpoint = %self.operator_config.endpoint,
+                        "oss primary recovered; writes resume"
+                    );
+                }
+            }
+            Err(error) if is_unavailable_error(error) => {
+                fallback.trip();
+                self.health.note_failure(error);
+                warn!(
+                    endpoint = %self.operator_config.endpoint,
+                    error = %error,
+                    "oss primary operation failed; marking the primary unavailable"
+                );
+            }
+            _ => {}
+        }
     }
 
     async fn run_with<T, F, Fut>(
@@ -1060,6 +1329,8 @@ fn build_operator_config(
         bucket: bucket.to_string(),
         endpoint: endpoint.to_string(),
         region: region.to_string(),
+        // The primary never reads historical versions; the mirror opts in.
+        enable_versioning: false,
         // `None` keeps the operator's default read/write timeout; read failover
         // overrides it per request when a fallback is configured.
         timeout: None,

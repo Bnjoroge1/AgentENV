@@ -8,8 +8,11 @@ mod layout;
 pub use build_cache::{BuildCacheState, BuildCacheStore};
 pub use errors::{RepositoryError, RepositoryResult};
 pub use interfaces::{
-    BlobBody, BlobLocation, DocumentChange, DocumentUpdate, LayerRole, PublishPolicy, Repository,
+    BlobBody, BlobLocation, DocumentChange, DocumentUpdate, LayerRole, MirroredDocument,
+    PublishPolicy, Repository, StorageHealthReport, StorageHealthStatus,
 };
-pub(crate) use layer_config::{managed_layer_config, materialize_volume_backing};
+pub(crate) use layer_config::{
+    managed_layer_config, materialize_volume_backing, materialize_volume_backing_with_local,
+};
 pub(crate) use layout::is_valid_volume_component;
 pub use layout::{BlobKey, DocumentCollection, DocumentKey, SnapshotFile};

@@ -1,4 +1,5 @@
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -195,6 +196,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .await?,
     );
+    let pending_publisher = Arc::clone(&volume_manager);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            ticker.tick().await;
+            pending_publisher.publish_pending_publications().await;
+        }
+    });
     let factory: Arc<dyn agentenv::sandbox::SandboxBackendFactory> = if is_mock {
         let behavior = Arc::new(agentenv::sandbox::MockBehavior::new());
         if let Some(path) = cli.chaos_policy.as_ref() {

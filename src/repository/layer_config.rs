@@ -4,6 +4,7 @@ use overlaybd::config::{ImageConfig, LayerConfig};
 use uuid::Uuid;
 
 use super::{BlobKey, BlobLocation, LayerRole, Repository, RepositoryError, RepositoryResult};
+use crate::repository::backends::common::pending_layer_file_name;
 use crate::types::{ManagedLayer, OverlaybdLayerRef};
 
 /// Writes a volume's runtime image config for its stored backing layers.
@@ -11,6 +12,18 @@ pub(crate) async fn materialize_volume_backing(
     repository: &dyn Repository,
     layers: &[OverlaybdLayerRef],
     destination: &Path,
+) -> RepositoryResult<PathBuf> {
+    materialize_volume_backing_with_local(repository, layers, destination, None).await
+}
+
+/// Like [`materialize_volume_backing`], but binds managed layers to files under
+/// `local_dir` when they are staged there. Host-local pending chains keep their
+/// bytes under that directory while the store is down.
+pub(crate) async fn materialize_volume_backing_with_local(
+    repository: &dyn Repository,
+    layers: &[OverlaybdLayerRef],
+    destination: &Path,
+    local_dir: Option<&Path>,
 ) -> RepositoryResult<PathBuf> {
     let managed_repo_blob_url = repository.managed_layers_repo_blob_url();
     let image_config = ImageConfig {
@@ -20,7 +33,12 @@ pub(crate) async fn materialize_volume_backing(
                 Ok(match layer {
                     OverlaybdLayerRef::Managed(layer) => LayerConfig {
                         repo_blob_url: managed_repo_blob_url.clone().unwrap_or_default(),
-                        ..managed_layer_config(repository, layer.clone(), LayerRole::Rootfs)?
+                        ..managed_layer_config_with_local(
+                            repository,
+                            layer.clone(),
+                            LayerRole::Rootfs,
+                            local_dir,
+                        )?
                     },
                     OverlaybdLayerRef::External(layer) => LayerConfig {
                         repo_blob_url: layer.repo_blob_url.clone(),
@@ -78,13 +96,30 @@ pub(crate) fn managed_layer_config(
     layer: ManagedLayer,
     role: LayerRole,
 ) -> RepositoryResult<LayerConfig> {
+    managed_layer_config_with_local(repository, layer, role, None)
+}
+
+/// Like [`managed_layer_config`], preferring the staged copy under `local_dir`
+/// when one exists.
+fn managed_layer_config_with_local(
+    repository: &dyn Repository,
+    layer: ManagedLayer,
+    role: LayerRole,
+    local_dir: Option<&Path>,
+) -> RepositoryResult<LayerConfig> {
+    let staged = local_dir
+        .map(|dir| dir.join(pending_layer_file_name(&layer.digest)))
+        .filter(|path| path.exists());
     let key = BlobKey::Layer {
         digest: layer.digest.clone(),
         role,
     };
-    let file = match repository.locate_blob(&key)? {
-        BlobLocation::Local(path) => path.display().to_string(),
-        BlobLocation::Remote(_) => String::new(),
+    let file = match staged {
+        Some(path) => path.display().to_string(),
+        None => match repository.locate_blob(&key)? {
+            BlobLocation::Local(path) => path.display().to_string(),
+            BlobLocation::Remote(_) => String::new(),
+        },
     };
     Ok(LayerConfig {
         file,

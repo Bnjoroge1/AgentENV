@@ -69,6 +69,49 @@ pub enum DocumentChange {
 pub type DocumentUpdate =
     Box<dyn Fn(Option<&[u8]>) -> RepositoryResult<DocumentChange> + Send + Sync>;
 
+/// One version of a document read from the read-only mirror endpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MirroredDocument {
+    /// Parsed object payload.
+    pub data: bytes::Bytes,
+    /// Store-assigned version identifier. `None` when the backend does not
+    /// expose object versions; only the current version is ever returned then.
+    pub version_id: Option<String>,
+    /// True when this is the current (latest) version of the object.
+    pub is_current: bool,
+    /// Last-modified time of this object version in unix milliseconds.
+    pub last_modified_unix_ms: i64,
+}
+
+/// Primary-side availability for `GET /storage/health`.
+///
+/// `Degraded` means primary reads still succeed but a recent write failed with
+/// an availability error: durable publication is impaired without the endpoint
+/// being unreachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageHealthStatus {
+    Up,
+    Degraded,
+    Down,
+}
+
+/// Point-in-time health of the repository's object storage.
+///
+/// `pending_publishes` is filled in by the API layer (it counts pending records
+/// under the volumes root); repositories leave it at `0`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageHealthReport {
+    /// `None` when the backend has no remote object store (e.g. posixfs).
+    pub primary: Option<StorageHealthStatus>,
+    pub fallback_configured: bool,
+    /// Unix milliseconds until which the read breaker bypasses the primary.
+    /// `None` when the breaker is closed.
+    pub breaker_open_until_ms: Option<u64>,
+    /// Most recent primary failure.
+    pub last_error: Option<String>,
+    pub pending_publishes: u64,
+}
+
 fn unsupported<T>(feature: &str) -> RepositoryResult<T> {
     Err(RepositoryError::Unsupported {
         feature: feature.to_owned(),
@@ -182,5 +225,50 @@ pub trait Repository: Send + Sync {
         _collection: DocumentCollection,
     ) -> RepositoryResult<Vec<(String, Vec<u8>)>> {
         unsupported("repository documents")
+    }
+
+    /// Whether the repository's primary store is currently unreachable and a
+    /// read fallback is serving traffic. This is the single outage signal for
+    /// volume operations; backends without failover always return `false`.
+    fn primary_unavailable(&self) -> bool {
+        false
+    }
+
+    /// Health of the repository's durable object store.
+    ///
+    /// Backends without a remote object store return the default report
+    /// (`primary: None`). `pending_publishes` is always `0` here; the API layer
+    /// fills it from host-local pending records.
+    fn storage_health(&self) -> StorageHealthReport {
+        StorageHealthReport::default()
+    }
+
+    /// Lists versions of one shared document on the read-only mirror, newest
+    /// first. Backends without a mirror return `Unsupported`.
+    async fn mirrored_document_versions(
+        &self,
+        _key: DocumentKey,
+    ) -> RepositoryResult<Vec<MirroredDocument>> {
+        unsupported("repository mirror reads")
+    }
+
+    /// Whether the primary store holds `key`. Never consults the mirror; used
+    /// by deferred publication to decide which bytes still need an upload.
+    async fn has_blob_on_primary(&self, key: &BlobKey) -> RepositoryResult<bool> {
+        self.has_blob(key).await
+    }
+
+    /// Uploads the local file `path` as the managed layer `digest`. Deferred
+    /// publication decides separately whether the bytes are missing, so this
+    /// writes to the primary unconditionally.
+    async fn upload_managed_layer(&self, digest: &str, path: &Path) -> RepositoryResult<()> {
+        self.put_blob(
+            &BlobKey::Layer {
+                digest: digest.to_owned(),
+                role: LayerRole::Rootfs,
+            },
+            BlobBody::File(path),
+        )
+        .await
     }
 }

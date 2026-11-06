@@ -9,7 +9,7 @@ use super::artifacts::PosixFsArtifactStore;
 use super::catalog::PosixFsCatalogStore;
 use crate::repository::interfaces::Repository;
 use crate::repository::{
-    BlobBody, BlobKey, BlobLocation, DocumentCollection, DocumentKey, DocumentUpdate,
+    BlobBody, BlobKey, BlobLocation, DocumentCollection, DocumentKey, DocumentUpdate, LayerRole,
     RepositoryError, RepositoryResult,
 };
 use crate::types::SnapshotId;
@@ -168,6 +168,19 @@ impl Repository for PosixFsRepository {
             store.read_documents(collection)
         })
         .await
+    }
+
+    /// A POSIX repository is the primary: both probes read the same files.
+    async fn has_blob_on_primary(&self, key: &BlobKey) -> RepositoryResult<bool> {
+        self.has_blob(key).await
+    }
+
+    async fn upload_managed_layer(&self, digest: &str, path: &Path) -> RepositoryResult<()> {
+        let key = BlobKey::Layer {
+            digest: digest.to_owned(),
+            role: LayerRole::Rootfs,
+        };
+        self.put_blob(&key, BlobBody::File(path)).await
     }
 }
 

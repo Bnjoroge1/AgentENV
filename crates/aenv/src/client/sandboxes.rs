@@ -171,7 +171,16 @@ impl Client {
     }
 
     pub fn delete_sandbox(&self, id: &str) -> Result<()> {
-        handle_status(self.delete(&format!("/sandboxes/{}", id)).call())?;
+        self.delete_sandbox_with_volume_policy(id, false)
+    }
+
+    pub fn delete_sandbox_with_volume_policy(&self, id: &str, discard_volumes: bool) -> Result<()> {
+        let request = self.delete(&format!("/sandboxes/{}", id));
+        let request = request.query(
+            "volumes",
+            if discard_volumes { "discard" } else { "commit" },
+        );
+        handle_status(request.call())?;
         Ok(())
     }
 
