@@ -103,6 +103,25 @@ applies only when creating a fresh writable root filesystem, not to read-only
 images, images with an existing upper layer, or snapshot resume. Sandbox
 responses report the effective size as `diskSizeMB`.
 
+## Retrying a create with `requestID`
+
+All three create endpoints (`POST /sandboxes`, `POST /v2/sandboxes`, and
+`POST /sandboxes-cold`) accept an optional `requestID`. A create carrying one is
+journaled before any VM work starts, so a client can resend the same request
+after a timeout instead of risking a second sandbox:
+
+| Situation | Response |
+|---|---|
+| First request under this `requestID` | The sandbox is created as usual. |
+| Same `requestID`, same request, original create succeeded | `201` with the sandbox the first attempt created. |
+| Same `requestID`, different request describing a different machine | `409`; the key belongs to the original request. |
+| Same `requestID`, original create failed | `409` with the recorded failure. Resend a new sandbox with a new `requestID`. |
+| Same `requestID`, original create is still in flight | `500` saying the create is still launching; retry later. If the original attempt was interrupted by a server restart, nothing completes its journal entry, so the key keeps answering `500`; send a new `requestID`. |
+
+A `requestID` is not a sandbox ID: it is any string the caller chooses to
+identify one create request, and it is deduplicated per node. Retrying a create
+that failed for a transient reason therefore needs a new `requestID`.
+
 ## Attach image drives
 
 Warm and cold starts can attach image filesystems as drives at guest paths:

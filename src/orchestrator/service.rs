@@ -654,14 +654,17 @@ where
             CreateReservation::Failed {
                 sandbox_id,
                 message,
-            } => Err(create_conflict(
+            } => Err(OrchestratorError::CreateRequestAlreadyFailed {
                 sandbox_id,
-                format!("create request {request_key} already failed: {message}"),
-            )),
-            CreateReservation::Conflict {
-                sandbox_id,
-                reason,
-            } => Err(create_conflict(sandbox_id, reason)),
+                request_key,
+                message,
+            }),
+            CreateReservation::Conflict { sandbox_id, .. } => {
+                Err(OrchestratorError::CreateRequestShapeMismatch {
+                    sandbox_id,
+                    request_key,
+                })
+            }
         }
     }
 

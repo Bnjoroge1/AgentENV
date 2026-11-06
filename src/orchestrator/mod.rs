@@ -87,6 +87,31 @@ pub enum OrchestratorError {
         detail: String,
     },
 
+    /// A create request key replayed with a request of a different shape.
+    ///
+    /// The journal holds the machine description of the first request under
+    /// this key, so the replay cannot be honoured and no retry will change
+    /// that. Unlike [`Self::SandboxOperationConflict`], which reports an
+    /// operation that settles on its own, callers must see this as permanent.
+    #[error(
+        "create request {request_key} for sandbox {sandbox_id} is already journaled for a different request"
+    )]
+    CreateRequestShapeMismatch {
+        sandbox_id: SandboxId,
+        request_key: String,
+    },
+
+    /// A create request key replayed after its first attempt failed.
+    ///
+    /// The failure is journaled so the VM is never launched twice under one
+    /// key; replaying the key reports the recorded failure instead.
+    #[error("create request {request_key} for sandbox {sandbox_id} already failed: {message}")]
+    CreateRequestAlreadyFailed {
+        sandbox_id: SandboxId,
+        request_key: String,
+        message: String,
+    },
+
     #[error("store operation failed: {0}")]
     StoreOperationFailed(#[source] store::StoreError),
 

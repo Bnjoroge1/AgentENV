@@ -64,6 +64,24 @@ fn hook_client_error_message(err: &OrchestratorError) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Maps a replayed create request key that no retry can satisfy to a 409.
+///
+/// A key journaled for a different request, or one whose first attempt already
+/// failed, is permanent for that request key: resending it can never create a
+/// sandbox. Answering 500 would tell clients the failure is transient and have
+/// them retry forever. A concurrent create that is still in flight is not a
+/// rejection and keeps the generic 500, because retrying it after the first
+/// attempt settles does succeed.
+fn create_replay_rejection(err: &OrchestratorError) -> Option<models::Error> {
+    match err {
+        OrchestratorError::CreateRequestShapeMismatch { .. }
+        | OrchestratorError::CreateRequestAlreadyFailed { .. } => {
+            Some(ApiImpl::error(409, err.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// Rejects a create request whose declared repository identity is not the one
 /// this node is configured to read. A snapshot is only resolvable on a node
 /// whose configured repository matches, so failing here prevents silently
@@ -131,6 +149,10 @@ impl From<OrchestratorError> for models::Error {
                 ),
             ),
             OrchestratorError::SandboxOperationConflict { .. } => Self::new(409, err.to_string()),
+            OrchestratorError::CreateRequestShapeMismatch { .. }
+            | OrchestratorError::CreateRequestAlreadyFailed { .. } => {
+                Self::new(409, err.to_string())
+            }
             other => ApiImpl::internal_error(&other),
         }
     }
@@ -1326,6 +1348,9 @@ impl ApiImpl {
                 )
                 .await;
                 cleanup_volume_ids(&self.volume_manager, &restored_volume_ids).await;
+                if let Some(error) = create_replay_rejection(&err) {
+                    return Ok(SandboxesPostResponse::Status409_Conflict(error));
+                }
                 if let Some(drive_error) = drive_error_from_launch(&err) {
                     return Ok(Self::attached_drive_response(
                         Self::error(
@@ -1577,6 +1602,9 @@ impl Sandboxes<()> for ApiImpl {
                         Self::error(400, message),
                     )),
                     None => {
+                        if let Some(error) = create_replay_rejection(&err) {
+                            return Ok(SandboxesColdPostResponse::Status409_Conflict(error));
+                        }
                         if let Some(drive_error) = drive_error_from_launch(&err) {
                             let status = drive_error.status_code();
                             let error = Self::error(i32::from(status), drive_error.to_string());
@@ -2854,6 +2882,56 @@ mod tests {
     use super::*;
     use crate::orchestrator::SandboxOperation;
     use crate::sandbox::SandboxCaptureError;
+
+    /// Both journal rejections are permanent for the request key, so every
+    /// create endpoint must answer 409 instead of a retryable 500.
+    #[test]
+    fn replayed_create_keys_are_rejected_with_409() {
+        let sandbox_id = SandboxId::new();
+        for (error, expected) in [
+            (
+                OrchestratorError::CreateRequestShapeMismatch {
+                    sandbox_id,
+                    request_key: "req-shaped".to_string(),
+                },
+                "already journaled for a different request",
+            ),
+            (
+                OrchestratorError::CreateRequestAlreadyFailed {
+                    sandbox_id,
+                    request_key: "req-failed".to_string(),
+                    message: "boot failed".to_string(),
+                },
+                "already failed: boot failed",
+            ),
+        ] {
+            let mapped =
+                create_replay_rejection(&error).expect("replayed create key must answer 409");
+            assert_eq!(mapped.code, 409);
+            assert!(
+                mapped.message.contains(expected),
+                "unexpected message: {}",
+                mapped.message
+            );
+            assert_eq!(mapped.message, error.to_string());
+        }
+    }
+
+    /// A create that is still launching is retryable, so it keeps the generic
+    /// operation conflict and the 500 a client retries.
+    #[test]
+    fn in_flight_create_conflicts_stay_retryable() {
+        let error = OrchestratorError::SandboxOperationConflict {
+            sandbox_id: SandboxId::new(),
+            operation: SandboxOperation::Start,
+            detail: "create request req-launching is already launching".to_string(),
+        };
+
+        assert!(create_replay_rejection(&error).is_none());
+        // With no rejection, the create arms fall through to the generic
+        // server error, which is what an in-flight duplicate answers today.
+        assert_eq!(ApiImpl::internal_error(&error).code, 500);
+    }
 
     #[test]
     fn fork_result_error_preserves_managed_drive_status() {

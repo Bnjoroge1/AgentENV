@@ -1327,8 +1327,11 @@ async fn idempotent_create_rejects_different_request_for_same_key() -> Result<()
 
     assert!(matches!(
         error,
-        OrchestratorError::SandboxOperationConflict { .. }
+        OrchestratorError::CreateRequestShapeMismatch { .. }
     ));
+    assert!(error
+        .to_string()
+        .contains("already journaled for a different request"));
     assert!(error.to_string().contains(first.id.to_string().as_str()));
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert_eq!(orchestrator.list_sandboxes().await?.len(), 1);
@@ -1375,8 +1378,9 @@ async fn idempotent_create_does_not_relaunch_after_recorded_failure() -> Result<
         .expect_err("a failed create must not relaunch");
     assert!(matches!(
         replay,
-        OrchestratorError::SandboxOperationConflict { .. }
+        OrchestratorError::CreateRequestAlreadyFailed { .. }
     ));
+    assert!(replay.to_string().contains("forced launch failure"));
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert!(matches!(
         orchestrator
@@ -1385,6 +1389,42 @@ async fn idempotent_create_does_not_relaunch_after_recorded_failure() -> Result<
             .await?,
         CreateReservation::Failed { ref message, .. } if message.contains("forced launch failure")
     ));
+    Ok(())
+}
+
+/// An in-flight duplicate is not a rejected request: retrying after the first
+/// attempt settles either returns its sandbox or reports the recorded failure,
+/// so it keeps the retryable operation conflict the API answers with 500.
+#[tokio::test]
+async fn idempotent_create_replay_while_launching_remains_an_operation_conflict() -> Result<()> {
+    setup();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let (orchestrator, _temp) = make_orchestrator_with_create_journal(Arc::clone(&starts));
+    let request = keyed_create_request("create-launching", 60);
+    let fingerprint = create_request_fingerprint(&request)?;
+    let CreateReservation::Reserved { sandbox_id } = orchestrator
+        .persister
+        .reserve_create("create-launching", &fingerprint)
+        .await?
+    else {
+        panic!("the first reservation must own the key");
+    };
+    orchestrator
+        .persister
+        .mark_create_launching("create-launching")
+        .await?;
+
+    let error = orchestrator
+        .create_sandbox_idempotent(request)
+        .await
+        .expect_err("a create still in flight under the same key must conflict");
+
+    assert!(matches!(
+        error,
+        OrchestratorError::SandboxOperationConflict { .. }
+    ));
+    assert!(error.to_string().contains(sandbox_id.to_string().as_str()));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
