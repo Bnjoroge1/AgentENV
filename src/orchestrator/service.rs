@@ -22,7 +22,7 @@ use crate::sandbox::{
     SandboxForkSpec, SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy,
     SandboxRuntimeInfo,
 };
-use crate::snapshot::SnapshotRuntimeVersions;
+use crate::snapshot::{SnapshotRuntimeVersions, SnapshotSource};
 use crate::types::{bytes_to_mib_ceil, ImageConfigs, SandboxId, SandboxResources};
 use crate::volume::VolumeManager;
 
@@ -809,6 +809,7 @@ where
                     extra_mmds,
                     custom_extension_params: effective_custom_extension_params.clone(),
                     envd_access_token: envd_access_token.clone(),
+                    source_envd_access_token: self.source_envd_access_token(&record.source),
                     extra_drives: launch_extra_drives.clone(),
                     captured_extra_drives,
                 };
@@ -875,6 +876,7 @@ where
                     extra_mmds,
                     custom_extension_params: custom_extension_params.clone(),
                     envd_access_token,
+                    source_envd_access_token: None,
                     extra_drives: Vec::new(),
                     captured_extra_drives: 0,
                 };
@@ -1241,6 +1243,25 @@ where
         metadata
             .secure
             .then(|| self.access_tokens.generate(metadata.id))
+    }
+
+    /// The token a clone of a sandbox-captured snapshot wakes up holding.
+    ///
+    /// envd keeps its token in memory and the snapshot is never given it
+    /// (`envd_access_token` is not serialized), so it is re-derived from the
+    /// source sandbox id with this node's seed. A source that ran without a
+    /// token installed none; envd then accepts any `init` header, so deriving
+    /// one unconditionally is safe. Snapshots captured on another node need
+    /// the shared `access_token_hash_seed`.
+    fn source_envd_access_token(&self, source: &SnapshotSource) -> Option<EnvdAccessToken> {
+        match source {
+            SnapshotSource::Sandbox {
+                source_sandbox_id, ..
+            } => SandboxId::parse_str(source_sandbox_id)
+                .ok()
+                .map(|id| self.access_tokens.generate(id)),
+            SnapshotSource::Template { .. } => None,
+        }
     }
 
     pub fn validate_envd_access_token(&self, sandbox_id: SandboxId, candidate: &str) -> bool {

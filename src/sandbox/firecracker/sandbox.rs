@@ -208,6 +208,11 @@ pub struct FirecrackerSandbox {
     /// Whether this launch restores a snapshot (a clone) or continues a paused
     /// VM. Clone launches reseal the guest before it becomes reachable.
     reseal_mode: ResealMode,
+    /// Token the restored guest's envd still holds from the source of the
+    /// snapshot or fork. Readiness hands the guest over to this sandbox's
+    /// token with it before `init`; `None` for fresh boots and launches whose
+    /// source token is unknown.
+    restored_guest_envd_token: Option<EnvdAccessToken>,
 }
 
 // ── SandboxBackend impl ──────────────────────────────────────────────────────
@@ -997,9 +1002,14 @@ impl FirecrackerSandbox {
         id: SandboxId,
         envd_access_token: Option<EnvdAccessToken>,
     ) -> Result<Self> {
+        // The source VM's runtime token is still in this config; the restored
+        // guest holds it until readiness installs the override.
+        let restored_guest_envd_token = snapshot.common.envd_access_token.clone();
         let mut launch_config = SandboxLaunchConfig::new(id, "unknown".to_string());
         launch_config.envd_access_token = envd_access_token;
-        Self::from_paused_state(snapshot, &launch_config)
+        let mut sandbox = Self::from_paused_state(snapshot, &launch_config)?;
+        sandbox.restored_guest_envd_token = restored_guest_envd_token;
+        Ok(sandbox)
     }
 
     /// Create a sandbox handle that boots from a resolved runnable committed snapshot.
@@ -1018,6 +1028,7 @@ impl FirecrackerSandbox {
             LaunchMode::Resume(snapshot_config),
         )?;
         sandbox.initial_guest_drive_mounts = initial_guest_drive_mounts;
+        sandbox.restored_guest_envd_token = launch_config.source_envd_access_token.clone();
         let captured_limit = {
             let common = sandbox.launch.common();
             common
@@ -1249,14 +1260,18 @@ impl FirecrackerSandbox {
         // here is bounded.
         let reseal = self.clone_reseal_plan()?;
         let init = async {
-            tokio::time::timeout(
-                self.runtime_policy.envd_timeout,
-                envd_instance.init(
-                    self.launch.common().env_vars.clone(),
-                    self.launch.common().default_workdir.clone(),
-                    self.launch.common().default_user.clone(),
-                ),
-            )
+            tokio::time::timeout(self.runtime_policy.envd_timeout, async {
+                if let Some(held) = &self.restored_guest_envd_token {
+                    envd_instance.adopt_restored_guest(held).await?;
+                }
+                envd_instance
+                    .init(
+                        self.launch.common().env_vars.clone(),
+                        self.launch.common().default_workdir.clone(),
+                        self.launch.common().default_user.clone(),
+                    )
+                    .await
+            })
             .await
             .context("timed out waiting for envd init")?
         };
@@ -1900,6 +1915,7 @@ impl FirecrackerSandbox {
             captured_extra_drives: 0,
             live_snapshot_root: None,
             reseal_mode,
+            restored_guest_envd_token: None,
         })
     }
 
@@ -3904,6 +3920,7 @@ mod tests {
             captured_extra_drives: 0,
             custom_extension_params: None,
             envd_access_token: None,
+            source_envd_access_token: None,
         };
 
         let snapshot_config =

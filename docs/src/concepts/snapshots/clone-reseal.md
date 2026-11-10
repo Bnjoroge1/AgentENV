@@ -33,6 +33,18 @@ rejected with 401 for any source that had a token (secure v2 sandboxes, their
 snapshots and their forks). `init` only sets env, workdir, user and the token;
 it does not expose the guest to traffic.
 
+`init` itself authenticates with the token envd holds, so a clone first hands
+the guest over: one `init` sent with the *source* token in `X-Access-Token` and
+the clone's token in the body, then the full `init` under the clone's token.
+envd never stores its token in the snapshot, so the server re-derives the
+source token from the snapshot's `source_sandbox_id` with the node's
+[access token seed](../authentication/access-token-seed.md); a fork takes its
+parent's token directly. Restoring a snapshot captured on another node
+therefore needs the same `access_token_hash_seed` on both. A source that never
+had a token installed none, and envd accepts the handover unchanged. Without
+the handover every clone of a secure source fails readiness with
+`envd init: ... 401 Unauthorized`.
+
 While readiness is outstanding the orchestrator keeps the sandbox in
 `Creating`/`Resuming`, every control-plane API that talks to the guest rejects
 it, and no proxy route exists yet, so no **aenv-mediated** API, exec, file or

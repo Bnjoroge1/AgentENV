@@ -123,6 +123,7 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
             captured_extra_drives: 0,
             custom_extension_params: None,
             envd_access_token: None,
+            source_envd_access_token: None,
         };
         let mut restored = FirecrackerSandbox::from_snapshot(&runnable, &launch)?;
         let resumed = restored.start().await;

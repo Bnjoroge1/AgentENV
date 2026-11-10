@@ -226,6 +226,28 @@ impl EnvdInstance {
             .await
     }
 
+    /// Hand a restored guest over to this instance's token.
+    ///
+    /// A clone wakes up with its source sandbox's envd state, which accepts
+    /// only `held`. This `init` authenticates as `held` and carries this
+    /// instance's token in the body, which envd installs; every later call,
+    /// including the full [`init`](Self::init), then authenticates as this
+    /// instance.
+    pub(crate) async fn adopt_restored_guest(&self, held: &EnvdAccessToken) -> Result<()> {
+        if self.access_token.as_ref().map(EnvdAccessToken::expose) == Some(held.expose()) {
+            return Ok(());
+        }
+        let mut installer = self.clone();
+        installer.config.api_key = Some(ApiKey {
+            prefix: None,
+            key: held.expose().to_owned(),
+        });
+        installer
+            .post_init(None, None, None)
+            .await
+            .context("install this sandbox's envd token in the restored guest")
+    }
+
     async fn post_init(
         &self,
         env_vars: Option<HashMap<String, String>>,
@@ -504,11 +526,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restored_envd_rejects_the_clone_token_until_init() -> Result<()> {
-        // Model upstream envd: the mux authenticates with whatever token is
-        // installed, and `init` installs the clone's token. A restored guest
-        // still holds the SOURCE sandbox's token, so an upload before `init`
-        // is rejected with 401 -- the reason the reseal runs after init.
+    async fn a_restored_envd_accepts_init_only_from_the_source_token() -> Result<()> {
+        // Model upstream envd: every route, `/init` included, authenticates
+        // with whatever token is installed, and `init` installs the token in
+        // its body. A restored guest still holds the SOURCE sandbox's token,
+        // so a clone must hand it over before `init` or any upload works.
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let source_token = crate::sandbox::SandboxAccessTokenGenerator::new("source-seed")?
@@ -517,19 +539,24 @@ mod tests {
             .generate(crate::types::SandboxId::new());
         let installed = Arc::new(Mutex::new(source_token.expose().to_owned()));
         let installed_for_init = installed.clone();
-        let clone_for_init = clone_token.clone();
         let installed_for_files = installed.clone();
         let app = Router::new()
             .route(
                 "/init",
-                post(move |headers: HeaderMap| {
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
                     let installed = installed_for_init.clone();
-                    let clone_token = clone_for_init.clone();
                     async move {
-                        if headers["x-access-token"] != clone_token.expose() {
+                        let mut installed = installed.lock().unwrap();
+                        if headers
+                            .get("x-access-token")
+                            .map(|value| value.to_str().unwrap_or_default())
+                            != Some(installed.as_str())
+                        {
                             return StatusCode::UNAUTHORIZED;
                         }
-                        *installed.lock().unwrap() = clone_token.expose().to_owned();
+                        if let Some(token) = body["accessToken"].as_str() {
+                            *installed = token.to_owned();
+                        }
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -566,10 +593,23 @@ mod tests {
             "the failure surfaces the rejection: {error}"
         );
 
-        // The fixed order: init installs the clone token, then the upload works.
+        // Init with the clone's own token is what restores used to send.
+        let error = envd
+            .init(None, None, None)
+            .await
+            .expect_err("a restored envd rejects init under the clone token");
+        assert!(
+            error.to_string().contains("401"),
+            "init surfaces the rejection: {error}"
+        );
+
+        // The handover authenticates as the source and installs the clone
+        // token; init and uploads then work under the clone token.
+        envd.adopt_restored_guest(&source_token).await?;
         envd.init(None, None, None).await?;
         envd.upload_file("/run/aenv/reseal-helper.1", Cow::Borrowed(b"helper"))
             .await?;
+        assert_eq!(*installed.lock().unwrap(), clone_token.expose());
 
         // A different token is still rejected after init.
         let other = crate::sandbox::SandboxAccessTokenGenerator::new("other-seed")?

@@ -100,6 +100,11 @@ pub struct SandboxLaunchConfig {
     /// Runtime-only credential used by envd. The token is never serialized and
     /// its Debug representation is redacted.
     pub envd_access_token: Option<EnvdAccessToken>,
+    /// Token the restored guest's envd still holds from the snapshot's source
+    /// sandbox. A snapshot captures envd's memory, so a clone wakes up
+    /// accepting only this token; `init` must authenticate with it to install
+    /// `envd_access_token`. `None` when the source is unknown (template builds).
+    pub source_envd_access_token: Option<EnvdAccessToken>,
 }
 
 impl SandboxLaunchConfig {
@@ -114,6 +119,7 @@ impl SandboxLaunchConfig {
             captured_extra_drives: 0,
             custom_extension_params: None,
             envd_access_token: None,
+            source_envd_access_token: None,
         }
     }
 
