@@ -25,16 +25,19 @@ use crate::repository::{MirroredDocument, StorageHealthReport, StorageHealthStat
 
 /// Multipart part size for streaming file uploads. S3/OSS caps a multipart
 /// upload at 10,000 parts, so this bounds the largest uploadable object
-/// (~625 GiB at 64 MiB). Must be passed explicitly to opendal via
+/// (~156 GiB at 16 MiB). Must be passed explicitly to opendal via
 /// `writer_with().chunk()`: without it opendal falls back to the service's
 /// minimum multipart part size (5 MiB), capping uploads at ~50 GiB.
 ///
 /// Note the memory cost, which is `(2 * UPLOAD_CONCURRENCY + 2) * CHUNK_SIZE`
-/// rather than the product of the two — **measured at 1040 MiB for these
-/// figures**. See `overlaybd::backend::oss::upload_file_streaming` for why.
-/// Deliberately left as it was when the upload loop moved there: shrinking it
-/// would also shrink the largest uploadable object.
-const CHUNK_SIZE: usize = 64 * 1024 * 1024;
+/// rather than the product of the two (measured at 1040 MiB for 64 MiB parts).
+/// See `overlaybd::backend::oss::upload_file_streaming` for why.
+///
+/// 16 MiB, not 64: a part must finish inside one request timeout, and at the
+/// ~0.6 MB/s uplink observed from an engine host to R2 a 64 MiB part takes
+/// ~110 s — no margin, so uploads failed on part 2 with a persistent write
+/// error. 16 MiB takes ~28 s there while still holding 156 GiB per object.
+const CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// Number of multipart parts uploaded concurrently per file. A single
 /// sequential stream tops out at roughly 100 MB/s to the OSS internal
 /// endpoint; concurrent parts multiply effective throughput.
@@ -43,6 +46,13 @@ const OSS_OPERATION_DURATION: &str = "agentenv_snapshot_oss_operation_duration_s
 /// The longest one attempt of [`OssClient::put_bytes_before`] or
 /// [`OssClient::delete_before`] takes.
 pub(super) const WRITE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Per-request timeout for streaming uploads. The operator default is 30 s,
+/// which is the whole budget for one multipart part: at the ~0.4 MB/s per
+/// stream seen when several parts share a slow uplink, a 16 MiB part needs
+/// ~40 s and every oversized part fails with a persistent write error, killing
+/// the whole publish. A part is bounded by its size and the link, not by a
+/// server-side deadline, so give it room; retries still cap the damage.
+pub(super) const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Snapshot artifacts uploaded to OSS. Used as the `artifact` label on upload
 /// metrics and in upload completion logs so memory layers can be told apart
@@ -271,6 +281,9 @@ pub(crate) struct OssClient {
     cached_operator: Arc<RwLock<Option<OperatorWithCredential>>>,
     /// Writes in one attempt of at most [`WRITE_ATTEMPT_TIMEOUT`].
     single_attempt: CachedOperator,
+    /// Streaming uploads, whose parts may take longer than the operator
+    /// default per request ([`UPLOAD_REQUEST_TIMEOUT`]).
+    upload: CachedOperator,
     /// Alibaba OSS's native API, which appends to objects. `None` on other
     /// stores.
     native_oss: Option<CachedOperator>,
@@ -362,12 +375,17 @@ impl OssClient {
             max_retries: Some(0),
             ..operator_config.clone()
         });
+        let upload = CachedOperator::new(ObjectStoreOperatorConfig {
+            timeout: Some(UPLOAD_REQUEST_TIMEOUT),
+            ..operator_config.clone()
+        });
         Ok(Self {
             operator_config,
             prefix,
             credentials: Arc::new(CachedCredentialSource::new(credential_source)),
             cached_operator: Arc::new(RwLock::new(None)),
             single_attempt,
+            upload,
             native_oss,
             fallback,
             health: Arc::new(OssStorageHealth::default()),
@@ -871,7 +889,7 @@ impl OssClient {
                 .await
                 .with_context(|| format!("stat oss upload source file '{}'", path.display()))?
                 .len();
-            self.run_with_operator(|operator| {
+            self.run_with_cached(&self.upload, |operator| {
                 let oss_key = oss_key.clone();
                 let path = path.clone();
                 async move {

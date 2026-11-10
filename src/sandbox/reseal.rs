@@ -78,9 +78,12 @@ const RESEAL_ATTEMPTS: usize = 2;
 
 /// Upper bound for one guest call inside the deadline. This covers the `chmod`
 /// exec and the helper exec (through [`ProcessOpts::timeout`]); uploads have
-/// their own `UPLOAD_TIMEOUT`. The helper itself is fast, so this trips on a
-/// wedged envd, not on slow work.
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// their own `UPLOAD_TIMEOUT`. The helper itself is fast, but a clone restored
+/// from a large memory image faults its first pages in slowly: a 5 s bound
+/// fired on a healthy guest before the helper had started. The overall
+/// deadline still fails a wedged guest; this only stops the first cold call
+/// from being mistaken for one.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Whether a launch restores a snapshot that needs resealing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
