@@ -325,7 +325,7 @@ impl MetadataStore for ScriptedStore {
         self.inner.remove(sandbox_id).await
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
+    async fn list(&self) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
         self.inner.list().await
     }
 
@@ -339,8 +339,12 @@ impl MetadataStore for ScriptedStore {
     async fn list_filtered(
         &self,
         filter: SandboxListFilter,
-    ) -> StdResult<Vec<SandboxMetadata>, StoreError> {
+    ) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
         self.inner.list_filtered(filter).await
+    }
+
+    async fn count_filtered(&self, filter: SandboxListFilter) -> StdResult<usize, StoreError> {
+        Ok(self.inner.count_filtered(filter).await?)
     }
 
     async fn list_expired(
@@ -390,6 +394,43 @@ impl ScriptedWaitStore {
 
 struct ConflictOnUpdateStore {
     metadata: Mutex<Option<SandboxMetadata>>,
+}
+
+/// Mirrors `InMemoryMetadataStore::matches_filter` for the hand-rolled store
+/// doubles below, so filtered listing/count tests exercise real semantics.
+fn metadata_matches_filter(metadata: &SandboxMetadata, filter: &SandboxListFilter) -> bool {
+    if filter.exclude_template_builders && metadata.template_builder {
+        return false;
+    }
+    let state_matches = filter
+        .states
+        .as_ref()
+        .is_none_or(|states| states.contains(&metadata.state));
+    let excluded_state_matches = filter
+        .excluded_states
+        .as_ref()
+        .is_some_and(|states| states.contains(&metadata.state));
+    let started_after_matches = filter
+        .started_after
+        .is_none_or(|started_after| metadata.created_at >= started_after);
+    let template_matches = filter.template.as_ref().is_none_or(|template| {
+        metadata.snapshot_id == *template
+            || metadata
+                .snapshot_alias
+                .as_deref()
+                .is_some_and(|alias| alias == template)
+    });
+    let user_metadata_matches = filter.user_metadata.as_ref().is_none_or(|required| {
+        metadata
+            .user_metadata
+            .as_ref()
+            .is_some_and(|actual| required.iter().all(|(k, v)| actual.get(k) == Some(v)))
+    });
+    state_matches
+        && !excluded_state_matches
+        && started_after_matches
+        && template_matches
+        && user_metadata_matches
 }
 
 impl ConflictOnUpdateStore {
@@ -485,7 +526,7 @@ impl MetadataStore for RaceBeforeUpdateStore {
         self.inner.list_ids().await
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
+    async fn list(&self) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
         self.inner.list().await
     }
 
@@ -499,8 +540,12 @@ impl MetadataStore for RaceBeforeUpdateStore {
     async fn list_filtered(
         &self,
         filter: SandboxListFilter,
-    ) -> StdResult<Vec<SandboxMetadata>, StoreError> {
+    ) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
         self.inner.list_filtered(filter).await
+    }
+
+    async fn count_filtered(&self, filter: SandboxListFilter) -> StdResult<usize, StoreError> {
+        Ok(self.inner.count_filtered(filter).await?)
     }
 
     async fn list_expired(
@@ -599,8 +644,15 @@ impl MetadataStore for ConflictOnUpdateStore {
             .collect())
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
-        Ok(self.metadata.lock().await.clone().into_iter().collect())
+    async fn list(&self) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
+        Ok(self
+            .metadata
+            .lock()
+            .await
+            .clone()
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect())
     }
 
     async fn list_with_callback<F>(&self, mut callback: F) -> StdResult<(), StoreError>
@@ -615,9 +667,21 @@ impl MetadataStore for ConflictOnUpdateStore {
 
     async fn list_filtered(
         &self,
-        _filter: SandboxListFilter,
-    ) -> StdResult<Vec<SandboxMetadata>, StoreError> {
-        Ok(self.metadata.lock().await.clone().into_iter().collect())
+        filter: SandboxListFilter,
+    ) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
+        Ok(self
+            .metadata
+            .lock()
+            .await
+            .clone()
+            .into_iter()
+            .filter(|metadata| metadata_matches_filter(metadata, &filter))
+            .map(std::sync::Arc::new)
+            .collect())
+    }
+
+    async fn count_filtered(&self, filter: SandboxListFilter) -> StdResult<usize, StoreError> {
+        Ok(self.list_filtered(filter).await?.len())
     }
 
     async fn list_expired(
@@ -686,7 +750,7 @@ impl MetadataStore for ScriptedWaitStore {
         Ok(vec![])
     }
 
-    async fn list(&self) -> StdResult<Vec<SandboxMetadata>, StoreError> {
+    async fn list(&self) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
         Ok(vec![])
     }
 
@@ -700,8 +764,12 @@ impl MetadataStore for ScriptedWaitStore {
     async fn list_filtered(
         &self,
         _filter: SandboxListFilter,
-    ) -> StdResult<Vec<SandboxMetadata>, StoreError> {
+    ) -> StdResult<Vec<std::sync::Arc<SandboxMetadata>>, StoreError> {
         Ok(vec![])
+    }
+
+    async fn count_filtered(&self, filter: SandboxListFilter) -> StdResult<usize, StoreError> {
+        Ok(self.list_filtered(filter).await?.len())
     }
 
     async fn list_expired(

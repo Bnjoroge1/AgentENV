@@ -54,6 +54,16 @@ const LAYER_EXISTS_CONCURRENCY: usize = 16;
 pub trait SnapshotRuntimeResolver: Send + Sync {
     /// Resolves one committed snapshot record into a runtime-ready view for the current node.
     async fn resolve(&self, snapshot: Arc<SnapshotRecord>) -> RepositoryResult<RunnableSnapshot>;
+
+    /// Bytes of node-local artifact cache a cached resolution may retain.
+    ///
+    /// A returned [`RunnableSnapshot`] pins runtime artifacts through its
+    /// lease; `SnapshotManager` bounds its runnable cache so retained pins stay
+    /// under this budget. `None` means the resolver cannot report a budget and
+    /// the manager applies its own conservative bound.
+    fn pinned_budget_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Resolves committed snapshots stored in one repository.
@@ -156,6 +166,10 @@ impl SnapshotRuntimeResolver for RepositoryRuntimeResolver {
             runtime_manifest,
             cache_lease,
         ))
+    }
+
+    fn pinned_budget_bytes(&self) -> Option<u64> {
+        Some(self.cache.budget_bytes())
     }
 }
 

@@ -34,7 +34,7 @@ use agentenv_http_server::models;
 use agentenv_http_server::types::Nullable;
 
 use super::attached_drives::resolve_attached_drives;
-use super::pagination::PaginationCursor;
+use super::pagination::{PaginationCursor, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT};
 use super::volumes::{
     error_response as volume_error_response, resolve_volume_mount_references, resolve_volume_mounts,
 };
@@ -775,11 +775,13 @@ impl From<SandboxTimeoutAction> for models::SandboxOnTimeout {
     }
 }
 
-impl From<SandboxMetadata> for models::ListedSandbox {
-    fn from(m: SandboxMetadata) -> Self {
+impl From<&SandboxMetadata> for models::ListedSandbox {
+    /// Builds the listed-sandbox row from borrowed metadata so a listing only
+    /// copies the response fields, not the whole record.
+    fn from(m: &SandboxMetadata) -> Self {
         Self {
-            template_id: m.snapshot_id,
-            alias: m.snapshot_alias,
+            template_id: m.snapshot_id.clone(),
+            alias: m.snapshot_alias.clone(),
             sandbox_id: m.id.into(),
             client_id: "".to_string(), // Deprecated field, only reserved for E2B Python SDK.
             started_at: started_at(m.created_at),
@@ -787,7 +789,7 @@ impl From<SandboxMetadata> for models::ListedSandbox {
             cpu_count: m.resources.cpu_count,
             memory_mb: m.resources.memory_mib,
             disk_size_mb: m.resources.disk_size_mib,
-            metadata: m.user_metadata,
+            metadata: m.user_metadata.clone(),
             state: m.state.into(),
             envd_version: m.runtime_versions.envd_version.clone(),
             volume_mounts: Some(volume_mounts_model(&m.volume_mounts)),
@@ -1300,7 +1302,7 @@ impl ApiImpl {
         }
 
         let request = CreateSandboxRequest {
-            source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
+            source: SandboxLaunchSource::Snapshot(Box::new((*snapshot).clone())),
             extra_drives,
             captured_extra_drives,
             timeout: duration_from_secs(body.timeout),
@@ -1786,7 +1788,10 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
-        let out = list.into_iter().map(models::ListedSandbox::from).collect();
+        let out = list
+            .iter()
+            .map(|metadata| models::ListedSandbox::from(metadata.as_ref()))
+            .collect();
 
         Ok(SandboxesGetResponse::Status200_SuccessfullyReturnedAllRunningSandboxes(out))
     }
@@ -2873,6 +2878,7 @@ impl Sandboxes<()> for ApiImpl {
             user_metadata: parse_metadata_filter(&query_params.metadata),
             started_after: query_params.started_after.map(SystemTime::from),
             template: query_params.template.clone(),
+            exclude_template_builders: false,
         };
 
         let cursor = match query_params.next_token.as_deref() {
@@ -2897,47 +2903,71 @@ impl Sandboxes<()> for ApiImpl {
             None => PaginationCursor::new_ascending(SystemTime::UNIX_EPOCH, SandboxId::max()),
         };
 
-        let list = match self.orchestrator.list_sandboxes_filtered(filter).await {
-            Ok(list) => list,
+        let page_limit = query_params
+            .limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .clamp(1, MAX_PAGE_LIMIT);
+
+        // Page in the store rather than materializing the table: the listing
+        // must not cost a full scan plus sort per request.
+        // The synthesized "first page" cursor must not filter anything.
+        let after = query_params
+            .next_token
+            .is_some()
+            .then(|| (cursor.time(), *cursor.value()));
+        let mut page_items = match self
+            .orchestrator
+            .list_sandbox_page(filter.clone(), descending, after, page_limit as usize + 1)
+            .await
+        {
+            Ok(items) => items,
             Err(err) => {
                 return Ok(V2SandboxesGetResponse::Status500_ServerError(err.into()));
             }
         };
 
-        let x_total_running = include_running.then(|| {
-            list.iter()
-                .filter(|sandbox| sandbox.state == SandboxState::Running)
-                .count()
-                .try_into()
-                .unwrap_or(i32::MAX)
+        let x_total_running = match include_running {
+            true => match self
+                .orchestrator
+                .count_sandboxes_filtered(SandboxListFilter {
+                    states: Some(vec![SandboxState::Running]),
+                    exclude_template_builders: true,
+                    ..filter
+                })
+                .await
+            {
+                Ok(count) => Some(count.try_into().unwrap_or(i32::MAX)),
+                Err(err) => {
+                    return Ok(V2SandboxesGetResponse::Status500_ServerError(err.into()));
+                }
+            },
+            false => None,
+        };
+
+        // Fetch one item beyond the requested page so an exactly-full final
+        // page does not emit a continuation token for an empty page.
+        let has_more = page_items.len() > page_limit as usize;
+        if has_more {
+            page_items.truncate(page_limit as usize);
+        }
+        let next_token = has_more.then(|| {
+            let last = page_items
+                .last()
+                .expect("a page with more items has a last returned item");
+            PaginationCursor::new(last.created_at, last.id, descending).encode()
         });
 
-        let page = cursor.paginate(
-            list,
-            query_params.limit,
-            |a, b| PaginationCursor::compare(descending, a.created_at, &a.id, b.created_at, &b.id),
-            |sandbox, cursor| {
-                PaginationCursor::compare(
-                    descending,
-                    sandbox.created_at,
-                    &sandbox.id,
-                    cursor.time(),
-                    cursor.value(),
-                )
-            },
-            |sandbox| PaginationCursor::new(sandbox.created_at, sandbox.id, descending),
-        );
-
-        let out = page
-            .items
-            .into_iter()
-            .map(models::ListedSandbox::from)
+        // Only the returned page is materialized; the store ordered
+        // reference-counted handles instead of copied records.
+        let out = page_items
+            .iter()
+            .map(|metadata| models::ListedSandbox::from(metadata.as_ref()))
             .collect::<Vec<_>>();
 
         Ok(
             V2SandboxesGetResponse::Status200_SuccessfullyReturnedAllRunningSandboxes {
                 body: out,
-                x_next_token: page.next_token,
+                x_next_token: next_token,
                 x_total_running,
             },
         )

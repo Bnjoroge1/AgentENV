@@ -1,7 +1,7 @@
 use agentenv_http_server::models;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -73,7 +73,7 @@ impl ApiImpl {
         }
     }
 
-    pub(super) async fn builder_template(&self) -> Result<RunnableSnapshot> {
+    pub(super) async fn builder_template(&self) -> Result<Arc<RunnableSnapshot>> {
         let api = self.clone();
         // A cancelled request must not cancel initialization shared by other builds.
         tokio::spawn(async move {
@@ -86,7 +86,7 @@ impl ApiImpl {
         .await?
     }
 
-    async fn initialize_builder_template(&self) -> Result<RunnableSnapshot> {
+    async fn initialize_builder_template(&self) -> Result<Arc<RunnableSnapshot>> {
         let config = ConfigManager::global_config();
         let builder = &config.template_build;
         let inputs = serde_json::to_vec(&(
@@ -156,7 +156,7 @@ impl ApiImpl {
         id: &str,
         body: &models::TemplateBuilderRequest,
         entry: &mut BuildJournal,
-        snapshot: RunnableSnapshot,
+        snapshot: Arc<RunnableSnapshot>,
     ) -> Result<(SocketAddr, Executor)> {
         let volume = self.fork_build_cache(id, entry).await?;
         let (drives, mounts) = super::super::volumes::resolve_volume_mounts(
@@ -175,7 +175,7 @@ impl ApiImpl {
             .create_template_builder(
                 SandboxId::parse_str(id)?,
                 CreateSandboxRequest {
-                    source: SandboxLaunchSource::Snapshot(Box::new(snapshot)),
+                    source: SandboxLaunchSource::Snapshot(Box::new((*snapshot).clone())),
                     extra_drives: drives,
                     captured_extra_drives: 0,
                     timeout: Some(Duration::from_secs(

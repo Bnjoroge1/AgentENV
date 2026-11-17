@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
 use futures::{stream, StreamExt};
@@ -66,6 +66,50 @@ pub struct SnapshotManager {
     repository: Arc<dyn Repository>,
     runtime_resolver: Arc<dyn SnapshotRuntimeResolver>,
     p2p_transport: Option<Arc<dyn P2pTransport>>,
+    /// Resolved runnables keyed by snapshot id, so repeated creates from the
+    /// same template skip the repository read plus runtime resolution — which
+    /// reopens the manifest, vm-state, and runtime-cache paths on every call.
+    /// Measured: `openat` accounted for 99.8% of syscall time under a
+    /// create-only load and capped creates at ~4.5k/s
+    /// (docs/src/internals/load-testing.md §8).
+    ///
+    /// Entries are validated against the record's monotonic `revision`, so a
+    /// rebuilt or replaced template misses even when both writes land in the
+    /// same millisecond. Each entry pins node-local artifact files through
+    /// the runnable's lease, so retention is bounded in bytes: entries are
+    /// evicted least-recently-used once the cache exceeds
+    /// `RUNNABLE_CACHE_CAPACITY` entries or the resolver's pinned-byte budget,
+    /// so pins cannot grow past the artifact cache's size limit.
+    runnable_cache: Arc<RwLock<HashMap<SnapshotId, CachedRunnable>>>,
+}
+
+/// One cached template resolution plus the record revision it came from.
+struct CachedRunnable {
+    /// `SnapshotRecord::revision` for the cached resolution.
+    revision: u64,
+    /// Artifact cache bytes pinned by `snapshot`'s lease.
+    pinned_bytes: u64,
+    /// Last hit time in cache-tick units, bumped without the write lock.
+    last_used: std::sync::atomic::AtomicU64,
+    snapshot: Arc<RunnableSnapshot>,
+}
+
+/// Templates are few and long-lived; the bound only exists so a node that
+/// churns through many distinct templates cannot grow the cache without limit.
+const RUNNABLE_CACHE_CAPACITY: usize = 256;
+
+/// Fallback pinned-byte bound when the resolver cannot report its artifact
+/// cache budget. Kept well under the cache's default so retained pins cannot
+/// approach it.
+const DEFAULT_RUNNABLE_CACHE_MAX_PINNED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Monotonic clock for runnable-cache recency. Atomic so cache hits stay on
+/// the read lock; only eviction candidates consult `last_used` under the
+/// write lock.
+static RUNNABLE_CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_runnable_cache_tick() -> u64 {
+    RUNNABLE_CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 impl SnapshotManager {
@@ -89,6 +133,7 @@ impl SnapshotManager {
             repository,
             runtime_resolver,
             p2p_transport,
+            runnable_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -301,11 +346,72 @@ impl SnapshotManager {
     pub async fn load_runnable(
         &self,
         id_or_alias: impl AsRef<str>,
-    ) -> anyhow::Result<Option<RunnableSnapshot>> {
-        let Some(snapshot) = self.get(id_or_alias.as_ref()).await? else {
+    ) -> anyhow::Result<Option<Arc<RunnableSnapshot>>> {
+        let Some(record) = self.get(id_or_alias.as_ref()).await? else {
             return Ok(None);
         };
-        self.resolve_runnable(snapshot).await.map(Some)
+        let cache_key = record.id.clone();
+        let revision = record.revision;
+
+        if let Some(cached) = self
+            .runnable_cache
+            .read()
+            .expect("runnable cache lock poisoned")
+            .get(&cache_key)
+        {
+            if cached.revision == revision {
+                cached.last_used.store(
+                    next_runnable_cache_tick(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                return Ok(Some(Arc::clone(&cached.snapshot)));
+            }
+        }
+
+        let resolved = Arc::new(self.resolve_runnable(record).await?);
+        let pinned_bytes = resolved.pinned_bytes();
+        let pinned_budget = self
+            .runtime_resolver
+            .pinned_budget_bytes()
+            .unwrap_or(DEFAULT_RUNNABLE_CACHE_MAX_PINNED_BYTES);
+        // A resolution that alone exceeds the pinned-byte budget is never
+        // cached: retaining it would defeat the bound.
+        if pinned_bytes <= pinned_budget {
+            let mut cache = self
+                .runnable_cache
+                .write()
+                .expect("runnable cache lock poisoned");
+            // Replacing the entry drops the previous revision's lease,
+            // unpinning its artifacts even without an explicit eviction.
+            cache.insert(
+                cache_key.clone(),
+                CachedRunnable {
+                    revision,
+                    pinned_bytes,
+                    last_used: std::sync::atomic::AtomicU64::new(next_runnable_cache_tick()),
+                    snapshot: Arc::clone(&resolved),
+                },
+            );
+            let mut total_pinned: u64 = cache.values().map(|entry| entry.pinned_bytes).sum();
+            // Evict least-recently-used entries until both bounds hold; a
+            // dropped entry releases its lease and unpins its files.
+            while cache.len() > RUNNABLE_CACHE_CAPACITY || total_pinned > pinned_budget {
+                let Some(oldest_key) = cache
+                    .iter()
+                    .filter(|(key, _)| **key != cache_key)
+                    .min_by_key(|(_, entry)| {
+                        entry.last_used.load(std::sync::atomic::Ordering::Relaxed)
+                    })
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = cache.remove(&oldest_key) {
+                    total_pinned = total_pinned.saturating_sub(removed.pinned_bytes);
+                }
+            }
+        }
+        Ok(Some(resolved))
     }
 
     /// Atomically transitions one template build from waiting to building.

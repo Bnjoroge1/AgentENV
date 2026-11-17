@@ -397,6 +397,13 @@ pub struct SnapshotRecord {
     pub resources: SandboxResources,
     pub created_at_unix_ms: i64,
     pub updated_at_unix_ms: i64,
+    /// Monotonic write counter, bumped by the catalog on every record write.
+    ///
+    /// `updated_at_unix_ms` has millisecond granularity, so two mutations in
+    /// the same millisecond can leave it unchanged; readers that validate
+    /// derived state (such as the runnable cache) compare `revision` instead.
+    #[serde(default)]
+    pub revision: u64,
     pub committed: Option<CommittedSnapshot>,
     /// Set when a delete starts, so nothing is attached to the snapshot after.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -419,6 +426,7 @@ impl SnapshotRecord {
             resources,
             created_at_unix_ms: now_unix_ms,
             updated_at_unix_ms: now_unix_ms,
+            revision: 0,
             committed: None,
             deleting: false,
         }
@@ -514,6 +522,7 @@ impl SnapshotRecord {
             resources: SandboxResources::default(),
             created_at_unix_ms: 0,
             updated_at_unix_ms: 0,
+            revision: 0,
             committed: Some(committed),
             deleting: false,
         }
@@ -542,7 +551,14 @@ pub(crate) fn rootfs_snapshot_image_tag(snapshot_id: &SnapshotId) -> String {
     format!("{SNAPSHOT_IMAGE_TAG_PREFIX}{snapshot_id}")
 }
 
-pub(crate) trait RuntimeArtifactLease: Send + Sync {}
+pub(crate) trait RuntimeArtifactLease: Send + Sync {
+    /// Bytes of node-local cache files this lease pins.
+    ///
+    /// Leases that hold no cache files (tests, in-place backends) report 0.
+    fn pinned_bytes(&self) -> u64 {
+        0
+    }
+}
 
 #[derive(Clone, Default)]
 #[cfg(test)]
@@ -607,6 +623,11 @@ impl RunnableSnapshot {
     /// Returns the committed snapshot record backing this runnable snapshot.
     pub fn record(&self) -> &SnapshotRecord {
         &self.record
+    }
+
+    /// Bytes of node-local artifact cache files pinned by this runnable's lease.
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        self._lease.pinned_bytes()
     }
 
     /// Returns the committed snapshot artifact payload backing this runnable snapshot.

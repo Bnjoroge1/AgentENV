@@ -244,7 +244,7 @@ impl<R: Repository + ?Sized> SnapshotCatalog for R {
         // attached, even if it lands after the files are deleted, and the
         // snapshot can no longer be committed. Cleanup uses the record as
         // marked, which includes any commit that landed before.
-        let marked = update_record(self, &id, |_, record| {
+        let (marked, _) = update_record(self, &id, |_, record| {
             Ok(match record {
                 Some(mut record) if !record.deleting => {
                     record.deleting = true;
@@ -302,6 +302,7 @@ impl<R: Repository + ?Sized> SnapshotCatalog for R {
             Ok((Some(record.clone()), record))
         })
         .await
+        .map(|(record, written)| written.unwrap_or(record))
     }
 
     async fn mark_build_error(
@@ -324,6 +325,7 @@ impl<R: Repository + ?Sized> SnapshotCatalog for R {
             Ok((Some(record), ()))
         })
         .await
+        .map(|((), _)| ())
     }
 }
 
@@ -365,17 +367,21 @@ where
             Ok(record)
         }
     };
-    let (previous, record) = update_record(repository, &id, move |_, record| {
+    let (previous, written) = update_record(repository, &id, move |_, record| {
         let next = next(record.clone())?;
         Ok((Some(next.clone()), (record, next)))
     })
     .await?;
+    let (previous, _next) = previous;
+    // `written` is the record the update actually stored, including its
+    // revision bump; `_next` is the pre-write decision for the same fields.
+    let record = written.unwrap_or(_next);
     let Some(alias) = metadata.alias.as_ref() else {
         return Ok(record);
     };
     if let Err(error) = claim_alias(repository, alias, &id).await {
         // Restore the record this commit replaced, unless it changed since.
-        let written = encode_record(&record)?;
+        let written_bytes = encode_record(&record)?;
         let restored = match previous.as_ref() {
             Some(previous) => DocumentChange::Put(encode_record(previous)?),
             None => DocumentChange::Delete,
@@ -384,7 +390,7 @@ where
             .update_document(
                 DocumentKey::SnapshotRecord(id.clone()),
                 Box::new(move |current| {
-                    Ok(if current == Some(written.as_slice()) {
+                    Ok(if current == Some(written_bytes.as_slice()) {
                         restored.clone()
                     } else {
                         DocumentChange::Keep
@@ -446,6 +452,7 @@ where
         Ok((Some(record), true))
     })
     .await
+    .map(|(attached, _)| attached)
 }
 
 fn new_committed_record(
@@ -477,6 +484,7 @@ fn new_committed_record(
         resources: metadata.resources,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
+        revision: 0,
         committed: Some(committed),
         deleting: false,
     }
@@ -494,6 +502,12 @@ fn template_build(record: &mut SnapshotRecord) -> RepositoryResult<&mut Template
 /// Atomically applies `decide` to one snapshot record and writes the record it
 /// returns, if any. `decide` must be pure: it runs again on the state the
 /// update was applied to, to report the outcome.
+///
+/// Every written record has its `revision` bumped relative to the record it
+/// replaced, so readers can tell any two writes apart even when they share a
+/// millisecond timestamp. Returns the outcome plus the record actually
+/// written (post-bump), so callers that need byte-identity with the stored
+/// document do not have to reconstruct it.
 async fn update_record<R, T>(
     repository: &R,
     id: &SnapshotId,
@@ -502,12 +516,14 @@ async fn update_record<R, T>(
         + Send
         + Sync
         + 'static,
-) -> RepositoryResult<T>
+) -> RepositoryResult<(T, Option<SnapshotRecord>)>
 where
     R: Repository + ?Sized,
 {
     let update = decide.clone();
     let update_id = id.clone();
+    let written = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let closure_written = std::sync::Arc::clone(&written);
     let applied_to = repository
         .update_document(
             DocumentKey::SnapshotRecord(id.clone()),
@@ -515,8 +531,12 @@ where
                 let record = bytes
                     .map(|bytes| decode_record(&update_id.to_string(), bytes))
                     .transpose()?;
-                Ok(match update(&update_id, record)?.0 {
-                    Some(next) => DocumentChange::Put(encode_record(&next)?),
+                Ok(match update(&update_id, record.clone())?.0 {
+                    Some(mut next) => {
+                        next.revision = record.map_or(0, |record| record.revision) + 1;
+                        *closure_written.lock().expect("written record mutex") = Some(next.clone());
+                        DocumentChange::Put(encode_record(&next)?)
+                    }
                     None => DocumentChange::Keep,
                 })
             }),
@@ -525,7 +545,8 @@ where
     let record = applied_to
         .map(|bytes| decode_record(&id.to_string(), &bytes))
         .transpose()?;
-    Ok(decide(id, record)?.1)
+    let written = written.lock().expect("written record mutex").clone();
+    Ok((decide(id, record)?.1, written))
 }
 
 /// Points `alias` at `id` unless a live snapshot already owns it.

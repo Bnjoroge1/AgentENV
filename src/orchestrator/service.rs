@@ -1194,8 +1194,12 @@ where
     }
 
     /// Lists all sandboxes with their metadata.
+    ///
+    /// Metadata is reference-counted: listing is a hot path (`GET /sandboxes`,
+    /// `GET /v2/sandboxes`) and cloning every record per call dominated server
+    /// CPU under load.
     #[tracing::instrument(skip(self))]
-    pub async fn list_sandboxes(&self) -> Result<Vec<SandboxMetadata>> {
+    pub async fn list_sandboxes(&self) -> Result<Vec<Arc<SandboxMetadata>>> {
         self.list_sandboxes_filtered(SandboxListFilter::matches_all())
             .await
     }
@@ -1228,15 +1232,35 @@ where
     #[tracing::instrument(skip(self, filter))]
     pub async fn list_sandboxes_filtered(
         &self,
-        filter: SandboxListFilter,
-    ) -> Result<Vec<SandboxMetadata>> {
+        mut filter: SandboxListFilter,
+    ) -> Result<Vec<Arc<SandboxMetadata>>> {
+        filter.exclude_template_builders = true;
+        Ok(self.store.list_filtered(filter).await?)
+    }
+
+    /// Lists one page of sandboxes in `(created_at, id)` order without
+    /// materializing the whole table.
+    ///
+    /// `after` is the exclusive cursor; listings always hide template-builder
+    /// workers, so the filter carries that exclusion into the store.
+    pub async fn list_sandbox_page(
+        &self,
+        mut filter: SandboxListFilter,
+        descending: bool,
+        after: Option<(SystemTime, SandboxId)>,
+        limit: usize,
+    ) -> Result<Vec<Arc<SandboxMetadata>>> {
+        filter.exclude_template_builders = true;
         Ok(self
             .store
-            .list_filtered(filter)
-            .await?
-            .into_iter()
-            .filter(|metadata| !metadata.template_builder)
-            .collect())
+            .list_page(filter, descending, after, limit)
+            .await?)
+    }
+
+    /// Counts sandboxes matching `filter`, hiding template-builder workers.
+    pub async fn count_sandboxes_filtered(&self, mut filter: SandboxListFilter) -> Result<usize> {
+        filter.exclude_template_builders = true;
+        Ok(self.store.count_filtered(filter).await?)
     }
 
     pub fn get_envd_access_token(&self, metadata: &SandboxMetadata) -> Option<EnvdAccessToken> {

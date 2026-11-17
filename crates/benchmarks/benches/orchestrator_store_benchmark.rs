@@ -381,6 +381,163 @@ fn bench_metrics_snapshot_resource_scan(c: &mut Criterion) {
     group.finish();
 }
 
+const PAGE_DATASET_SIZES: [usize; 2] = [10_000, 100_000];
+const PAGE_LIMIT: usize = 101; // handler asks for limit + 1 to detect a next page
+
+/// Descending listing order matching the store's `by_created` index:
+/// `created_at` descending, then `id` ascending.
+fn sort_descending(items: &mut Vec<SandboxMetadata>) {
+    items.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn bench_orchestrator_store_paged_listing(c: &mut Criterion) {
+    let rt = Runtime::new().expect("create Tokio runtime for benchmarks");
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+
+    for count in PAGE_DATASET_SIZES {
+        let mut dataset = benchmark_dataset(now, count);
+        // Distinct ascending creation times so index-order walking is real work.
+        for (idx, metadata) in dataset.iter_mut().enumerate() {
+            metadata.created_at = now + Duration::from_secs(idx as u64);
+        }
+
+        let store = InMemoryMetadataStore::new();
+        rt.block_on(async {
+            for metadata in dataset.iter().cloned() {
+                store.add(metadata).await.expect("seed store");
+            }
+        });
+
+        // Deep cursor: the entry at 90% of the descending listing.
+        let mut sorted = dataset.clone();
+        sort_descending(&mut sorted);
+        let deep = &sorted[sorted.len() * 9 / 10];
+        let deep_cursor = (deep.created_at, deep.id);
+
+        let mut group = c.benchmark_group(format!("orchestrator_store_page_n{count}"));
+        group.throughput(Throughput::Elements(count as u64));
+
+        // What the handler used to do for every page: materialize the whole
+        // filtered table, sort it, and slice out the page.
+        group.bench_function(
+            BenchmarkId::new("legacy_first_page", count.to_string()),
+            |b| {
+                b.to_async(&rt).iter(|| async {
+                    let mut items = store
+                        .list_filtered(SandboxListFilter::matches_all())
+                        .await
+                        .expect("list");
+                    items.sort_by(|a, b| {
+                        b.created_at
+                            .cmp(&a.created_at)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    std::hint::black_box(&items[..items.len().min(PAGE_LIMIT)]);
+                });
+            },
+        );
+        group.bench_function(
+            BenchmarkId::new("legacy_deep_page", count.to_string()),
+            |b| {
+                b.to_async(&rt).iter(|| async {
+                    let mut items = store
+                        .list_filtered(SandboxListFilter::matches_all())
+                        .await
+                        .expect("list");
+                    items.sort_by(|a, b| {
+                        b.created_at
+                            .cmp(&a.created_at)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    let (cursor_time, cursor_id) = deep_cursor;
+                    let past = items
+                        .iter()
+                        .position(|m| {
+                            m.created_at < cursor_time
+                                || (m.created_at == cursor_time && m.id > cursor_id)
+                        })
+                        .unwrap_or(items.len());
+                    std::hint::black_box(&items[past..(past + PAGE_LIMIT).min(items.len())]);
+                });
+            },
+        );
+        // What the handler used to do for the running count: materialize the
+        // table and count the matching rows.
+        group.bench_function(
+            BenchmarkId::new("legacy_running_count", count.to_string()),
+            |b| {
+                b.to_async(&rt).iter(|| async {
+                    let items = store
+                        .list_filtered(SandboxListFilter::matches_all())
+                        .await
+                        .expect("list");
+                    std::hint::black_box(
+                        items
+                            .iter()
+                            .filter(|m| m.state == SandboxState::Running && !m.template_builder)
+                            .count(),
+                    );
+                });
+            },
+        );
+
+        group.bench_function(
+            BenchmarkId::new("store_first_page", count.to_string()),
+            |b| {
+                b.to_async(&rt).iter(|| async {
+                    std::hint::black_box(
+                        store
+                            .list_page(SandboxListFilter::matches_all(), true, None, PAGE_LIMIT)
+                            .await
+                            .expect("page"),
+                    );
+                });
+            },
+        );
+        group.bench_function(
+            BenchmarkId::new("store_deep_page", count.to_string()),
+            |b| {
+                b.to_async(&rt).iter(|| async {
+                    std::hint::black_box(
+                        store
+                            .list_page(
+                                SandboxListFilter::matches_all(),
+                                true,
+                                Some(deep_cursor),
+                                PAGE_LIMIT,
+                            )
+                            .await
+                            .expect("page"),
+                    );
+                });
+            },
+        );
+        group.bench_function(
+            BenchmarkId::new("store_running_count", count.to_string()),
+            |b| {
+                b.to_async(&rt).iter(|| async {
+                    std::hint::black_box(
+                        store
+                            .count_filtered(SandboxListFilter {
+                                states: Some(vec![SandboxState::Running]),
+                                exclude_template_builders: true,
+                                ..SandboxListFilter::matches_all()
+                            })
+                            .await
+                            .expect("count"),
+                    );
+                });
+            },
+        );
+
+        group.finish();
+    }
+}
+
 fn benchmark_dataset(now: SystemTime, count: usize) -> Vec<SandboxMetadata> {
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
@@ -433,6 +590,7 @@ criterion_group! {
     config = criterion_config();
     targets =
         bench_orchestrator_store_list,
+        bench_orchestrator_store_paged_listing,
         bench_orchestrator_store_cas,
         bench_orchestrator_store_update,
         bench_metrics_snapshot_resource_scan

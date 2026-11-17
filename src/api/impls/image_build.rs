@@ -42,7 +42,7 @@ use record::ImageBuildRecord;
 pub(crate) struct BuildSessions {
     active: StdMutex<HashMap<String, BuildSession>>,
     journal: OnceCell<LocalKvStore>,
-    builder_template: OnceCell<RunnableSnapshot>,
+    builder_template: OnceCell<Arc<RunnableSnapshot>>,
 }
 
 impl BuildSessions {

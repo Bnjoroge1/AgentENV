@@ -2,6 +2,7 @@ mod in_memory;
 mod metadata;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -54,6 +55,9 @@ pub struct SandboxListFilter {
     pub started_after: Option<SystemTime>,
     /// Include only sandboxes whose snapshot ID or alias matches this value.
     pub template: Option<String>,
+    /// Exclude template-builder workers, which the orchestrator hides from
+    /// sandbox listings.
+    pub exclude_template_builders: bool,
 }
 
 impl SandboxListFilter {
@@ -90,11 +94,68 @@ pub trait MetadataStore: Send + Sync {
         F: FnOnce(&mut SandboxMetadata) + Send;
     async fn get(&self, sandbox_id: &SandboxId) -> Result<Option<SandboxMetadata>>;
     async fn remove(&self, sandbox_id: &SandboxId) -> Result<Option<SandboxMetadata>>;
-    async fn list(&self) -> Result<Vec<SandboxMetadata>>;
+    /// Lists every tracked sandbox.
+    ///
+    /// Returns reference-counted handles: mutating a record goes through
+    /// `Arc::make_mut`, which copies only while a caller still holds the old
+    /// value, so callers never pay a deep clone just to read or iterate.
+    async fn list(&self) -> Result<Vec<Arc<SandboxMetadata>>>;
     async fn list_with_callback<F>(&self, callback: F) -> Result<()>
     where
         F: FnMut(&SandboxMetadata) + Send;
-    async fn list_filtered(&self, filter: SandboxListFilter) -> Result<Vec<SandboxMetadata>>;
+    async fn list_filtered(&self, filter: SandboxListFilter) -> Result<Vec<Arc<SandboxMetadata>>>;
+
+    /// Returns up to `limit` records matching `filter` in `(created_at, id)`
+    /// order, starting strictly after `after` when provided.
+    ///
+    /// Listing a page must not cost a full scan plus sort of the table: at 100k
+    /// tracked sandboxes the materialize-then-page approach dominated server
+    /// CPU under load (docs/src/internals/load-testing.md §8). Stores that keep
+    /// an ordered index override this; the default keeps correctness by
+    /// filtering and paging what `list_filtered` returns.
+    async fn list_page(
+        &self,
+        filter: SandboxListFilter,
+        descending: bool,
+        after: Option<(SystemTime, SandboxId)>,
+        limit: usize,
+    ) -> Result<Vec<Arc<SandboxMetadata>>> {
+        let mut items = self.list_filtered(filter).await?;
+        items.retain(|metadata| match after {
+            Some((created_at, id)) => match metadata.created_at.cmp(&created_at) {
+                std::cmp::Ordering::Greater => !descending,
+                std::cmp::Ordering::Less => descending,
+                std::cmp::Ordering::Equal => {
+                    if descending {
+                        metadata.id > id
+                    } else {
+                        metadata.id < id
+                    }
+                }
+            },
+            None => true,
+        });
+        items.sort_by(|a, b| {
+            let time_order = if descending {
+                b.created_at.cmp(&a.created_at)
+            } else {
+                a.created_at.cmp(&b.created_at)
+            };
+            time_order.then_with(|| {
+                if descending {
+                    a.id.cmp(&b.id)
+                } else {
+                    b.id.cmp(&a.id)
+                }
+            })
+        });
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    /// Counts records matching `filter`, without materializing them.
+    async fn count_filtered(&self, filter: SandboxListFilter) -> Result<usize>;
+
     async fn list_expired(&self, now: SystemTime) -> Result<Vec<SandboxMetadata>>;
     async fn list_ids(&self) -> Result<Vec<SandboxId>>;
 

@@ -100,7 +100,7 @@ pub struct SandboxLifecycleEvent {
     pub resources: SandboxResources,
 }
 
-#[derive(Clone, Debug, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SandboxState {
     Creating,
     Resuming,

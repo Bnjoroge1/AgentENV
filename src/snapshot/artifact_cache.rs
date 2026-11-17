@@ -24,12 +24,19 @@ pub(crate) struct CacheHandle {
     cache: Arc<LocalArtifactCache>,
     key: String,
     local_path: PathBuf,
+    /// Tracked size of the pinned file, in bytes.
+    size: u64,
 }
 
 impl CacheHandle {
     /// Returns the local filesystem path of the cached file.
     pub(crate) fn path(&self) -> &Path {
         &self.local_path
+    }
+
+    /// Bytes this handle pins in the cache index.
+    pub(crate) fn size(&self) -> u64 {
+        self.size
     }
 }
 
@@ -47,7 +54,11 @@ pub(crate) struct CacheArtifactLease {
     pub(crate) _handles: Vec<CacheHandle>,
 }
 
-impl RuntimeArtifactLease for CacheArtifactLease {}
+impl RuntimeArtifactLease for CacheArtifactLease {
+    fn pinned_bytes(&self) -> u64 {
+        self._handles.iter().map(CacheHandle::size).sum()
+    }
+}
 
 struct CacheEntry {
     local_path: PathBuf,
@@ -222,6 +233,7 @@ impl LocalArtifactCache {
                 cache: Arc::clone(self),
                 key: key.to_string(),
                 local_path,
+                size,
             });
         }
     }
@@ -276,6 +288,7 @@ impl LocalArtifactCache {
             cache: Arc::clone(self),
             key: key.to_string(),
             local_path: local_path.to_path_buf(),
+            size,
         })
     }
 
@@ -335,6 +348,7 @@ impl LocalArtifactCache {
             cache: Arc::clone(self),
             key: key.to_string(),
             local_path: entry.local_path.clone(),
+            size: entry.size,
         })
     }
 
@@ -343,6 +357,14 @@ impl LocalArtifactCache {
         if let Some(entry) = idx.entries.get_mut(key) {
             entry.ref_count = entry.ref_count.saturating_sub(1);
         }
+    }
+
+    /// The configured cache capacity, in bytes.
+    ///
+    /// Callers that retain handles long-term (the runnable cache) bound their
+    /// pinned set against this budget so pins cannot exceed it.
+    pub(crate) fn budget_bytes(&self) -> u64 {
+        self.max_size_bytes
     }
 
     fn is_over_limit(&self) -> bool {

@@ -18,6 +18,17 @@ pub struct Paginated<T> {
     pub next_token: Option<String>,
 }
 
+/// Page size applied when a caller omits `limit`.
+///
+/// Matches the `default: 100` (and `maximum: 100`) that every paginated
+/// endpoint declares for its `limit` parameter in `src/api/openapi.yml`. The
+/// generated query models leave it optional, so an omitted `limit` used to
+/// return the entire table.
+pub const DEFAULT_PAGE_LIMIT: u32 = 100;
+
+/// Upper bound every paginated endpoint documents for `limit`.
+pub const MAX_PAGE_LIMIT: u32 = 100;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PaginationError {
     #[error("error decoding cursor: {0}")]
@@ -88,26 +99,10 @@ impl<T> PaginationCursor<T> {
         Ok(Self::new(SystemTime::from(cursor_time), value, descending))
     }
 
-    pub fn paginate<Item>(
-        &self,
-        mut items: Vec<Item>,
-        limit: Option<u32>,
-        mut sort: impl FnMut(&Item, &Item) -> Ordering,
-        compare_cursor: impl FnMut(&Item, &Self) -> Ordering,
-        to_cursor: impl FnMut(&Item) -> Self,
-    ) -> Paginated<Item>
-    where
-        T: Display,
-    {
-        if matches!(limit, Some(0)) {
-            return Paginated {
-                items: Vec::new(),
-                next_token: None,
-            };
-        }
-
-        items.sort_by(|a, b| sort(a, b));
-        self.paginate_sorted(items, limit, compare_cursor, to_cursor)
+    /// Applies the documented `limit` default shared by every paginated
+    /// endpoint (`src/api/openapi.yml`).
+    fn resolve_limit(limit: Option<u32>) -> u32 {
+        limit.unwrap_or(DEFAULT_PAGE_LIMIT)
     }
 
     pub fn paginate_sorted<Item>(
@@ -120,7 +115,10 @@ impl<T> PaginationCursor<T> {
     where
         T: Display,
     {
-        if matches!(limit, Some(0)) {
+        // Input is already ordered, so this only filters, pages, and derives
+        // the continuation token.
+        let limit = Self::resolve_limit(limit);
+        if limit == 0 {
             return Paginated {
                 items: Vec::new(),
                 next_token: None,
@@ -129,14 +127,12 @@ impl<T> PaginationCursor<T> {
 
         items.retain(|item| compare_cursor(item, self) == Ordering::Greater);
 
-        let next_token = match limit.and_then(|l| usize::try_from(l).ok()) {
-            Some(limit) if items.len() > limit => {
-                let token = items.get(limit - 1).map(|item| to_cursor(item).encode());
-                items.truncate(limit);
-                token
-            }
-            _ => None,
-        };
+        let page_size = limit as usize;
+        let next_token =
+            (items.len() > page_size).then(|| to_cursor(&items[page_size - 1]).encode());
+        if items.len() > page_size {
+            items.truncate(page_size);
+        }
 
         Paginated { items, next_token }
     }
@@ -312,17 +308,17 @@ mod tests {
     }
 
     #[test]
-    fn paginate_sorts_and_filters_by_cursor() {
+    fn paginate_sorted_filters_by_cursor() {
         let t1 = UNIX_EPOCH + Duration::from_secs(200);
         let t2 = UNIX_EPOCH + Duration::from_secs(100);
 
-        let items = vec![item(3, t1), item(1, t1), item(2, t2), item(4, t2)];
+        let mut items = vec![item(3, t1), item(1, t1), item(2, t2), item(4, t2)];
+        items.sort_by(sort_test_items);
 
         let cursor = PaginationCursor::new_descending(t1, TestId(1));
-        let out = cursor.paginate(
+        let out = cursor.paginate_sorted(
             items,
             Some(2),
-            sort_test_items,
             compare_test_item_cursor,
             cursor_for_test_item,
         );
@@ -332,11 +328,14 @@ mod tests {
     }
 
     #[test]
-    fn paginate_ascending_uses_descending_id_tie_breaker() {
+    fn paginate_sorted_ascending_uses_descending_id_tie_breaker() {
         let timestamp = UNIX_EPOCH + Duration::from_secs(100);
-        let items = vec![item(1, timestamp), item(2, timestamp)];
-        let sort_ascending = |a: &TestItem, b: &TestItem| {
-            PaginationCursor::compare(false, a.created_at, &a.id, b.created_at, &b.id)
+        let items = || {
+            let mut items = vec![item(1, timestamp), item(2, timestamp)];
+            items.sort_by(|a, b| {
+                PaginationCursor::compare(false, a.created_at, &a.id, b.created_at, &b.id)
+            });
+            items
         };
         let compare_ascending_cursor = |item: &TestItem, cursor: &PaginationCursor<TestId>| {
             PaginationCursor::compare(
@@ -350,23 +349,22 @@ mod tests {
         let cursor_for_ascending =
             |item: &TestItem| PaginationCursor::new_ascending(item.created_at, item.id.clone());
 
-        let first_page = PaginationCursor::new_ascending(timestamp, TestId(u32::MAX)).paginate(
-            items.clone(),
-            Some(1),
-            sort_ascending,
-            compare_ascending_cursor,
-            cursor_for_ascending,
-        );
+        let first_page = PaginationCursor::new_ascending(timestamp, TestId(u32::MAX))
+            .paginate_sorted(
+                items(),
+                Some(1),
+                compare_ascending_cursor,
+                cursor_for_ascending,
+            );
         assert_eq!(first_page.items[0].id, TestId(2));
 
         let next_token = first_page
             .next_token
             .expect("ascending page should have a cursor");
         let next_cursor = PaginationCursor::<TestId>::parse(&next_token).unwrap();
-        let second_page = next_cursor.paginate(
-            items,
+        let second_page = next_cursor.paginate_sorted(
+            items(),
             Some(1),
-            sort_ascending,
             compare_ascending_cursor,
             cursor_for_ascending,
         );
@@ -374,16 +372,19 @@ mod tests {
     }
 
     #[test]
-    fn paginate_returns_none_next_token_when_page_not_full_or_limit_missing_or_invalid() {
+    fn paginate_sorted_returns_none_next_token_when_page_not_full_or_limit_missing_or_invalid() {
         let t = UNIX_EPOCH + Duration::from_secs(100);
-        let items = vec![item(1, t)];
+        let items = || {
+            let mut items = vec![item(1, t)];
+            items.sort_by(sort_test_items);
+            items
+        };
         let cursor = PaginationCursor::new_descending(SystemTime::now(), TestId(u32::MAX));
 
         let paginate = |limit| {
-            cursor.paginate(
-                items.clone(),
+            cursor.paginate_sorted(
+                items(),
                 limit,
-                sort_test_items,
                 compare_test_item_cursor,
                 cursor_for_test_item,
             )
@@ -396,17 +397,36 @@ mod tests {
     }
 
     #[test]
-    fn paginate_returns_next_token_when_more_items_than_limit() {
+    fn paginate_sorted_applies_documented_default_when_limit_is_omitted() {
+        // `limit` is documented with `default: 100` on every paginated
+        // endpoint; an omitted limit must not return the whole table.
+        let t = UNIX_EPOCH + Duration::from_secs(100);
+        let mut items: Vec<_> = (0..DEFAULT_PAGE_LIMIT + 5)
+            .map(|id| item(id, t + Duration::from_secs(u64::from(id))))
+            .collect();
+        items.sort_by(sort_test_items);
+
+        let out = PaginationCursor::new_descending(SystemTime::now(), TestId(u32::MAX))
+            .paginate_sorted(items, None, compare_test_item_cursor, cursor_for_test_item);
+
+        assert_eq!(out.items.len(), DEFAULT_PAGE_LIMIT as usize);
+        assert!(out.next_token.is_some(), "more items should page forward");
+    }
+
+    #[test]
+    fn paginate_sorted_returns_next_token_when_more_items_than_limit() {
         let t1 = UNIX_EPOCH + Duration::from_secs(200);
         let t2 = UNIX_EPOCH + Duration::from_secs(100);
         let t3 = UNIX_EPOCH + Duration::from_secs(50);
-        let out = PaginationCursor::new_descending(SystemTime::now(), TestId(u32::MAX)).paginate(
-            vec![item(3, t1), item(2, t2), item(1, t3)],
-            Some(2),
-            sort_test_items,
-            compare_test_item_cursor,
-            cursor_for_test_item,
-        );
+        let mut items = vec![item(3, t1), item(2, t2), item(1, t3)];
+        items.sort_by(sort_test_items);
+        let out = PaginationCursor::new_descending(SystemTime::now(), TestId(u32::MAX))
+            .paginate_sorted(
+                items,
+                Some(2),
+                compare_test_item_cursor,
+                cursor_for_test_item,
+            );
 
         assert_eq!(out.items.len(), 2);
         let decoded =
@@ -415,16 +435,18 @@ mod tests {
     }
 
     #[test]
-    fn paginate_returns_no_token_when_items_exactly_fill_page() {
+    fn paginate_sorted_returns_no_token_when_items_exactly_fill_page() {
         let t1 = UNIX_EPOCH + Duration::from_secs(200);
         let t2 = UNIX_EPOCH + Duration::from_secs(100);
-        let out = PaginationCursor::new_descending(SystemTime::now(), TestId(u32::MAX)).paginate(
-            vec![item(3, t1), item(2, t2)],
-            Some(2),
-            sort_test_items,
-            compare_test_item_cursor,
-            cursor_for_test_item,
-        );
+        let mut items = vec![item(3, t1), item(2, t2)];
+        items.sort_by(sort_test_items);
+        let out = PaginationCursor::new_descending(SystemTime::now(), TestId(u32::MAX))
+            .paginate_sorted(
+                items,
+                Some(2),
+                compare_test_item_cursor,
+                cursor_for_test_item,
+            );
 
         assert_eq!(out.items.len(), 2);
         assert_eq!(out.next_token, None);
@@ -541,15 +563,15 @@ mod tests {
                 }
                 None => PaginationCursor::new_ascending(UNIX_EPOCH, SandboxId::max()),
             };
-            let items: Vec<_> = vectors
+            let mut items: Vec<_> = vectors
                 .items
                 .iter()
                 .map(|item| (SystemTime::from(item.started_at), item.id))
                 .collect();
-            let page = cursor.paginate(
+            items.sort_by(|a, b| PaginationCursor::compare(descending, a.0, &a.1, b.0, &b.1));
+            let page = cursor.paginate_sorted(
                 items,
                 case.limit,
-                |a, b| PaginationCursor::compare(descending, a.0, &a.1, b.0, &b.1),
                 |item, cursor| {
                     PaginationCursor::compare(
                         descending,
