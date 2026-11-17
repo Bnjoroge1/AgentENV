@@ -42,6 +42,19 @@ const CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// sequential stream tops out at roughly 100 MB/s to the OSS internal
 /// endpoint; concurrent parts multiply effective throughput.
 const UPLOAD_CONCURRENCY: usize = 8;
+/// Upload chunk size, overridable with `AENV_OSS_UPLOAD_CHUNK_MIB`.
+///
+/// A 64 MiB part needs a fast link to finish inside a write deadline; on a slow
+/// uplink every large layer fails with `write part timeout` while the upload is
+/// still making progress. Lower it for those hosts (5..=256 MiB).
+static UPLOAD_CHUNK_SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("AENV_OSS_UPLOAD_CHUNK_MIB")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|mib| (5..=256).contains(mib))
+        .map(|mib| mib * 1024 * 1024)
+        .unwrap_or(CHUNK_SIZE)
+});
 const OSS_OPERATION_DURATION: &str = "agentenv_snapshot_oss_operation_duration_seconds";
 /// The longest one attempt of [`OssClient::put_bytes_before`] or
 /// [`OssClient::delete_before`] takes.
@@ -303,6 +316,7 @@ impl OssClient {
         prefix: String,
         credential_source: CredentialSource,
         addressing_override: Option<AddressingStyle>,
+        write_attempt_timeout: Option<Duration>,
     ) -> Result<Self> {
         Self::new_with_fallback(
             bucket,
@@ -311,10 +325,15 @@ impl OssClient {
             prefix,
             credential_source,
             addressing_override,
+            write_attempt_timeout,
             None,
         )
     }
 
+    /// The parameters are configuration-shaped and each represents a distinct
+    /// deployment fact (endpoint, credentials, addressing, write deadline,
+    /// mirror); bundling them would only move the list.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_fallback(
         bucket: String,
         endpoint: String,
@@ -322,6 +341,7 @@ impl OssClient {
         prefix: String,
         credential_source: CredentialSource,
         addressing_override: Option<AddressingStyle>,
+        write_attempt_timeout: Option<Duration>,
         fallback: Option<&NormalizedOssFallback>,
     ) -> Result<Self> {
         let native_oss = aliyun_service_endpoint(&endpoint, &bucket)?.map(|endpoint| {
@@ -337,8 +357,15 @@ impl OssClient {
                 max_retries: None,
             })
         });
-        let operator_config =
+        let write_timeout = write_attempt_timeout
+            .filter(|timeout| !timeout.is_zero())
+            .unwrap_or(WRITE_ATTEMPT_TIMEOUT);
+        let mut operator_config =
             build_operator_config(&bucket, &endpoint, &region, addressing_override)?;
+        // Applies to every request on this operator, including the multipart
+        // writes that publish layers; the default 30 s is too short on slow
+        // links for a large part.
+        operator_config.timeout = Some(write_timeout.max(WRITE_ATTEMPT_TIMEOUT));
         let fallback = match fallback {
             Some(fallback) => {
                 let mut mirror_config = build_operator_config(
@@ -371,7 +398,7 @@ impl OssClient {
             None => None,
         };
         let single_attempt = CachedOperator::new(ObjectStoreOperatorConfig {
-            timeout: Some(WRITE_ATTEMPT_TIMEOUT),
+            timeout: Some(write_timeout),
             max_retries: Some(0),
             ..operator_config.clone()
         });
@@ -897,7 +924,7 @@ impl OssClient {
                         &operator,
                         &oss_key,
                         &path,
-                        CHUNK_SIZE,
+                        *UPLOAD_CHUNK_SIZE,
                         UPLOAD_CONCURRENCY,
                         None,
                     )
@@ -1511,6 +1538,7 @@ mod tests {
             region: Some("us-east-1".to_string()),
             addressing_style: None,
             cache_max_size_gb: None,
+            write_attempt_timeout_secs: None,
             fallback: Some(OssFallbackConfig {
                 endpoint: fallback_endpoint.to_string(),
                 bucket: "mirror-bucket".to_string(),
@@ -1535,6 +1563,7 @@ mod tests {
             normalized.prefix().to_string(),
             normalized.credential_source(),
             normalized.addressing_style(),
+            None,
             normalized.fallback(),
         )
         .expect("build client with fallback")
@@ -1570,6 +1599,7 @@ mod tests {
             String::new(),
             CredentialSource::Anonymous,
             None,
+            None,
         )
         .expect("build client with detected style");
         assert_eq!(
@@ -1584,6 +1614,7 @@ mod tests {
             String::new(),
             CredentialSource::Anonymous,
             Some(AddressingStyle::Virtual),
+            None,
         )
         .expect("build client with override");
         assert_eq!(
@@ -1624,6 +1655,7 @@ mod tests {
             String::new(),
             CredentialSource::Anonymous,
             Some(AddressingStyle::Virtual),
+            None,
         )
         .expect_err("malformed endpoint must fail even with an explicit override");
     }
@@ -1766,6 +1798,7 @@ mod tests {
                 region: Some(primary.region.clone()),
                 addressing_style: None,
                 cache_max_size_gb: None,
+                write_attempt_timeout_secs: None,
                 fallback: Some(OssFallbackConfig {
                     endpoint: mirror_endpoint.to_string(),
                     bucket: mirror.bucket.clone(),
@@ -1791,6 +1824,7 @@ mod tests {
                     normalized.prefix().to_string(),
                     normalized.credential_source(),
                     normalized.addressing_style(),
+                    None,
                     normalized.fallback(),
                 )
                 .expect("client"),

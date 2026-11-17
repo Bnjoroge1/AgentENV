@@ -1176,6 +1176,7 @@ mod tests {
             addressing_style: None,
             cache_max_size_gb: Some(4),
             fallback: None,
+            write_attempt_timeout_secs: None,
         }
     }
 

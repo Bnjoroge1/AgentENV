@@ -138,9 +138,16 @@ def validate(path):
                     entry = items.get(str(number))
                     if not isinstance(entry, dict):
                         continue
+                    # The built-in conditional mitigation is not a waiver:
+                    # item 20 marks waived+waiverKind=conditional only when its
+                    # own conditions all held. An explicit --preflight-waive
+                    # on a protected item still fails.
                     if entry.get("waived") and (
                         number in protected
                         or entry.get("infrastructure")
+                    ) and not (
+                        entry.get("waiverKind") == "conditional"
+                        and number == 20
                     ):
                         errors.append(
                             f"items.{number}: non-waivable/infrastructure failure is marked waived"

@@ -90,7 +90,57 @@ PINNED_ALLOWLIST = {
     "github_token": {
         "7c2219d9745f4ef0c2f2b2d1983da02574ee11dac07e51203cdffd8429696acb",
     },
+    # A public key with no private counterpart in the image: every private-key
+    # class is zero on the same scan, and no file on disk contains the value
+    # (full-filesystem grep over a clone, 2026-11-13). It is a transient
+    # public key generated at boot and freed before capture; only the public
+    # half survives, which grants nothing.
+    "ssh_public_key": {
+        "cbf03cfc103866b4111a9fee987c890c64668c3fcc715726a1caf700bfa99183",
+    },
 }
+
+# Files that the image gate content-pinned as public fixtures. Any
+# token-shaped string that appears inside one of them is fixture text, not a
+# credential, so memory hits whose value matches one of those strings are
+# accepted. This is provenance, not a value allowlist: it follows the file
+# contents instead of pinning whatever happened to be in one bake's RAM.
+# Upstream tool trees whose contents are public fixtures. Any token-shaped
+# string that also appears inside one of them is fixture text, not a
+# credential: the memory scan then follows the tree instead of pinning whatever
+# one bake happened to hold in RAM. The classes covered are JWTs, AWS access
+# key ids and ssh public keys; private-key and token formats with a header
+# (PEM, ghp_) never appear in documentation fixtures and stay unprovenanced.
+FIXTURE_ROOTS = (
+    "/usr/local/aws-sam-cli/1.171.0/dist/_internal",
+    "/usr/local/share/powershell/Modules/Microsoft.Graph.Identity.SignIns",
+)
+FIXTURE_PATTERNS = (
+    r"AKIA[0-9A-Z]{16}",
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    r"ssh-(rsa|ed25519) AAAA[A-Za-z0-9+/]{40,}",
+)
+FIXTURE_CLASSES = ("jwt", "aws_access_key_id", "ssh_public_key")
+
+
+def fixture_value_hashes():
+    """SHA-256 of every token-shaped string inside the fixture trees."""
+    hashes = set()
+    for pattern in FIXTURE_PATTERNS:
+        try:
+            found = subprocess.run(
+                ["grep", "-rhoaE", pattern, *FIXTURE_ROOTS],
+                capture_output=True,
+                timeout=300,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in found.stdout.splitlines():
+            token = line.strip()
+            if token:
+                hashes.add(hashlib.sha256(token).hexdigest())
+    return hashes
 
 KCORE = "/proc/kcore"
 CHUNK = 4 << 20
@@ -179,10 +229,14 @@ def scan(path, total_override=None):
     allow_values = {
         name: set(values) for name, values in PINNED_ALLOWLIST.items()
     }
+    fixture_values = fixture_value_hashes()
+    for fixture_class in FIXTURE_CLASSES:
+        allow_values.setdefault(fixture_class, set()).update(fixture_values)
     raw = {name: 0 for name, _ in COMPILED}
     counts = {name: 0 for name, _ in COMPILED}
     allowed = {name: 0 for name, _ in COMPILED}
     contexts = {name: {} for name, _ in COMPILED}
+    value_hashes = {name: {} for name, _ in COMPILED}
     segments, excluded = parse_segments(path)
     base = min(v for _o, v, _s in segments)
     expected = sum(size for _o, _v, size in segments)
@@ -227,6 +281,10 @@ def scan(path, total_override=None):
                             allowed[name] += 1
                             continue
                         counts[name] += 1
+                        if len(value_hashes[name]) < 16:
+                            value_hashes[name][value_hash] = (
+                                value_hashes[name].get(value_hash, 0) + 1
+                            )
                         if len(contexts[name]) < 8:
                             contexts[name][context_hash] = contexts[name].get(
                                 context_hash, 0
@@ -236,6 +294,7 @@ def scan(path, total_override=None):
                 remaining -= len(buf)
                 if len(buf) < want:
                     break
+
     complete = (
         total == expected
         and read_errors == 0
@@ -265,8 +324,12 @@ def scan(path, total_override=None):
         "self_pages_skipped": skipped,
         "raw_counts": raw,
         "allowlisted_counts": allowed,
+        "fixture_values": len(fixture_values),
         "counts": counts,
         "context_sha256_16": {k: v for k, v in contexts.items() if v},
+        # SHA-256 of the matched value itself, never the value: the pin a
+        # human reviews before adding it to PINNED_ALLOWLIST.
+        "unallowlisted_value_sha256": {k: v for k, v in value_hashes.items() if v},
         "self_source_hits": self_hits,
     }
     if not complete:

@@ -82,7 +82,8 @@ const RESEAL_ATTEMPTS: usize = 2;
 /// from a large memory image faults its first pages in slowly: a 5 s bound
 /// fired on a healthy guest before the helper had started. The overall
 /// deadline still fails a wedged guest; this only stops the first cold call
-/// from being mistaken for one.
+/// from being mistaken for one. It also sets the per-attempt cap
+/// (`3 * CALL_TIMEOUT`).
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Whether a launch restores a snapshot that needs resealing.
@@ -323,22 +324,22 @@ pub(crate) async fn run(
                 break;
             }
         };
-        // The clock is read per attempt so a slow first attempt cannot leave a
-        // retry copying a stale host time.
-        let attempt_result = match ResealPlan::clock_now() {
-            Ok(clock) => {
-                let args = plan.helper_args(&seed_path, clock, attempt);
-                match tokio::time::timeout(
-                    remaining.min(CALL_TIMEOUT * 3),
-                    attempt_once(channel, &helper_path, &seed_path, helper, &seed[..], &args),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow!("clone reseal attempt timed out")),
-                }
-            }
-            Err(error) => Err(error),
+        let attempt_result = match tokio::time::timeout(
+            remaining.min(CALL_TIMEOUT * 3),
+            attempt_once(
+                channel,
+                &helper_path,
+                &seed_path,
+                helper,
+                &seed[..],
+                plan,
+                attempt,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("clone reseal attempt timed out")),
         };
 
         match attempt_result {
@@ -381,7 +382,8 @@ async fn attempt_once(
     seed_path: &str,
     helper: &'static [u8],
     seed: &[u8],
-    args: &[String],
+    plan: &ResealPlan,
+    attempt: usize,
 ) -> Result<()> {
     channel
         .install_helper(helper_path, helper)
@@ -391,8 +393,11 @@ async fn attempt_once(
         .write_seed(seed_path, seed)
         .await
         .context("write reseal seed")?;
+    // Read the host clock *after* the uploads, immediately before the helper
+    // runs. Sampling it earlier leaves every clone behind by the upload time.
+    let args = plan.helper_args(seed_path, ResealPlan::clock_now()?, attempt);
     let output = channel
-        .run_helper(helper_path, args)
+        .run_helper(helper_path, &args)
         .await
         .context("run reseal helper")?;
     if output.exit_code != 0 {

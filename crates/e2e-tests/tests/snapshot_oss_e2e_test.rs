@@ -197,6 +197,7 @@ fn test_oss_config(fixture: &RustfsFixture, prefix: &str) -> OssBackendConfig {
         addressing_style: None,
         cache_max_size_gb: Some(1),
         fallback: None,
+        write_attempt_timeout_secs: None,
     }
 }
 

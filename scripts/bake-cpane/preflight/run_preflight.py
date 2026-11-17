@@ -38,6 +38,11 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+
+# The guest pre-flight scans the whole image (item 5 walks /var/lib,
+# /usr/local, /opt; item 16 reads guest RAM), so the default has to allow more
+# than ten minutes on a large image. Override with PREFLIGHT_GUEST_TIMEOUT_SECS.
+GUEST_SCRIPT_TIMEOUT = int(os.environ.get("PREFLIGHT_GUEST_TIMEOUT_SECS", "1800"))
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,7 +51,7 @@ ITEMS = {
     2: ("BUILD", "No SSH host keys; sshd not enabled"),
     3: ("BUILD", "/var/lib/systemd/random-seed deleted"),
     4: ("BUILD", "No runner registration state; runner binary unconfigured"),
-    5: ("BUILD", "No credentials anywhere; secret scanner clean"),
+    5: ("BUILD", "No unpinned credentials anywhere; secret scanner clean"),
     6: ("BUILD", "Generic hostname, no persistent-net/DHCP/netplan residue"),
     7: ("BUILD", "No /tmp content, apt caches, swap leftovers"),
     8: ("BUILD", "Kernel >=5.18 with ACPI and VMGenID driver"),
@@ -74,7 +79,7 @@ METHODS = {
     2: "ls /etc/ssh/ssh_host_*; systemctl is-enabled ssh; sibling key fingerprints",
     3: "stat/sha256 of /var/lib/systemd/random-seed",
     4: "path checks in /home/runner/actions-runner",
-    5: "path checks + structural regex scan (tokens/private keys/PFX/history/journal)",
+    5: "path checks + structural regex scan (tokens/private keys/PFX/history/journal); only the image gate's content pins suppress a hit",
     6: "hostname, /etc/netplan, /etc/udev/rules.d, /var/lib/dhcp",
     7: "ls /tmp,/var/tmp; find /var/cache/apt/archives; swapon",
     8: "zcat /proc/config.gz | grep CONFIG_VMGENID/CONFIG_ACPI",
@@ -99,14 +104,16 @@ METHODS = {
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
-SECRET_FIELDS = (
-    "private_key_files",
-    "dotnet_pfx_paths",
-    "credential_store_paths",
-    "history_paths",
-    "journal_hit_paths",
-    "token_scan_paths",
-)
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+SECRET_HIT_CLASSES = frozenset({
+    "github-token",
+    "aws-access-key-id",
+    "jwt-token",
+    "private-key",
+    "pkcs12-private-key",
+    "credential-store",
+})
+SECRET_ALLOWLIST_ENV = "PREFLIGHT_SECRET_ALLOWLIST"
 
 
 class RuntimeFailure(Exception):
@@ -247,7 +254,7 @@ class Aenv:
             )
         return out.stdout
 
-    def start(self, target, timeout=600):
+    def start(self, target, timeout=GUEST_SCRIPT_TIMEOUT):
         out = self.checked(
             ["start", "-d", "--timeout", "1800", target], timeout=timeout, what="aenv start"
         )
@@ -300,9 +307,25 @@ def resolve_target(aenv, target):
     )
 
 
+def parse_secret_hit(value):
+    """Parse `KV secret_hit <class> <sha256|-> <path>` emitted by the guest."""
+    parts = value.split(" ", 2)
+    if len(parts) != 3:
+        return None
+    klass, digest, path = parts[0].strip(), parts[1].strip().lower(), parts[2].strip()
+    if not klass or not digest or not path:
+        return None
+    if digest.startswith("sha256:"):
+        digest = digest[len("sha256:"):]
+    if digest != "-" and not SHA256_RE.fullmatch(digest):
+        return None
+    return {"class": klass, "sha256": digest, "path": path}
+
+
 def parse_guest_output(text):
     checks = {}
     kv = {}
+    secret_hits = []
     malformed = []
     ended = False
     for line in text.splitlines():
@@ -324,11 +347,229 @@ def parse_guest_output(text):
             checks.setdefault(item, []).append((status, detail))
         elif line.startswith("KV "):
             parts = line.split(" ", 2)
-            if len(parts) == 3:
-                kv[parts[1]] = parts[2].strip()
-            elif len(parts) == 2:
-                kv[parts[1]] = ""
-    return checks, kv, ended, malformed
+            if len(parts) < 2:
+                continue
+            name = parts[1]
+            value = parts[2].strip() if len(parts) == 3 else ""
+            if name == "secret_hit":
+                hit = parse_secret_hit(value)
+                if hit is None:
+                    malformed.append(line[:160])
+                else:
+                    secret_hits.append(hit)
+                continue
+            kv[name] = value
+    return checks, kv, ended, malformed, secret_hits
+
+
+def normalize_secret_path(path):
+    """Paths as the image gate reports them: no leading './' or '/'."""
+    value = path or ""
+    while value.startswith("./"):
+        value = value[2:]
+    return value.lstrip("/")
+
+
+def load_secret_allowlist(path):
+    """Parse the image gate's content-pinned allowlist.
+
+    Same format as gh-runner-images scripts/secret-scan-allowlist.txt: one
+    tab-separated line per fixture with rule, anchored path regex, sha256 and a
+    provenance note. Returns None when the file is absent; raises ValueError on
+    an entry without a rule, path and hash (a path-only pin is exactly the
+    fail-open shape this gate forbids).
+    """
+    if not path or not os.path.exists(path):
+        return None
+    pins = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for lineno, line in enumerate(handle, 1):
+                line = line.rstrip("\n")
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    raise ValueError(
+                        f"allowlist line {lineno} has no rule, path and sha256"
+                    )
+                rule, path_re, digest = (part.strip() for part in parts[:3])
+                note = parts[3].strip() if len(parts) > 3 else ""
+                if not rule:
+                    raise ValueError(f"allowlist line {lineno} has an empty rule")
+                plain = digest.lower()
+                if plain.startswith("sha256:"):
+                    plain = plain[len("sha256:"):]
+                if not SHA256_RE.fullmatch(plain):
+                    raise ValueError(
+                        f"allowlist line {lineno} must pin a full sha256, "
+                        f"found {digest!r}"
+                    )
+                try:
+                    regex = re.compile(path_re)
+                except re.error as exc:
+                    raise ValueError(
+                        f"allowlist line {lineno} has a bad path regex: {exc}"
+                    ) from exc
+                pins.append(
+                    {
+                        "rule": rule,
+                        "path": path_re,
+                        "regex": regex,
+                        "sha256": plain,
+                        "note": note,
+                        "line": lineno,
+                    }
+                )
+    except OSError as exc:
+        raise ValueError(f"cannot read allowlist {path}: {exc}") from exc
+    return pins
+
+
+def apply_secret_allowlist(hits, pins):
+    """Split structured hits into (suppressed, failures).
+
+    A hit is suppressed only when a pin has the same class/rule, a path regex
+    that fullmatches the normalized path and the exact sha256. An absent pin
+    list suppresses nothing, an unhashed file is never suppressed and an
+    unknown class never matches.
+    """
+    suppressed = []
+    failures = []
+    for hit in hits:
+        klass = hit["class"]
+        if klass not in SECRET_HIT_CLASSES:
+            failures.append({"hit": hit, "reason": "unknown secret class"})
+            continue
+        path = normalize_secret_path(hit["path"])
+        matches = [
+            pin
+            for pin in (pins or [])
+            if pin["rule"] == klass and pin["regex"].fullmatch(path)
+        ]
+        if not matches:
+            failures.append({"hit": hit, "reason": "no content pin for class and path"})
+            continue
+        digest = hit["sha256"]
+        if digest == "-" or not SHA256_RE.fullmatch(digest):
+            failures.append({"hit": hit, "reason": "file bytes were not hashed"})
+            continue
+        if any(pin["sha256"] == digest for pin in matches):
+            suppressed.append(hit)
+        else:
+            pinned = ",".join(sorted({pin["sha256"] for pin in matches}))
+            failures.append(
+                {
+                    "hit": hit,
+                    "reason": f"sha256 mismatch against pinned {pinned}",
+                }
+            )
+    return suppressed, failures
+
+
+def secret_scan_verdict(
+    kv, hits, pins, allowlist_path="", allowlist_error="", guest_status=""
+):
+    """Decide item 5; FAIL closed on anything the pins do not prove public."""
+    suppressed, failures = apply_secret_allowlist(hits, pins)
+    blockers = []
+    scan_failed = kv.get("secret_scan_failed", "")
+    if not scan_failed:
+        blockers.append("guest did not report the secret scan status")
+    elif scan_failed != "0":
+        blockers.append(f"secret scan did not complete ({scan_failed})")
+    overflow = kv.get("secret_hit_overflow", "")
+    if not overflow:
+        blockers.append("guest did not report the structured-hit overflow count")
+    elif not overflow.isdigit():
+        blockers.append(f"malformed structured-hit overflow count: {overflow}")
+    elif int(overflow) > 0:
+        blockers.append(f"{overflow} matched file(s) exceeded the hash cap")
+    total = kv.get("secret_hit_total", "")
+    if not total:
+        blockers.append("guest did not report the structured-hit total")
+    elif not total.isdigit():
+        blockers.append(f"malformed structured-hit total: {total}")
+    elif int(total) != len(hits):
+        blockers.append(f"structured hit list is incomplete ({len(hits)} of {total})")
+    if kv.get("history_paths", ""):
+        blockers.append(f"shell history present: {kv['history_paths']}")
+    # Every aggregate path must have a structured hit; otherwise a hit could be
+    # dropped from the list the pins are applied to and pass silently.
+    reported_paths = {hit["path"] for hit in hits}
+    aggregate_fields = (
+        "private_key_files",
+        "dotnet_pfx_paths",
+        "credential_store_paths",
+    )
+    if scan_failed == "0":
+        aggregate_fields += ("token_scan_paths", "journal_hit_paths")
+    for field in aggregate_fields:
+        for path in kv.get(field, "").split(","):
+            path = path.strip()
+            if path and path not in reported_paths:
+                blockers.append(f"{field} entry has no structured hit: {path}")
+    if allowlist_error:
+        blockers.append(f"secret allowlist invalid: {allowlist_error}")
+    elif pins is None and hits:
+        blockers.append(
+            f"secret allowlist absent: {allowlist_path or 'no path configured'}"
+        )
+    if guest_status in ("FAIL", "WARN") and not hits and not blockers:
+        blockers.append("guest reported a secret failure without structured hits")
+
+    if not allowlist_path:
+        state = "not-configured"
+    elif allowlist_error:
+        state = "invalid"
+    elif pins is None:
+        state = "absent"
+    else:
+        state = "loaded"
+    info = {
+        "path": allowlist_path,
+        "state": state,
+        "entries": len(pins) if pins is not None else 0,
+        "suppressed": [
+            {"class": hit["class"], "path": hit["path"], "sha256": hit["sha256"]}
+            for hit in suppressed
+        ],
+        "unsuppressed": [
+            {
+                "class": failure["hit"]["class"],
+                "path": failure["hit"]["path"],
+                "sha256": failure["hit"]["sha256"],
+                "reason": failure["reason"],
+            }
+            for failure in failures
+        ],
+    }
+
+    if not blockers and not failures:
+        evidence = "no credential stores, history, journald hits, private keys or token files"
+        if suppressed:
+            evidence += (
+                f"; {len(suppressed)} public fixture(s) accepted by content pins in "
+                f"{allowlist_path}"
+            )
+        else:
+            evidence += "; all scans completed"
+        if pins is None:
+            evidence += (
+                f"; secret allowlist absent ({allowlist_path or 'no path configured'}) "
+                "and no hits to suppress"
+            )
+        return "PASS", evidence, info
+    parts = blockers + [
+        f"{failure['hit']['class']} {failure['hit']['path']} "
+        f"{failure['hit']['sha256']} ({failure['reason']})"
+        for failure in failures
+    ]
+    shown = parts[:8]
+    evidence = "credential or private-key material present: " + "; ".join(shown)
+    if len(parts) > len(shown):
+        evidence += f"; +{len(parts) - len(shown)} more"
+    return "FAIL", evidence, info
 
 
 def guest_primary(checks, item):
@@ -1028,6 +1269,13 @@ def main(argv=None):
     parser.add_argument("--work-dir", default="", help="scratch directory (default: mktemp)")
     parser.add_argument("--keep-work", action="store_true", help="keep scratch directory")
     parser.add_argument("--memory-scan-timeout", type=int, default=3600)
+    parser.add_argument(
+        "--secret-allowlist",
+        default=os.environ.get(SECRET_ALLOWLIST_ENV, ""),
+        help="content-pinned allowlist shared with the image gate "
+        f"(rule, anchored path, sha256; default: ${{{SECRET_ALLOWLIST_ENV}}}). "
+        "A missing file is recorded and suppresses nothing",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1060,6 +1308,8 @@ def main(argv=None):
     stream = None
     scan = None
     checks, kv, sibling_data = {}, {}, []
+    secret_hits = []
+    secret_allowlist_info = {}
     clock_offset = None
 
     try:
@@ -1121,9 +1371,11 @@ def main(argv=None):
         guest_remote = f"/tmp/aenv-preflight-guest.{os.getpid()}.sh"
         aenv.upload(siblings[0], clone_script, guest_remote)
         guest = aenv.exec(
-            siblings[0], ["sudo", "-n", "sh", guest_remote], timeout=600
+            siblings[0], ["sudo", "-n", "sh", guest_remote], timeout=GUEST_SCRIPT_TIMEOUT
         )
-        checks, kv, guest_ended, malformed = parse_guest_output(guest.stdout)
+        checks, kv, guest_ended, malformed, secret_hits = parse_guest_output(
+            guest.stdout
+        )
         (work / "guest.out").write_text(guest.stdout)
         if not guest_ended:
             raise RuntimeFailure(
@@ -1148,16 +1400,32 @@ def main(argv=None):
         (work / "siblings.json").write_text(json.dumps(sibling_results, indent=2))
 
 
-        # Clock: host midpoint around one guest read.
-        before = time.time()
-        clock_out = aenv.exec(siblings[0], ["date", "+%s.%N"], timeout=60)
-        after = time.time()
-        if clock_out.returncode == 0:
+        # Clock: host midpoint around one guest read. A slow exec poisons this:
+        # `date` runs at the start of the exec, so a long round trip puts the
+        # midpoint seconds after the sample and reads as clock skew (seen: a
+        # -5.686 s "offset" on a clone whose real skew was -0.064 s). Take up
+        # to 6 samples and keep the one with the smallest round trip, which is
+        # the only measurement whose midpoint assumption holds.
+        clock_offset = None
+        clock_rtt = None
+        for _clock_try in range(6):
+            before = time.time()
+            clock_out = aenv.exec(siblings[0], ["date", "+%s.%N"], timeout=60)
+            after = time.time()
+            if clock_out.returncode != 0:
+                break
             try:
                 guest_epoch = float(clock_out.stdout.strip().splitlines()[-1])
-                clock_offset = guest_epoch - (before + after) / 2.0
             except (ValueError, IndexError):
-                clock_offset = None
+                break
+            rtt = after - before
+            candidate = guest_epoch - (before + after) / 2.0
+            if clock_rtt is None or rtt < clock_rtt:
+                clock_rtt = rtt
+                clock_offset = candidate
+            if rtt < 2.0:
+                break
+            time.sleep(2)
 
         # Optional canary. It needs an extra snapshot, so it is opt-in.
         canary_result = None
@@ -1282,20 +1550,34 @@ def main(argv=None):
         else:
             set_item(doc, 4, "FAIL", detail or "runner state check failed")
 
-        # 5: secret material in the image. WARN and unresolved scans are FAIL.
+        # 5: secret material in the image. A hit is suppressed only when the
+        # image gate's content-pinned allowlist proves the same class, path and
+        # sha256; every other hit and any incomplete scan is FAIL.
         status5, detail5 = guest_primary(checks, 5)
-        offending = {field: kv.get(field, "") for field in SECRET_FIELDS if kv.get(field, "")}
+        pins = None
+        allowlist_error = ""
+        if args.secret_allowlist:
+            try:
+                pins = load_secret_allowlist(args.secret_allowlist)
+            except ValueError as exc:
+                allowlist_error = str(exc)
         if not sibling_ok:
             set_infra_fail(doc, 5, sibling_detail)
         elif status5 is None:
             set_infra_fail(doc, 5, "guest secret scan did not report a verdict")
-        elif offending:
-            detail = "; ".join(f"{name}={value}" for name, value in offending.items())
-            set_item(doc, 5, "FAIL", f"credential or private-key material present: {detail}")
-        elif status5 in ("FAIL", "WARN"):
-            set_item(doc, 5, "FAIL", detail5 or "guest secret scan failed")
         else:
-            set_item(doc, 5, "PASS", "no credential stores, history, journald hits, private keys or token files")
+            verdict5, evidence5, secret_allowlist_info = secret_scan_verdict(
+                kv,
+                secret_hits,
+                pins,
+                args.secret_allowlist,
+                allowlist_error,
+                status5,
+            )
+            secret_allowlist_info["sha256"] = (
+                file_sha256(args.secret_allowlist) if pins is not None else ""
+            )
+            set_item(doc, 5, verdict5, evidence5 or detail5 or "guest secret scan failed")
 
         for item in (6, 7, 10, 12, 13, 14, 15, 17, 18):
             status, detail = guest_primary(checks, item)
@@ -1433,9 +1715,17 @@ def main(argv=None):
         if clock_offset is None:
             set_item(doc, 22, "FAIL", "could not read the guest clock")
         elif abs(clock_offset) <= 1.0:
-            set_item(doc, 22, "PASS", f"offset {clock_offset:+.3f} s vs host midpoint")
+            set_item(
+                doc, 22, "PASS",
+                f"offset {clock_offset:+.3f} s vs host midpoint "
+                f"(best exec RTT {clock_rtt:.3f} s)",
+            )
         else:
-            set_item(doc, 22, "FAIL", f"offset {clock_offset:+.3f} s exceeds 1 s")
+            set_item(
+                doc, 22, "FAIL",
+                f"offset {clock_offset:+.3f} s exceeds 1 s "
+                f"(best exec RTT {clock_rtt:.3f} s)",
+            )
 
         # 23: latency.
         if args.measure_latency <= 0:
@@ -1495,6 +1785,7 @@ def main(argv=None):
             "eth0Ipv4": kv.get("eth0_ipv4", ""),
             "clocksource": kv.get("clocksource", ""),
             "clockOffsetSeconds": round(clock_offset, 3) if clock_offset is not None else None,
+            "clockExecRttSeconds": round(clock_rtt, 3) if clock_rtt is not None else None,
             "rootfsVersions": versions,
             "bakeBuiltAt": versions.get("built_at", ""),
             "longLivedDaemons": kv.get("long_lived_daemons", ""),
@@ -1511,6 +1802,11 @@ def main(argv=None):
                     "coverageComplete": scan.get("coverage_complete"),
                     "readErrors": scan.get("read_errors"),
                     "shortReads": scan.get("short_reads"),
+                    # SHA-256 of each unallowlisted matched value, never the
+                    # value: the pin a reviewer adds to PINNED_ALLOWLIST.
+                    "unallowlistedValueSha256": scan.get(
+                        "unallowlisted_value_sha256"
+                    ),
                     "verdict": detail,
                 }
                 if scan
@@ -1540,6 +1836,7 @@ def main(argv=None):
             "cloneResealConfig": reseal_config,
             "cloneResealConfigSource": reseal_config_source,
             "cloneResealAttestation": attestation_detail,
+            "secretAllowlist": secret_allowlist_info,
             "waivers": {},
         }
         if waivers:

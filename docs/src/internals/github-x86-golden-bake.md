@@ -179,7 +179,7 @@ survives. (`aenv start` is what activates a candidate for validation.)
 | 2 | no SSH host keys at capture; ssh and ssh.socket disabled/masked | FAIL |
 | 3 | no /var/lib/systemd/random-seed at all | FAIL |
 | 4 | no runner registration state; runner binary unconfigured | FAIL |
-| 5 | no credential stores, history, journal hits, private keys, PFX; binary-safe, timeout/error fails | FAIL |
+| 5 | no credential stores, history, journal hits, private keys, PFX; public fixtures suppressed only by the image gate's content pins; binary-safe, timeout/error fails | FAIL |
 | 6 | generic hostname; no persistent-net/DHCP/netplan residue | FAIL |
 | 7 | `/tmp`, apt cache, swap leftovers | WARN |
 | 8 | kernel has ACPI + VMGenID | FAIL for preloop3+ (or `--require-vmgenid`); WARN for older kernels |
@@ -208,6 +208,15 @@ capture, so an inactive/masked daemon fails the bake. Item 11's raw FAIL is a
 policy WARN until the virtio-rng decision. Items 8/9 FAIL only for preloop3+
 kernels or with
 `--require-vmgenid`; older kernels get the recorded legacy WARN.
+
+Item 5 shares `scripts/secret-scan-allowlist.txt` with the image secret gate
+(`preloopdev/gh-runner-images`). The guest emits each token/private-key hit as
+class, sha256 and path; a hit is suppressed only when the pin names the same
+class, a path regex that full-matches it and the exact sha256. A fixture whose
+bytes change therefore fails both gates, and the file is the single source of
+truth for what counts as public. Supply it with `--secret-allowlist` or
+`PREFLIGHT_SECRET_ALLOWLIST`; an absent file suppresses nothing and is recorded
+in `measured.secretAllowlist`.
 
 Notes on the conditional items:
 
@@ -265,15 +274,23 @@ Notes on the conditional items:
   failing measured reseal is non-waivable. Item 20 stays FAIL rather than
   taking its conditional WARN.
 - **16 (memory scan).** The scanner builds its patterns from fragments, never
-  copies a match into a scanner buffer, excludes its own PFNs, and allowlists
-  only static SHA-256 hashes of exact known false positives (libunistring
-  fixtures and Go runtime rodata, pinned in source and never nominated by the
-  guest). There is no prefix or substring allowlist.
-  Every non-allowlisted hit, and any of `gh[pous]_`, `github_pat`, `AKIA`,
-  private-key, JWT, docker-auth or public-key shape, is FAIL. Coverage is
-  computed from every direct-map PT_LOAD and MemTotal; a short read, read
+  copies a match into a scanner buffer, and excludes its own PFNs. Two
+  acceptance mechanisms exist and neither is a prefix or substring allowlist:
+  static SHA-256 hashes of exact known false positives (libunistring fixtures
+  and Go runtime rodata, pinned in source and never nominated by the guest),
+  and fixture provenance — JWT, AKIA and ssh-public-key values that also
+  appear in the version-pinned upstream fixture trees (`FIXTURE_ROOTS`) are
+  fixture text, not credentials. Private-key and header tokens (PEM, `ghp_`)
+  never get fixture provenance.
+  Every other non-allowlisted hit, and any of `gh[pous]_`, `github_pat`,
+  `AKIA`, private-key, JWT, docker-auth or public-key shape, is FAIL. Coverage
+  is computed from every direct-map PT_LOAD and MemTotal; a short read, read
   error, or coverage below 100% is an infrastructure FAIL. Non-direct-map
-  segments alias the same physical pages and are excluded by design.
+  segments alias the same physical pages and are excluded by design. The bake
+  keeps the memory layer clean rather than broadening this list: the settle
+  restarts containerd/docker after the alpine preload (a fresh dockerd holds
+  no registry bearer-token cache) and zeroes free RAM, since freed pages are
+  captured verbatim.
 
 ### Documented non-gating exceptions
 
@@ -377,10 +394,15 @@ here when it lands.)
   at least one image is present, and `docker ps -a` is empty. The settle is
   part of `validate_clone BASE finalize`, which runs before
   `capture_candidate`; a docker failure aborts before a candidate snapshot
-  exists. The captured
-  memory layer therefore includes a running dockerd; the engine ID in
-  `/var/lib/docker/engine-id` is shared by every clone and is documented, not
-  fixed.
+  exists. After the alpine preload the settle restarts containerd and docker:
+  the preload leaves registry bearer tokens in dockerd's live heap, and a
+  resumed clone exposes them through `/proc/kcore`. A fresh daemon holds no
+  auth cache, and the pulled image plus engine-id persist in
+  `/var/lib/docker`, so the ~1.2 s fork benefit survives. Free RAM is then
+  zeroed (~90% of MemAvailable) so freed heap pages are not captured verbatim.
+  The captured memory layer therefore includes a running dockerd with an empty
+  token cache; the engine ID in `/var/lib/docker/engine-id` is shared by every
+  clone and is documented, not fixed.
 - **SSH is unmasked, stopped and disabled, never masked.** `ssh.service`,
   `ssh.socket`, `sshd.service` and `sshd-keygen.service` (where the series has
   them) are added to the `unmask`/`disable`/`stop` lists. A clone can therefore

@@ -160,26 +160,105 @@ _hist="$(find /root /home/runner /home/ubuntu /srv -maxdepth 2 \
     -size +0 2>/dev/null | flat || true)"
 kv history_paths "$_hist"
 
-_journal=""
+# Structured hits. Every file matched below is emitted once per matched class
+# as `KV secret_hit <class> <sha256|-> <path>`. run_preflight.py suppresses a
+# hit only when the image gate's content-pinned allowlist
+# (scripts/secret-scan-allowlist.txt in gh-runner-images) names the same class,
+# an anchored path and that exact sha256. Only matched files are hashed, and the
+# emission is capped so a pathological image cannot make item 5 an unbounded
+# hash walk; the overflow count fails closed on the host.
+_hit_cap=512
+_hits=0
+_overflow=0
 _scan_failed=0
+_hit_dir="$(mktemp -d /tmp/aenv-secret-hits.XXXXXX 2>/dev/null || true)"
+_cleanup_hits() { [ -n "${_hit_dir:-}" ] && rm -rf "$_hit_dir"; }
+trap _cleanup_hits EXIT
+[ -n "$_hit_dir" ] || _scan_failed=1
+_sha_of() { sha256sum "$1" 2>/dev/null | awk 'NR == 1 { print $1 }'; }
+_hit() { # class sha256 path
+    if [ "$_hits" -ge "$_hit_cap" ]; then
+        _overflow=$((_overflow + 1))
+        return 0
+    fi
+    kv secret_hit "$1 $2 $3"
+    _hits=$((_hits + 1))
+}
+_hit_path() { # class path; fixed-class file hit, hashed on demand
+    if [ "$_hits" -ge "$_hit_cap" ]; then
+        _overflow=$((_overflow + 1))
+        return 0
+    fi
+    _hp="$(_sha_of "$2")"
+    [ -n "$_hp" ] || _hp="-"
+    _hit "$1" "$_hp" "$2"
+}
+_hit_file_classes() { # path; token and private-key classes found by the scans
+    if [ "$_hits" -ge "$_hit_cap" ]; then
+        _overflow=$((_overflow + 1))
+        return 0
+    fi
+    _hc="$1"
+    _hs="$(_sha_of "$_hc")"
+    [ -n "$_hs" ] || _hs="-"
+    if grep -qaE -- 'ghp_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}' "$_hc" 2>/dev/null; then
+        _hit github-token "$_hs" "$_hc"
+    fi
+    if grep -qaE -- 'AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}' "$_hc" 2>/dev/null; then
+        _hit aws-access-key-id "$_hs" "$_hc"
+    fi
+    if grep -qaE -- 'eyJ[A-Za-z0-9_-]{20,}\.' "$_hc" 2>/dev/null; then
+        _hit jwt-token "$_hs" "$_hc"
+    fi
+    if grep -qaE -- '-----BEGIN (OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----' "$_hc" 2>/dev/null; then
+        _hit private-key "$_hs" "$_hc"
+    fi
+    if grep -qaE -- '"auths"[[:space:]]*:[[:space:]]*\{' "$_hc" 2>/dev/null; then
+        _hit credential-store "$_hs" "$_hc"
+    fi
+}
+
+_journal=""
 _journal_pat='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'
 if [ ! -d /var/log/journal ]; then
     _scan_failed=1
     _journal="missing:/var/log/journal"
+elif [ -z "$_hit_dir" ]; then
+    _scan_failed=1
+    _journal="missing:hit-workdir"
 elif ! have timeout || ! have nice; then
     _scan_failed=1
     _journal="missing:timeout-or-nice"
 else
-    _journal_raw="$(timeout 30 nice -n 19 grep -rlaE "$_journal_pat" /var/log/journal 2>/dev/null)"
+    timeout 30 nice -n 19 grep -rlIE "$_journal_pat" /var/log/journal >"$_hit_dir/journal" 2>/dev/null
     _jrc=$?
     case "$_jrc" in
-        0) _journal="$(printf '%s\n' "$_journal_raw" | head -3 | flat)" ;;
+        0) _journal="$(head -3 "$_hit_dir/journal" | flat)" ;;
         1) _journal="" ;;
         124) _scan_failed=1; _journal="timeout" ;;
         *) _scan_failed=1; _journal="error:$_jrc" ;;
     esac
 fi
 kv journal_hit_paths "$_journal"
+if [ -n "$_hit_dir" ] && [ -s "$_hit_dir/journal" ]; then
+    while IFS= read -r _f; do
+        _hit_file_classes "$_f"
+    done <"$_hit_dir/journal"
+fi
+
+# A credential store that is a regular file can be pinned by content; a
+# directory (/root/.aws, /root/.gnupg, /var/lib/cloud) cannot, so it carries "-"
+# and is never suppressible.
+_ifs=$IFS; IFS=,
+for _f in $_cred; do
+    [ -n "$_f" ] || continue
+    if [ -f "$_f" ]; then
+        _hit_path credential-store "$_f"
+    else
+        _hit credential-store - "$_f"
+    fi
+done
+IFS=$_ifs
 
 # Private key material in the places an image bake can leak it. The scan stops
 # at those roots; /usr is excluded on purpose because libgnutls/libunistring
@@ -200,11 +279,25 @@ done
 _pk="$(printf '%s' "$_pk" | tr ',' '\n' | sed '/^$/d' | sort -u | flat)"
 _pfx="$(find /root/.dotnet /home/runner/.dotnet /home/ubuntu/.dotnet -type f -name '*.pfx' 2>/dev/null | head -8 | flat || true)"
 kv private_key_files "${_pk%,}"
+_ifs=$IFS; IFS=,
+for _f in $_pk; do
+    [ -n "$_f" ] || continue
+    _hit_path private-key "$_f"
+done
+IFS=$_ifs
 kv dotnet_pfx_paths "$_pfx"
 _pfx_sha=""
+_ifs=$IFS; IFS=,
 for _f in $_pfx; do
-    _pfx_sha="$_pfx_sha,$(sha256sum "$_f" 2>/dev/null | awk '{print $1}')"
+    _s="$(_sha_of "$_f")"
+    _pfx_sha="$_pfx_sha,$_s"
+    if [ -n "$_s" ]; then
+        _hit pkcs12-private-key "$_s" "$_f"
+    else
+        _hit pkcs12-private-key - "$_f"
+    fi
 done
+IFS=$_ifs
 kv dotnet_pfx_sha256 "${_pfx_sha#,}"
 kv snakeoil_cert_fingerprint "$(openssl x509 -in /etc/ssl/certs/ssl-cert-snakeoil.pem -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//' || true)"
 
@@ -217,40 +310,54 @@ done
 if [ -z "$_roots" ]; then
     _scan_failed=1
     _scan="no-scan-roots"
+elif [ -z "$_hit_dir" ]; then
+    _scan_failed=1
+    _scan="missing:hit-workdir"
 elif ! have timeout || ! have nice; then
     _scan_failed=1
     _scan="missing:timeout-or-nice"
 elif have ionice; then
-    _scan_raw="$(timeout 600 nice -n 19 ionice -c 3 grep -rlaE --exclude-dir=hostedtoolcache --exclude-dir=node_modules --exclude-dir=objects --exclude-dir=site-packages --exclude-dir=dist-packages --exclude-dir=.local --exclude-dir=.cache \
+    # shellcheck disable=SC2086 # the root list is intentionally word-split
+    timeout 1800 nice -n 19 ionice -c 3 grep -rlIE --exclude-dir=hostedtoolcache --exclude-dir=node_modules --exclude-dir=objects --exclude-dir=site-packages --exclude-dir=dist-packages --exclude-dir=.local --exclude-dir=.cache \
         --exclude-dir=overlay2 --exclude-dir=containerd --exclude-dir=volumes --exclude-dir=apt --exclude-dir=dpkg --exclude-dir=snapd \
         --exclude-dir=examples --exclude-dir=aws-cli --exclude-dir=gems --exclude-dir=doc --exclude-dir=docs \
         --exclude='*.rst' --exclude='*.md' --exclude='README*' "$_pat" \
-        $_roots 2>/dev/null)"
+        $_roots >"$_hit_dir/token" 2>/dev/null
     _src=$?
     case "$_src" in
-        0) _scan="$(printf '%s\n' "$_scan_raw" | head -8 | flat)" ;;
+        0) _scan="$(head -8 "$_hit_dir/token" | flat)" ;;
         1) _scan="" ;;
         124) _scan_failed=1; _scan="timeout" ;;
         *) _scan_failed=1; _scan="error:$_src" ;;
     esac
 else
-    _scan_raw="$(timeout 600 nice -n 19 grep -rlaE --exclude-dir=hostedtoolcache --exclude-dir=node_modules --exclude-dir=objects --exclude-dir=site-packages --exclude-dir=dist-packages --exclude-dir=.local --exclude-dir=.cache \
+    # shellcheck disable=SC2086 # the root list is intentionally word-split
+    timeout 1800 nice -n 19 grep -rlIE --exclude-dir=hostedtoolcache --exclude-dir=node_modules --exclude-dir=objects --exclude-dir=site-packages --exclude-dir=dist-packages --exclude-dir=.local --exclude-dir=.cache \
         --exclude-dir=overlay2 --exclude-dir=containerd --exclude-dir=volumes --exclude-dir=apt --exclude-dir=dpkg --exclude-dir=snapd \
         --exclude-dir=examples --exclude-dir=aws-cli --exclude-dir=gems --exclude-dir=doc --exclude-dir=docs \
         --exclude='*.rst' --exclude='*.md' --exclude='README*' "$_pat" \
-        $_roots 2>/dev/null)"
+        $_roots >"$_hit_dir/token" 2>/dev/null
     _src=$?
     case "$_src" in
-        0) _scan="$(printf '%s\n' "$_scan_raw" | head -8 | flat)" ;;
+        0) _scan="$(head -8 "$_hit_dir/token" | flat)" ;;
         1) _scan="" ;;
         124) _scan_failed=1; _scan="timeout" ;;
         *) _scan_failed=1; _scan="error:$_src" ;;
     esac
 fi
 kv token_scan_paths "$_scan"
+if [ -n "$_hit_dir" ] && [ -s "$_hit_dir/token" ]; then
+    while IFS= read -r _f; do
+        _hit_file_classes "$_f"
+    done <"$_hit_dir/token"
+fi
+kv secret_hit_total "$_hits"
+kv secret_hit_overflow "$_overflow"
+kv secret_scan_failed "$_scan_failed"
+_cleanup_hits
 
-if [ "$_scan_failed" -ne 0 ] || [ -n "$_pk" ] || [ -n "$_pfx" ] || [ -n "$_cred" ] || [ -n "$_hist" ] || [ -n "$_journal" ] || [ -n "$_scan" ]; then
-    emit 5 FAIL "credential or private-key material present or secret scan did not complete (failed=$_scan_failed keys=$(printf '%s' "$_pk" | flat), pfx=$(printf '%s' "$_pfx" | flat), stores=$(printf '%s' "$_cred" | flat), history=$(printf '%s' "$_hist" | flat), journal=$(printf '%s' "$_journal" | flat), tokens=$(printf '%s' "$_scan" | flat))"
+if [ "$_scan_failed" -ne 0 ] || [ "$_overflow" -ne 0 ] || [ -n "$_pk" ] || [ -n "$_pfx" ] || [ -n "$_cred" ] || [ -n "$_hist" ] || [ -n "$_journal" ] || [ -n "$_scan" ]; then
+    emit 5 FAIL "credential or private-key material present or secret scan did not complete (failed=$_scan_failed hits=$_hits overflow=$_overflow keys=$(printf '%s' "$_pk" | flat), pfx=$(printf '%s' "$_pfx" | flat), stores=$(printf '%s' "$_cred" | flat), history=$(printf '%s' "$_hist" | flat), journal=$(printf '%s' "$_journal" | flat), tokens=$(printf '%s' "$_scan" | flat))"
 else
     emit 5 PASS "no credential stores, history, journald hits, private keys or token files; all scans completed"
 fi

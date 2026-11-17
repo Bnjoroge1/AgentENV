@@ -70,6 +70,7 @@ fn builder_namespace_preserves_oss_bucket_and_prefix() {
             addressing_style: None,
             cache_max_size_gb: None,
             fallback: None,
+            write_attempt_timeout_secs: None,
         });
         let builder = builder_snapshot_config(&config);
         assert_eq!(

@@ -1007,6 +1007,7 @@ mod tests {
             addressing_style: None,
             cache_max_size_gb: None,
             fallback: None,
+            write_attempt_timeout_secs: None,
         });
 
         assert_eq!(

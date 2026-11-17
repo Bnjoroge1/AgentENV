@@ -32,6 +32,9 @@ impl OssRepository {
         snapshot_image_storage: SnapshotImageStoragePolicy,
         publish_compression: &SnapshotPublishCompressionConfig,
     ) -> Result<Self> {
+        let write_attempt_timeout = config
+            .write_attempt_timeout_secs
+            .map(std::time::Duration::from_secs);
         let config = NormalizedOssConfig::new(config, snapshot_image_storage)?;
         let client = Arc::new(OssClient::new_with_fallback(
             config.bucket().to_string(),
@@ -40,6 +43,7 @@ impl OssRepository {
             config.prefix().to_string(),
             config.credential_source(),
             config.addressing_style(),
+            write_attempt_timeout,
             config.fallback(),
         )?);
         Ok(Self::new(
@@ -291,6 +295,7 @@ mod tests {
             "region".to_string(),
             "prefix".to_string(),
             CredentialSource::Anonymous,
+            None,
             None,
         )
         .expect("oss client");

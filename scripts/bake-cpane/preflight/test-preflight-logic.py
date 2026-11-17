@@ -256,7 +256,7 @@ check(
     bool(real_lines) and all(" PASS " in line for line in real_lines),
     real_lines,
 )
-real_checks, real_kv, real_ended, real_malformed = rp.parse_guest_output(
+real_checks, real_kv, real_ended, real_malformed, _real_hits = rp.parse_guest_output(
     real_item2.stdout + "PREFLIGHT_END\n"
 )
 real_status, real_detail = rp.guest_primary(real_checks, 2)
@@ -333,6 +333,48 @@ with tempfile.TemporaryDirectory() as td:
     check("truncated kcore is incomplete", not bad["coverage_complete"], bad)
     check("truncated kcore reports short coverage", bad["bytes_scanned"] < bad["expected_bytes"], bad)
 
+def make_kcore_payload(path, declared, payload):
+    ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    phoff = 64
+    header = ident + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, phoff, 0, 0, 64, 56, 1, 0, 0, 0)
+    phdr = struct.pack(
+        "<IIQQQQQQ", 1, 4, 0x1000, 0xFFFF888000000000, 0, declared, declared, 0
+    )
+    with open(path, "wb") as fh:
+        fh.write(header + phdr + b"\x00" * (0x1000 - len(header) - len(phdr)))
+        pad = max(0, (declared - len(payload)) // 2)
+        fh.write(b"\x00" * pad + payload + b"\x00" * (declared - pad - len(payload)))
+
+
+FIXTURE_JWT = (b"eyJ" + b"a" * 20 + b"." + b"b" * 20 + b"." + b"c" * 20)
+FIXTURE_SSH = b"ssh-ed25519 AAAA" + b"B" * 60 + b" example@doc"
+FOREIGN_SSH = b"ssh-ed25519 AAAA" + b"C" * 60 + b" real@host"
+with tempfile.TemporaryDirectory() as td:
+    fixture_dir = Path(td) / "fixture"
+    fixture_dir.mkdir()
+    (fixture_dir / "doc.py").write_bytes(FIXTURE_SSH + b"\n" + FIXTURE_JWT + b"\n")
+    saved_roots = memory_scan.FIXTURE_ROOTS
+    memory_scan.FIXTURE_ROOTS = (str(fixture_dir),)
+    try:
+        k = os.path.join(td, "fixture.kcore")
+        make_kcore_payload(k, 1 << 20, FIXTURE_SSH + b"\n" + FIXTURE_JWT)
+        res = memory_scan.scan(k, total_override=1 << 20)
+        check("fixture ssh public key in RAM is provenanced, not counted",
+              res["counts"]["ssh_public_key"] == 0
+              and res["allowlisted_counts"]["ssh_public_key"] == 1, res["counts"])
+        check("fixture JWT in RAM is provenanced, not counted",
+              res["counts"]["jwt"] == 0 and res["allowlisted_counts"]["jwt"] == 1,
+              res["counts"])
+        k2 = os.path.join(td, "foreign.kcore")
+        make_kcore_payload(k2, 1 << 20, FOREIGN_SSH)
+        res2 = memory_scan.scan(k2, total_override=1 << 20)
+        check("a non-fixture ssh public key still counts",
+              res2["counts"]["ssh_public_key"] == 1
+              and res2["allowlisted_counts"]["ssh_public_key"] == 0, res2["counts"])
+    finally:
+        memory_scan.FIXTURE_ROOTS = saved_roots
+
+
 # ---- memory verdict fail-closed ------------------------------------------
 clean = {"coverage_complete": True, "expected_bytes": 10, "bytes_scanned": 10,
          "mem_total_bytes": 10, "coverage_ratio": 1.0, "read_errors": 0,
@@ -345,6 +387,128 @@ check("one AKIA FAILs", rp.memory_verdict(one_aws)[0] == "FAIL")
 partial = dict(clean, coverage_complete=False, bytes_scanned=5)
 check("partial coverage FAILs as infrastructure", rp.memory_verdict(partial)[0] == "FAIL" and rp.memory_verdict(partial)[3])
 check("missing scan FAILs", rp.memory_verdict(None)[0] == "FAIL")
+
+# ---- item 5 content-pinned secret allowlist ------------------------------
+# The fixture is a byte-for-byte copy of gh-runner-images PR #2
+# scripts/secret-scan-allowlist.txt, so these checks exercise the real format
+# the image gate and the guest now share.
+SECRET_ALLOWLIST_FIXTURE = HERE / "testdata" / "secret-scan-allowlist.txt"
+reference_pins = rp.load_secret_allowlist(str(SECRET_ALLOWLIST_FIXTURE))
+check("the image gate allowlist parses with the real parser",
+      reference_pins is not None and len(reference_pins) == 30,
+      len(reference_pins or []))
+check("no reference entry is path-only",
+      all(pin["sha256"] and pin["path"] and pin["rule"] for pin in (reference_pins or [])))
+
+
+def secret_kv(total, overflow="0", failed="0", history=""):
+    return {
+        "secret_scan_failed": failed,
+        "secret_hit_total": str(total),
+        "secret_hit_overflow": str(overflow),
+        "history_paths": history,
+    }
+
+
+aws_hit = {
+    "class": "aws-access-key-id",
+    "path": "/root/.local/share/pipx/venvs/ansible-core/lib/python3.12/"
+            "site-packages/ansible_collections/community/aws/plugins/modules/"
+            "sts_session_token.py",
+    "sha256": "3458c1a42dfde7200a8741178aad6a82ebab6e51a179e5b0306db5fb310d3dba",
+}
+status, evidence, info = rp.secret_scan_verdict(
+    secret_kv(1), [aws_hit], reference_pins, str(SECRET_ALLOWLIST_FIXTURE), "", "FAIL"
+)
+check("exact class/path/sha256 match suppresses a public fixture",
+      status == "PASS" and len(info["suppressed"]) == 1 and not info["unsuppressed"],
+      (status, evidence, info))
+
+changed = dict(aws_hit, sha256="0" * 64)
+status, evidence, info = rp.secret_scan_verdict(
+    secret_kv(1), [changed], reference_pins, str(SECRET_ALLOWLIST_FIXTURE), "", "FAIL"
+)
+check("a changed sha256 is not suppressed",
+      status == "FAIL" and "sha256 mismatch" in evidence and changed["sha256"] in evidence,
+      evidence)
+
+wrong_class = dict(aws_hit, **{"class": "jwt-token"})
+status, evidence, info = rp.secret_scan_verdict(
+    secret_kv(1), [wrong_class], reference_pins, str(SECRET_ALLOWLIST_FIXTURE), "", "FAIL"
+)
+check("a class mismatch is not suppressed",
+      status == "FAIL" and "no content pin" in evidence, evidence)
+
+unknown_class = dict(aws_hit, **{"class": "token-ish"})
+status, evidence, info = rp.secret_scan_verdict(
+    secret_kv(1), [unknown_class], reference_pins, str(SECRET_ALLOWLIST_FIXTURE), "", "FAIL"
+)
+check("an unknown hit class fails closed",
+      status == "FAIL" and "unknown secret class" in evidence, evidence)
+
+with tempfile.TemporaryDirectory() as td:
+    path_only = Path(td) / "path-only.txt"
+    path_only.write_text("jwt-token\t^root/x\\.py$\n")
+    try:
+        rp.load_secret_allowlist(str(path_only))
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("a path-only allowlist entry is rejected", rejected)
+    status, evidence, info = rp.secret_scan_verdict(
+        secret_kv(0), [], None, str(path_only),
+        "allowlist line 1 has no rule, path and sha256", "PASS",
+    )
+    check("an invalid allowlist fails closed even without hits",
+          status == "FAIL" and info["state"] == "invalid", (status, evidence, info))
+
+    missing = str(Path(td) / "absent.txt")
+    status, evidence, info = rp.secret_scan_verdict(
+        secret_kv(1), [aws_hit], None, missing, "", "FAIL"
+    )
+    check("a missing allowlist leaves hits unsuppressed and fails",
+          status == "FAIL" and "secret allowlist absent" in evidence
+          and info["state"] == "absent",
+          (status, evidence, info))
+    status, evidence, info = rp.secret_scan_verdict(
+        secret_kv(0), [], None, missing, "", "PASS"
+    )
+    check("a missing allowlist with no hits passes and is recorded",
+          status == "PASS" and info["state"] == "absent" and info["entries"] == 0,
+          (status, evidence, info))
+
+status, evidence, info = rp.secret_scan_verdict(
+    secret_kv(1, overflow="1"), [aws_hit], reference_pins,
+    str(SECRET_ALLOWLIST_FIXTURE), "", "FAIL",
+)
+check("an exhausted hash budget fails closed",
+      status == "FAIL" and "hash cap" in evidence, evidence)
+
+status, evidence, info = rp.secret_scan_verdict(
+    dict(secret_kv(1), token_scan_paths=aws_hit["path"]), [aws_hit],
+    reference_pins, str(SECRET_ALLOWLIST_FIXTURE), "", "FAIL",
+)
+check("an aggregate path covered by a pinned hit PASSes", status == "PASS", evidence)
+
+status, evidence, info = rp.secret_scan_verdict(
+    dict(secret_kv(1), token_scan_paths="/root/not-emitted.py"), [aws_hit],
+    reference_pins, str(SECRET_ALLOWLIST_FIXTURE), "", "FAIL",
+)
+check("an aggregate path with no structured hit fails closed",
+      status == "FAIL" and "has no structured hit" in evidence, evidence)
+
+# Guest hit lines keep the path intact (it may contain spaces) and reject a
+# malformed hash instead of guessing.
+host_key = "/etc/ssh/ssh_host_ed25519_key"
+real_checks, real_kv, real_ended, real_malformed, real_hits = rp.parse_guest_output(
+    f"KV secret_hit private-key {'a' * 64} {host_key} with space\n"
+    "KV secret_hit private-key not-a-hash /x\nPREFLIGHT_END\n"
+)
+check("structured guest hits parse class, sha256 and path",
+      len(real_hits) == 1 and real_hits[0]["class"] == "private-key"
+      and real_hits[0]["path"] == host_key + " with space", real_hits)
+check("a malformed structured hit is rejected",
+      len(real_malformed) == 1, real_malformed)
 
 # ---- waivers --------------------------------------------------------------
 for item in (1, 2, 3, 4, 5, 16, 19, 20):

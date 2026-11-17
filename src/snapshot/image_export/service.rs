@@ -80,6 +80,9 @@ impl SnapshotImageService {
                     } else {
                         SnapshotImageStoragePolicy::ObjectStorage
                     };
+                    let write_attempt_timeout = oss_config
+                        .write_attempt_timeout_secs
+                        .map(std::time::Duration::from_secs);
                     let config = oss::NormalizedOssConfig::new(oss_config, policy)?;
                     let client = Arc::new(oss::OssClient::new_with_fallback(
                         config.bucket().to_string(),
@@ -88,6 +91,7 @@ impl SnapshotImageService {
                         config.prefix().to_string(),
                         config.credential_source(),
                         config.addressing_style(),
+                        write_attempt_timeout,
                         config.fallback(),
                     )?);
                     let repository = Arc::new(oss::OssRepository::new(

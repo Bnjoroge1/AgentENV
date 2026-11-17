@@ -79,7 +79,8 @@
         "crngEvidence": {"type": "string"},
         "latency": {"type": ["object", "null"]},
         "canary": {"type": ["object", "null"]},
-        "cloneResealConfig": {"type": "string"}
+        "cloneResealConfig": {"type": "string"},
+        "secretAllowlist": {"type": "object"}
       },
       "additionalProperties": true
     },

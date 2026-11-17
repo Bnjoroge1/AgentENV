@@ -684,6 +684,12 @@ pub struct OssBackendConfig {
     /// backend behaves exactly as before.
     #[serde(alias = "fallback_endpoint")]
     pub fallback: Option<OssFallbackConfig>,
+    /// Per-attempt deadline for one object-store write attempt.
+    ///
+    /// The default (4 s) is right for fast links; raise it on links where a
+    /// multipart part legitimately takes longer, or large layer uploads fail
+    /// with `write part timeout` while the upload is still making progress.
+    pub write_attempt_timeout_secs: Option<u64>,
 }
 
 /// Read-only mirror for the OSS repository backend.

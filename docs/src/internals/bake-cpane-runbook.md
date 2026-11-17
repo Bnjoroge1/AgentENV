@@ -66,21 +66,29 @@ Everything lives under the operator's home directory on cpane, outside `/tmp`:
 | `~/aenv-bake/bake-cpane/prune-orphan-layers.sh`, `prune_orphan_layers.py` | managed-layer orphan report (dry-run); no automatic GC; `--apply` refuses a live bake and belongs outside a bake window |
 | `~/aenv-bake/runner-0.34.4/preloop-runner` | released runner bundle |
 | `~/bake-series.sh` | deployed `scripts/bake-cpane/bake-series.sh` |
+| `~/bake-as-root.sh` | deployed `scripts/bake-cpane/bake-as-root.sh`; the bake must run as root |
 | `~/guest-verify.sh` | deployed `scripts/bake-cpane/guest-verify.sh` |
 | `~/aenv-bake-tmp/` | `TMPDIR` for bakes and the single-bake lock |
 | `~/aenv-golden-<series>-<alias>.provenance.json` | provenance output per candidate alias |
-| `~/preloop-build/` | Preloop checkout/build (CLI, `official-image.toml`) |
+| `~/preloop-build/` | Preloop checkout/build for the engine binaries and `official-image.toml` |
+| `~/preloop-old/` | Preloop checkout/build that still has `build-golden` (see the CLI section) |
+| `/var/tmp/mirror-<series>/` | local OCI layout behind the loopback registry |
+| `127.0.0.1:5050` | `registry:2` container `aenv-mirror`, so a bake pulls over loopback |
 
 Deploy after changing a script in the repository:
 
 ```bash
 scp scripts/bake-github-x86-golden.sh cpane:~/aenv-bake/
 scp scripts/bake-cpane/bake-series.sh cpane:~/bake-series.sh
+scp scripts/bake-cpane/bake-as-root.sh cpane:~/bake-as-root.sh
 scp scripts/bake-cpane/guest-verify.sh cpane:~/guest-verify.sh
+scp scripts/bake-cpane/bake-candidates-in-order.sh scripts/bake-cpane/mirror-image.sh \
+    scripts/bake-cpane/fetch-layers.py scripts/bake-cpane/fix-layout.py \
+    cpane:~/aenv-bake/bake-cpane/
 scp scripts/bake-cpane/retire-old-goldens.sh scripts/bake-cpane/retire_old_goldens.py \
     scripts/bake-cpane/prune-orphan-layers.sh scripts/bake-cpane/prune_orphan_layers.py \
     scripts/bake-cpane/repo_inventory.py cpane:~/aenv-bake/bake-cpane/
-ssh cpane 'chmod 0755 ~/aenv-bake/bake-github-x86-golden.sh ~/bake-series.sh ~/guest-verify.sh ~/aenv-bake/bake-cpane/*.sh'
+ssh cpane 'chmod 0755 ~/aenv-bake/bake-github-x86-golden.sh ~/bake-series.sh ~/bake-as-root.sh ~/guest-verify.sh ~/aenv-bake/bake-cpane/*.sh ~/aenv-bake/bake-cpane/*.py'
 ```
 
 This layout exists because the earlier tooling lived in `/tmp`: one reboot wiped
@@ -135,6 +143,23 @@ matters.
 
 ## Invocation
 
+For several series in a row, `bake-candidates-in-order.sh` is the entry point:
+it reuses an image whose evidence shows passing secrets and vulnerability
+gates, builds and gates the image when it does not, and then bakes the candidate
+and lets its preflight decide. It runs one registry-heavy job at a time, because
+a bake and an image build compete for the same link and a 12 GB image makes that
+visible:
+
+```bash
+PRELOOP_BIN=/home/<operator>/preloop-old/target/release/preloop \
+/home/<operator>/aenv-bake/bake-candidates-in-order.sh 26.04 24.04 22.04
+```
+
+When an image gate reports findings you intend to accept, derive the pins with
+`preflight/pins-from-findings.py`; it emits anchored, content-addressed pins for
+fixture rules and refuses identity or credential-store rules, which belong in
+the image build instead.
+
 The wrapper is the current invocation. It pins the kernel from `BAKE_KERNEL`,
 Firecracker, regctl/probe paths and the resource tuple, keeps `TMPDIR` and the
 lock in `~/aenv-bake-tmp`, protects the rollback aliases, and passes
@@ -186,6 +211,111 @@ with `--retire-keep N` (default 1, meaning the published alias plus N-1 older
 family aliases) and `--retirement-output PATH`. The variables worth
 knowing:
 
+### The Preloop CLI the bake needs
+
+`--preloop` must point at a CLI that still has `build-golden` with the AgentENV
+backend, and that backend rejects a per-sandbox resolver. `preloopdev/preloop`
+removed both: `golden build` is SmolVM-only and reads no `PRELOOP_VM_BACKEND`,
+and its `build-golden` name is now an unknown subcommand. The working
+combination is commit `b3b409680` plus one change in
+`crates/preloop-cli/src/main.rs`: replace both `dns: Some(runner_dns()),`
+initialisers with
+
+```rust
+dns: match vm_backend()? {
+    VmBackend::Agentenv => None,
+    VmBackend::Smolvm => Some(runner_dns()),
+},
+```
+
+Without that, AgentENV fails the bake with `invalid VM configuration: AgentENV
+exposes no per-sandbox resolver setting; `dns` cannot be honoured`.
+
+The same commit needs a second fix, in
+`crates/preloop-vm/src/agentenv.rs` (`prepare_guest_dirs`). It creates
+`/run/preloop-vm-staging` and `/run/preloop-vm-secrets` inside the guest, but
+`aenv exec` runs as the image's default user and `/run` belongs to root, so the
+bake dies with `prepare_guest_dirs failed … Permission denied`. Escalate through
+the image's passwordless sudo contract, which the gate verifies anyway, and hand
+the directories to the exec user so the uploads that follow can write:
+
+```sh
+sudo -n mkdir -p /run/preloop-vm-staging /run/preloop-vm-secrets \
+  && sudo -n chown "$(id -u):$(id -g)" /run/preloop-vm-staging /run/preloop-vm-secrets \
+  && chmod 700 /run/preloop-vm-secrets
+```
+
+A third fix is needed at capture. The shared golden flow calls
+`provider.stop()` before `provider.pack()` because smolvm needs a powered-off
+VM, but AgentENV snapshots a running sandbox and refuses a paused one, and
+pause-then-resume rotates the envd token the host tracks while the restored
+guest keeps the one in memory. That mismatch surfaces later as
+`envd init: … status code 401 Unauthorized` when the next clone boots. Make
+`stop` leave the sandbox running when the bake asks for it, and let `pack`
+resume as a belt-and-braces no-op:
+
+```rust
+async fn stop(&self, name: &MachineName) -> Result<(), VmError> {
+    if std::env::var("PRELOOP_AENV_KEEP_RUNNING_ON_STOP").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
+    …
+}
+```
+
+The wrapper exports `PRELOOP_AENV_KEEP_RUNNING_ON_STOP=1`, and `pack` still
+calls `aenv resume` first so a paused sandbox from an earlier attempt can be
+captured too.
+
+The wrapper also exports `PRELOOP_AENV_TTL_SECS` (default `7200`). The provider
+creates the builder sandbox with that TTL, and a short TTL pauses the VM before
+the multi-minute provisioning finishes.
+
+The bake then has to run as root (it also stages host directories under `/run`,
+and root's `regctl` needs the local-registry trust below). The deployed build
+for the 2026-11-09 candidates is `~/preloop-old/target/release/preloop`, built
+with `cargo build --release -p preloop-cli` in a worktree at that commit; select
+it with `PRELOOP_BIN` and start the bake through `~/bake-as-root.sh`, which
+reads the operator's `aenv` credential and exports it rather than printing it.
+
+### Getting a 12 GB image onto the host
+
+The bake pulls its rootfs from a registry, and every gated image is 10-12 GB.
+GHCR's blob CDN truncates such layers on a long link (`unexpected EOF`), regctl
+restarts a whole blob on a short read, and the sandbox service gives up after
+five copy attempts: two bakes died there after ninety minutes each. A loopback
+registry removes the download from the bake entirely.
+
+```bash
+# once per host
+docker run -d --restart unless-stopped -p 127.0.0.1:5050:5000 --name aenv-mirror registry:2
+# regctl accepts plain HTTP only when told to, for the operator AND for the
+# sandbox user (the service runs regctl as `aenv` with HOME=/var/lib/aenv)
+regctl registry set --tls disabled 127.0.0.1:5050
+sudo -u aenv env HOME=/var/lib/aenv <regctl> registry set --tls disabled 127.0.0.1:5050
+
+# get the image across, resumably
+scripts/bake-cpane/mirror-image.sh <ref@sha256:...> 24.04
+scripts/bake-cpane/fetch-layers.py --layout /var/tmp/mirror-24.04 --image sha256:...
+scripts/bake-cpane/fix-layout.py --layout /var/tmp/mirror-24.04 --image-ref <ref@sha256:...>
+regctl image copy ocidir:///var/tmp/mirror-24.04:latest 127.0.0.1:5050/gh-runner-images:24.04
+
+# bake from loopback; the digest is the same manifest digest
+PRELOOP_BIN=... ~/bake-series.sh 24.04 \
+  127.0.0.1:5050/gh-runner-images@sha256:<digest> preloop-x86-github24-parity-618-<stamp>
+```
+
+`fetch-layers.py` needs the layer list, so give it the manifest digest; it
+verifies every assembled file against that digest, and `fix-layout.py` refuses
+to write an index while a layer is missing. A file's size proves nothing: an
+interrupted copy leaves pre-truncated files at the right size.
+
+A build can skip that work entirely: `scripts/build-parity.sh --mirror-ref
+127.0.0.1:5050/gh-runner-images:<series>` copies the gated layout it already
+scanned, so the mirror holds the published digest without a second transfer.
+
+
+
 | Variable | Meaning |
 |---|---|
 | `PRELOOP_BIN`, `PRELOOP_AENV_BINARY`, `PRELOOP_RUNNER_BUNDLE`, `PRELOOP_OFFICIAL_IMAGE_TOML` | CLI, `aenv`, runner bundle, and Toml paths for the corresponding flags |
@@ -202,6 +332,9 @@ knowing:
 | `AENV_URL`, `AENV_API_KEY` | temporary `0600` aenv credentials; otherwise the existing `aenv auth` credentials are used |
 
 Waivers and `--skip-preflight` are CLI-only; no environment variable can set them.
+`PREFLIGHT_SECRET_ALLOWLIST` is the default for the preflight's
+`--secret-allowlist` (the image gate's content-pinned fixture list); it can only
+suppress a hit that matches rule, path and sha256.
 
 `PRELOOP_VM_BACKEND`, `PRELOOP_REQUIRE_BASE_DIGEST`, `PRELOOP_RUNNER_BASE_IMAGE`,
 `PRELOOP_GOLDEN_NAME_PREFIX`, and `PRELOOP_RUNNER_{CPUS,MEMORY_MIB,STORAGE_GB}`
@@ -330,7 +463,7 @@ this section is the operator's summary.
 | 2 | no SSH host keys at capture; ssh and ssh.socket disabled/masked | FAIL |
 | 3 | no /var/lib/systemd/random-seed at all | FAIL |
 | 4 | no runner registration; runner unconfigured | FAIL |
-| 5 | no credentials/private keys/PFX/history/journal hits; binary-safe, timeout/error fails | FAIL |
+| 5 | no credentials/private keys/PFX/history/journal hits; same content pins as the image gate; binary-safe, timeout/error fails | FAIL |
 | 6 | generic hostname and no network residue | FAIL |
 | 7 | `/tmp`, apt cache, swap | WARN |
 | 8 | ACPI + VMGenID in the kernel | FAIL for preloop3+ (or `--require-vmgenid`); WARN older |
@@ -359,7 +492,22 @@ cannot, so a captured parent with an inactive/masked daemon is a failed bake.
 Item 11 remains WARN until the virtio-rng decision. Items 8/9
 are REQUIRED (FAIL when absent) for preloop3 and later; the preflight detects
 `preloopN` from the guest and the wrapper also passes `--require-vmgenid`.
-Only kernels older than preloop3 get the legacy WARN. Item 16's scanner allowlists only static SHA-256
+Only kernels older than preloop3 get the legacy WARN. Item 5 shares the image
+gate's content pins. The guest reports every token and private-key hit as its
+class, SHA-256 and path; the host suppresses a hit only when
+`scripts/secret-scan-allowlist.txt` from `preloopdev/gh-runner-images` carries
+the same class/rule, an anchored path regex that full-matches the path, and the
+exact SHA-256 of the file's bytes. That file is the single source of truth for
+"this fixture is public": a fixture the image gate proved harmless is accepted
+inside the guest too, and there is no second list to drift. A version bump or
+any other change to the fixture changes the bytes, so the pin stops matching
+and **both** gates fail until someone reviews the new fixture and re-derives
+the hash. The bake supplies the file with `--secret-allowlist` or by exporting
+`PREFLIGHT_SECRET_ALLOWLIST`; an absent file suppresses nothing and is recorded
+in `measured.secretAllowlist` (with no hits the item still passes). A path-only
+entry, an unknown class, an unhashed directory hit or an incomplete structured
+report is a FAIL with the offending path and hash in the evidence, never a
+silent pass. Item 16's scanner allowlists only static SHA-256
 hashes of exact known false-positive values: libunistring/libgnutls fixtures and
 Go runtime rodata concatenations (the `gho_brew...` and base64-looking `AKIA...`
 strings). There is no prefix or substring allowlist; any non-allowlisted
@@ -396,10 +544,42 @@ the script is absent until gh-runner-images ships `scan-image.sh`).
 
 ```bash
 ~/aenv-bake/bake-cpane/preflight/run-preflight.sh \
-  preloop-x86-github24-parity-618-20261103 \
-  --series 24 --out ~/aenv-bake/bake-cpane/preflight/github24.preflight.json \
-  --measure-latency 10 --work-dir ~/aenv-bake/bake-cpane/preflight/work
+  <candidate-snapshot-id> --alias <candidate-alias> --series 24 \
+  --out ~/aenv-bake/bake-cpane/preflight/github24.preflight.json \
+  --siblings 3 --measure-latency 30 --single-capture \
+  --image <rootfs-ref>@sha256:<digest> \
+  --server-config /var/lib/aenv/config/config.toml \
+  --firecracker /var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker \
+  --aenv /usr/local/bin/aenv --require-vmgenid
 ```
+
+That is the bake's own argument set (`run_candidate_preflight` in
+`bake-github-x86-golden.sh`). A shorter invocation omits flags the bake passes,
+including `--single-capture`: without it item 20 FAILs, because a standalone
+run cannot attest a single capture. Use the full set for any verdict.
+
+Run the gate in a fresh clone of the candidate, never in a clone used for
+investigation. The memory scan reads all of guest RAM, and freed pages are not
+zeroed, so anything a previous command loaded (greps, Python, uploads) can
+appear as a secret-shaped hit that the candidate itself never held in a file.
+The bake applies the same rule to itself: after the alpine preload it restarts
+containerd and docker (clearing dockerd's registry bearer-token cache) and
+zeroes free RAM before capture, so the candidate's memory layer holds no token
+residue.
+
+Do not widen `FIXTURE_ROOTS` in `memory-scan.py` to whole package trees. A
+value found under a root is accepted without provenance, so a broad root turns
+the fixture rule into a blanket allowlist. Add a root only at the
+version-pinned package directory whose files were checked to contain the
+value, and review the change as a gate change. Fixture provenance covers JWT,
+AKIA and ssh-public-key values only; private keys and header tokens are never
+provenanced.
+Item 22's clock check samples over several execs and keeps the smallest
+round trip: a single exec under load times the agent, not the guest clock
+(one 11 s exec read as -5.686 s of skew on a clone whose real offset was
+-0.064 s). A clock FAIL with a large `best exec RTT` in evidence is the
+host being slow, not the candidate.
+
 
 The tooling is in the repository under `scripts/bake-cpane/preflight/`; the
 copy on cpane is a deploy. The bake defaults to
@@ -799,3 +979,33 @@ see which parity items the bake still reported as warnings.
   bake-time disable cannot prevent that boot. Wait for the gh-runner-images
   enablement-symlink fix, then rebake. The bake settle also fails before capture
   if `/etc/ssh/ssh_host_*` exists.
+- **Restoring a snapshot of a secure sandbox failed `envd init` with 401
+  (fixed 2026-11-10, AgentENV-private #76).** The base snapshot published, but
+  the clone failed readiness with `envd init: error in response: status code 401
+  Unauthorized`. Every v2 create is secure, so the builder held an envd token;
+  the snapshot captured envd's memory with it, and readiness sent `init` under
+  the clone's new token instead of the source's. The clone now authenticates as
+  the source and installs its own token in the same call. cpane runs a server
+  built from that fix; a server predating it cannot restore any candidate.
+- **`~/gh-runner-images-bake` on cpane is a copy, not a checkout.** It carries
+  the gate from `feat/local-registry-mirror` (content-pinned allowlist plus the
+  `--mirror-ref` path) and has no `.git`, so edits made in that directory are
+  invisible to Git and drift silently. Sync the gate files from that branch
+  instead of editing on the host:
+
+  ```sh
+  for f in scan-image.sh scan-layers-for-secrets.sh \
+           secret-scan-allowlist.txt trivy-secret.yaml; do
+    scp "scripts/$f" cpane:~/gh-runner-images-bake/scripts/
+  done
+  ```
+
+  Mixing files from different branches fails loudly (`scan-layers: error:
+  unknown option: --allowlist`) rather than producing a wrong verdict.
+- **The R2 layer upload can fail mid-bake** (observed 2026-11-10):
+  `primary object store is unavailable: upload 'managed-layers/sha256:…': oss put
+  file …: Unexpected (persistent) at write … part_number: 2`, then
+  `failed to publish captured snapshot`. This is the object store, not the
+  snapshot: the clone and reseal succeeded first. Re-run the bake; the builder
+  snapshot is rebuilt. If it repeats on the same layer, check R2 before
+  suspecting the bake.

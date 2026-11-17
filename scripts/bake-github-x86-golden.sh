@@ -306,7 +306,10 @@ cleanup() {
     [[ -n "$BASE_CLONE" ]] && "$AENV_CLI" delete "$BASE_CLONE" >/dev/null 2>&1 || true
     if [[ "$status" -ne 0 ]]; then
         printf 'error: bake failed; no production pool or alias was switched\n' >&2
-        if [[ -n "$CANDIDATE_SNAPSHOT_ID" ]]; then
+        if [[ -n "$CANDIDATE_SNAPSHOT_ID" && "${AENV_BAKE_KEEP_FAILED:-0}" == 1 ]]; then
+            printf 'kept failed candidate snapshot for iteration: %s\n' "$CANDIDATE_SNAPSHOT_ID" >&2
+            CANDIDATE_SNAPSHOT_ID=""
+        elif [[ -n "$CANDIDATE_SNAPSHOT_ID" ]]; then
             if "$AENV_CLI" template delete "$CANDIDATE_SNAPSHOT_ID" >/dev/null 2>&1; then
                 printf 'deleted failed candidate snapshot: %s\n' "$CANDIDATE_SNAPSHOT_ID" >&2
                 CANDIDATE_SNAPSHOT_ID=""
@@ -638,7 +641,12 @@ enforce_preflight_gate() {
         log "refusing to publish alias $CANDIDATE_ALIAS"
         write_provenance || log 'WARNING: could not write failure provenance'
         local delete_note='candidate deletion was not attempted'
-        if [[ -n "$CANDIDATE_SNAPSHOT_ID" ]]; then
+        if [[ "${AENV_BAKE_KEEP_FAILED:-0}" == 1 && -n "$CANDIDATE_SNAPSHOT_ID" ]]; then
+            # Operator opt-in: keep the rejected candidate so the gate can be
+            # iterated with a standalone preflight instead of a full re-bake.
+            log "keeping rejected candidate $CANDIDATE_SNAPSHOT_ID (AENV_BAKE_KEEP_FAILED=1); alias $CANDIDATE_ALIAS was not published"
+            delete_note="candidate kept as snapshot $CANDIDATE_SNAPSHOT_ID for iteration; alias not published"
+        elif [[ -n "$CANDIDATE_SNAPSHOT_ID" ]]; then
             if "$AENV_CLI" template delete "$CANDIDATE_SNAPSHOT_ID" >/dev/null 2>&1; then
                 log "deleted unvalidated candidate snapshot $CANDIDATE_SNAPSHOT_ID; no alias remains"
                 CANDIDATE_SNAPSHOT_ID=""
@@ -792,9 +800,38 @@ PY
     fi
 }
 
+# Runs a command in a sandbox, retrying transient agent-connection failures.
+# A freshly restored clone intermittently answers 502 / connection errors while
+# its network namespace settles; the commands this bake runs there (install,
+# depmod, tar, read-only probes) are safe to repeat.
 guest_exec() {
     local sandbox="$1"; shift
-    "$AENV_CLI" exec "$sandbox" -- "$@"
+    local attempt=1 out rc=0
+    while :; do
+        out="$("$AENV_CLI" exec "$sandbox" -- "$@" 2>&1)" && { printf '%s\n' "$out"; return 0; }
+        rc=$?
+        case "$out" in
+            *"502 Bad Gateway"*|*"connection"*|*"Connection"*|*"timed out"*|*"timeout"*)
+                if ((attempt >= 6)); then printf '%s\n' "$out" >&2; return "$rc"; fi
+                sleep "$((attempt * 2))"; attempt=$((attempt + 1)) ;;
+            *) printf '%s\n' "$out" >&2; return "$rc" ;;
+        esac
+    done
+}
+
+# Uploads a small file into a running sandbox, retrying transient envd
+# connection failures. A freshly restored clone occasionally refuses the first
+# connection while its network namespace settles; the upload is idempotent.
+guest_upload() {
+    local sandbox="$1" source="$2" target="$3" attempt rc=1
+    for attempt in 1 2 3 4 5; do
+        if "$AENV_CLI" upload "$sandbox" "$source" "$target" >/dev/null 2>&1; then
+            return 0
+        fi
+        rc=$?
+        sleep "$((attempt * 2))"
+    done
+    return "$rc"
 }
 
 guest_capture() {
@@ -851,12 +888,13 @@ finalize_guest_module_metadata() {
     local guest_builtin=/tmp/agentenv-modules.builtin
     local guest_modinfo=/tmp/agentenv-modules.builtin.modinfo
     local guest_archive=/tmp/agentenv-modules.tar.gz
+    local guest_index=/tmp/agentenv-modules-index.tar.gz
     if [[ -n "$MODULES_DIR" ]]; then
         log "installing full kernel module tree for $kver ($MODULES_FILE_COUNT modules) in the base clone before capture"
         MODULES_ARCHIVE="$WORK_DIR/modules-$kver.tar.gz"
         tar -C "$(dirname "$MODULES_DIR")" -czf "$MODULES_ARCHIVE" "$(basename "$MODULES_DIR")"
         MODULES_ARCHIVE_SHA256="$(sha256_file "$MODULES_ARCHIVE")"
-        "$AENV_CLI" upload "$sandbox" "$MODULES_ARCHIVE" "$guest_archive" >/dev/null \
+        guest_upload "$sandbox" "$MODULES_ARCHIVE" "$guest_archive" \
             || fail 'could not upload full kernel module tree to the base clone'
         # shellcheck disable=SC2016
         guest_exec "$sandbox" sudo -n sh -c '
@@ -869,10 +907,10 @@ finalize_guest_module_metadata() {
         ' sh "$guest_archive" "$kver" || fail 'could not install full kernel module tree in the base clone'
     else
         log "installing modules.builtin for $kver in the base clone before capture"
-        "$AENV_CLI" upload "$sandbox" "$MODULES_BUILTIN_FILE" "$guest_builtin" >/dev/null \
+        guest_upload "$sandbox" "$MODULES_BUILTIN_FILE" "$guest_builtin" \
             || fail 'could not upload modules.builtin to the base clone'
         if [[ -n "$MODULES_BUILTIN_MODINFO_FILE" ]]; then
-            "$AENV_CLI" upload "$sandbox" "$MODULES_BUILTIN_MODINFO_FILE" "$guest_modinfo" >/dev/null \
+            guest_upload "$sandbox" "$MODULES_BUILTIN_MODINFO_FILE" "$guest_modinfo" \
                 || fail 'could not upload modules.builtin.modinfo to the base clone'
         fi
         # shellcheck disable=SC2016
@@ -884,6 +922,28 @@ finalize_guest_module_metadata() {
             if [ -f "$3" ]; then install -m 0644 -o root -g root "$3" "$dir/modules.builtin.modinfo"; fi
             rm -f "$2" "$3"
         ' sh "$kver" "$guest_builtin" "$guest_modinfo" || fail 'could not install modules.builtin in the base clone'
+        # Ship the depmod index alongside the list when the metadata directory
+        # carries one. The guest's own depmod has produced no index for this
+        # kernel on some hosts, and the index is what modprobe resolves
+        # built-ins through, so a prebuilt one is deterministic.
+        local index_files=()
+        while IFS= read -r -d '' f; do index_files+=("$(basename "$f")"); done < <(
+            find "$MODULES_METADATA_DIR" -maxdepth 1 -type f \( -name 'modules.*' ! -name 'modules.builtin' ! -name 'modules.builtin.modinfo' \) -print0 2>/dev/null
+        )
+        if ((${#index_files[@]})); then
+            log "installing prebuilt module index (${#index_files[@]} files) in the base clone"
+            tar -C "$MODULES_METADATA_DIR" -czf "$WORK_DIR/modules-index-$kver.tar.gz" "${index_files[@]}"
+            guest_upload "$sandbox" "$WORK_DIR/modules-index-$kver.tar.gz" "$guest_index" \
+                || fail 'could not upload the module index to the base clone'
+            # shellcheck disable=SC2016
+            guest_exec "$sandbox" sudo -n sh -c '
+                set -eu
+                dir="/lib/modules/$1"
+                install -d -m 0755 -o root -g root "$dir"
+                tar -xzf "$2" -C "$dir"
+                rm -f "$2"
+            ' sh "$kver" "$guest_index" || fail 'could not install the module index in the base clone'
+        fi
     fi
     depmod_out="$(guest_exec "$sandbox" sudo -n depmod -a "$kver" 2>&1)" || depmod_rc=$?
     GUEST_MODULES_DEPMOD_RC="$depmod_rc"
@@ -1149,6 +1209,10 @@ done
 printf '%s\n' '# GitHub x86 golden (AgentENV): root is mounted by pivot-init before systemd.' >/etc/fstab
 install -d /etc/cloud
 : >/etc/cloud/cloud-init.disabled
+# Keep the resolved stub first and provide a real upstream; AgentENV has no DHCP provider.
+rm -f /etc/resolv.conf
+printf '%s\n' 'nameserver 127.0.0.53' 'nameserver 1.1.1.1' >/etc/resolv.conf
+
 # Docker/containerd run in the captured parent: starting dockerd in the
 # snapshot removes ~1.2 s of docker-ready latency per fork, adds ~40 MB of
 # memory and <1 MB of rootfs, and costs one extra ~17 s at bake. They are not
@@ -1184,6 +1248,8 @@ if [ "$SSH_HOST_KEYS" != 0 ]; then
     exit 1
 fi
 say "no ssh host keys at settle time"
+rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem
+say 'removed any first-boot ssl-cert snakeoil material before capture'
 STALE='dev-disk-by\x2dlabel-BOOT.device dev-disk-by\x2duuid-8973\x2d8468.device dev-disk-cloud-azure_resource\x2dpart1.device sys-devices-virtual-misc-vmbus\x21hv_kvp.device systemd-fsck@dev-disk-by\x2dlabel-BOOT.service systemd-fsck@dev-disk-by\x2duuid-8973\x2d8468.service systemd-fsck@dev-disk-cloud-azure_resource\x2dpart1.service mnt.mount boot.mount boot-efi.mount'
 systemctl stop $STALE >/dev/null 2>&1 || true
 systemctl reset-failed >/dev/null 2>&1 || true
@@ -1230,6 +1296,17 @@ done
 if [ "$DOCKER_READY" != true ]; then
     say "FAIL: docker did not become healthy with 0 containers on overlay2 (driver=${DOCKER_DRIVER:-none} containers=$DOCKER_CONTAINERS)"
 fi
+DOCKER_PULL_OK=false
+for _pull_attempt in 1 2 3; do
+    if docker pull -q alpine:3.20 >/dev/null 2>&1; then
+        DOCKER_PULL_OK=true
+        break
+    fi
+    sleep $((_pull_attempt * 3))
+done
+[ "$DOCKER_PULL_OK" = true ] || { say 'FAIL: could not preload alpine:3.20 into the captured Docker parent'; exit 1; }
+docker image inspect alpine:3.20 >/dev/null 2>&1 || { say 'FAIL: preloaded Docker image is not inspectable'; exit 1; }
+say 'preloaded alpine:3.20 into the captured Docker parent'
 # Let the jobs docker queued drain before the final settle verdict.
 j=0
 while [ "$j" -lt 30 ]; do
@@ -1237,6 +1314,52 @@ while [ "$j" -lt 30 ]; do
     j=$((j + 1))
     sleep 1
 done
+# Restart the container engine as the last docker step before capture. The
+# preload above leaves registry bearer tokens in dockerd's live heap, and a
+# clone resumed from the candidate exposes them to any job through
+# /proc/kcore. A fresh dockerd holds no auth cache; the pulled image and the
+# engine-id live in /var/lib/docker, so the ~1.2 s fork benefit survives at
+# the cost of one extra restart at bake.
+if ! systemctl restart containerd.service docker.service >/dev/null 2>&1; then
+    say "WARN: restart containerd/docker returned nonzero; checking docker info"
+fi
+DOCKER_READY=false
+d=0
+while [ "$d" -lt 90 ]; do
+    if docker info >/dev/null 2>&1; then
+        DOCKER_DRIVER=$(docker info --format '{{.Driver}}' 2>/dev/null || true)
+        DOCKER_CONTAINERS=$(docker ps -a -q 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$DOCKER_DRIVER" = overlay2 ] && [ "$DOCKER_CONTAINERS" = 0 ]; then
+            DOCKER_READY=true
+            break
+        fi
+    fi
+    d=$((d + 1))
+    sleep 1
+done
+if [ "$DOCKER_READY" != true ]; then
+    say "FAIL: docker did not come back healthy after the pre-capture restart (driver=${DOCKER_DRIVER:-none} containers=$DOCKER_CONTAINERS)"
+fi
+docker image inspect alpine:3.20 >/dev/null 2>&1 || { say 'FAIL: preloaded Docker image is not inspectable after the restart'; exit 1; }
+say 'restarted containerd/docker; daemon holds no registry auth cache'
+# Zero free memory. Pages freed by the old dockerd still carry its auth
+# cache; the kernel only zeroes frames when they are handed out again, so
+# allocating ~90% of MemAvailable rewrites every free frame before capture.
+# Validated: restart + zero-fill leaves zero JWT-shaped strings in RAM.
+python3 - <<'ZEROFILL' || { say 'FAIL: could not zero free memory before capture'; exit 1; }
+import re
+avail_kb = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read()).group(1))
+n = int(avail_kb * 1024 * 0.9)
+_buf = bytearray(n)
+print("zeroed_MiB", n >> 20)
+ZEROFILL
+j=0
+while [ "$j" -lt 30 ]; do
+    [ "$(jobs_n)" = 0 ] && break
+    j=$((j + 1))
+    sleep 1
+done
+
 
 SETTINGS_OK=true
 for u in $MASKS; do
@@ -1451,6 +1574,17 @@ guest_module_metadata_json() {
 }
 
 write_provenance() {
+    # Provenance is diagnostic: record whatever the run produced, and never
+    # let a variable that a failure path never set abort the run under `set -u`.
+    set +u
+    # The retirement step only runs after a passing gate; provenance is written
+    # on failure paths too, so default these rather than tripping `set -u`.
+    : "${EVIDENCE_PUBLISH_OUTPUT:=}"
+    : "${EVIDENCE_PUBLISH_STATUS:=not-run}"
+    : "${EVIDENCE_PUBLISH_SHA:=}"
+    : "${RETIREMENT_MANIFEST:={\"status\":\"not-run\"}}"
+    : "${RETIREMENT_STATUS:=not-run}"
+    : "${RETIREMENT_OUTPUT:=}"
     [[ -n "$PROVENANCE_OUTPUT" ]] || PROVENANCE_OUTPUT="$PWD/agentenv-github-x86-${CANDIDATE_ALIAS}.provenance.json"
     local cfg_hash
     cfg_hash="$(sha256_file "$REPOSITORY_CONFIG")"
@@ -1483,6 +1617,7 @@ write_provenance() {
       --arg evidence_retry "$EVIDENCE_RETRY_FILE" \
       '{schemaVersion:1,generatedAt:$generated_at,candidate:{alias:$alias,snapshotID:$id},rootfs:{image:$rootfs,digest:$digest,officialAmd64Pin:$pin,officialImageToml:$toml,officialImageTomlSha256:$toml_sha256,sourceLabel:$rootfs_source_label,versionLabel:$rootfs_version_label,serverRootfsDigestVerified:($rootfs_server_check == "verified"),serverRootfsDigestCheck:$rootfs_server_check},kernel:{image:$kernel,sha256:$kernel_sha256,expectedUnameRelease:$expected_kernel,serverKernelVersion:$server_kernel,serverKernelDigest:$server_kernel_digest,serverRootfsDigest:$server_rootfs_digest},firecracker:{binary:$firecracker,sha256:$firecracker_sha256,version:$firecracker_version},snapshotRepository:{backendDeclared:$backend,endpoint:$endpoint,bucket:$bucket,config:$config,configSha256:$config_sha256,backendEvidence:"operator-supplied active-config path; AgentENV API does not expose backend identity"},resources:{cpuCount:$cpus,memoryMiB:$memory_mib,storageGiB:$storage_gb,baseClone:$shape_base,candidateRestore:$shape_candidate,snapshotShapeEnforced:true},retention:{familyPrefix:$family,manifest:$retirement,managedLayersGarbageCollected:false},validation:{coldBoot:true,restoredClone:true,serverKernelMetadataVerified:$kernel_server_verified,serverKernelMetadataCheck:$kernel_server_check,productionPoolSwitched:false,nestedAgentENV:$nested,guestKvmAccess:$kvm_access,guestModuleMetadata:$guest_modules,ublkAbiProbe:$ublk_probe,ciRuntimeSeeded:$ci_runtime,parityReservoir:{baseClone:$parity_base,candidateRestore:$parity_candidate},guestSystemdBoot:$guest_systemd_boot},preflight:{status:$preflight_status,entrypoint:$preflight_script,output:$preflight_output,requireVmgenid:$preflight_require_vmgenid,latencyResumes:$preflight_latency,siblings:$preflight_siblings,waivers:($preflight_waive|split(",")|map(select(length>0)|tonumber)),waiverReason:$preflight_waive_reason,result:$preflight},retirement:{status:$retirement_status,manifest:$retirement,output:$retirement_output} ,imageScan:{status:$image_scan_status,script:$image_scan_script,scriptSha256:$image_scan_sha256},evidencePublish:{status:$evidence_status,script:$evidence_script,scriptSha256:$evidence_sha256,retryFile:$evidence_retry}}' > "$PROVENANCE_OUTPUT"
 
+    set -u
 }
 
 main() {

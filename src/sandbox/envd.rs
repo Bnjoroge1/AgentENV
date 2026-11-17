@@ -29,7 +29,13 @@ const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Bound for one file upload to the guest. The helper is under a megabyte over
 /// vsock, so this only trips on a wedged envd, never on throughput.
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for one envd file upload.
+///
+/// The helper is under a megabyte, but a clone restored from a large memory
+/// image still faults pages in while it answers the request: a 5 s bound fired
+/// mid-upload on a healthy guest (`upload /run/aenv/reseal-helper.2 … timed
+/// out`). The enclosing deadline still fails a wedged envd.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Bootstrap addresses can be reused across sandbox runtime generations. Do not
 // retain connections that may belong to the previous VM assigned the same IP.
