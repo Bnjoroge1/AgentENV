@@ -75,10 +75,16 @@ jobs:
       REPOSITORY_CONFIG: ${{ github.event.inputs.repository_config || '/var/lib/aenv/config/config.toml' }}
       REGCTL_BINARY: ${{ github.event.inputs.regctl_binary || '/var/lib/aenv/deps/regctl/regctl' }}
       CANDIDATE_ALIAS: ${{ github.event.inputs.candidate_alias || '' }}
-      KERNEL_OUT: ${{ runner.temp }}/kernel-out
-      KVM_PROBE: ${{ runner.temp }}/nested-kvm-probe
 
     steps:
+      # `runner.temp` is not an allowed context in job-level `env`, so the two
+      # scratch paths are exported here for every later step.
+      - name: Locate scratch paths
+        run: |
+          set -euo pipefail
+          echo "KERNEL_OUT=$RUNNER_TEMP/kernel-out" >> "$GITHUB_ENV"
+          echo "KVM_PROBE=$RUNNER_TEMP/nested-kvm-probe" >> "$GITHUB_ENV"
+
       - name: Check out AgentENV
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
