@@ -168,6 +168,43 @@ impl TemplateBuildInfo {
     }
 }
 
+/// Publication state of a sandbox-captured snapshot. A snapshot record is
+/// created with `Publishing` before its layers exist in the repository and
+/// moves to `Ready` at commit or `Failed` when publication cannot complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotPublicationStatus {
+    Publishing,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotPublicationInfo {
+    pub status: SnapshotPublicationStatus,
+    /// Stable identity of the node that owns this publication. A restart
+    /// sweep only interrupts records whose publisher identity is missing or
+    /// matches this node, so one node never cancels another's live publish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_node_id: Option<String>,
+    pub started_at_unix_ms: Option<i64>,
+    pub finished_at_unix_ms: Option<i64>,
+    /// Why publication failed; set exactly when `status` is `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SnapshotPublicationInfo {
+    pub fn publishing(publisher_node_id: Option<String>, now_unix_ms: i64) -> Self {
+        Self {
+            status: SnapshotPublicationStatus::Publishing,
+            publisher_node_id,
+            started_at_unix_ms: Some(now_unix_ms),
+            finished_at_unix_ms: None,
+            error: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SnapshotSource {
     Template {
@@ -405,6 +442,11 @@ pub struct SnapshotRecord {
     #[serde(default)]
     pub revision: u64,
     pub committed: Option<CommittedSnapshot>,
+    /// Progress of a sandbox capture's publication into the repository;
+    /// `None` on template records and sandbox snapshots committed before
+    /// publications were tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<SnapshotPublicationInfo>,
     /// Set when a delete starts, so nothing is attached to the snapshot after.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting: bool,
@@ -428,6 +470,43 @@ impl SnapshotRecord {
             updated_at_unix_ms: now_unix_ms,
             revision: 0,
             committed: None,
+            publication: None,
+            deleting: false,
+        }
+    }
+
+    /// Record written when a sandbox-capture publication begins, before its
+    /// layers exist in the repository. A poll can answer from this record
+    /// while the detached publication is still running, and a restart sweep
+    /// can fail it when the publication was lost with the process.
+    pub fn sandbox_publishing(
+        metadata: &SnapshotPublishMetadata,
+        publisher_node_id: Option<String>,
+    ) -> Self {
+        let now_unix_ms = now_unix_ms();
+        let SnapshotPublishSource::Sandbox {
+            source_sandbox_id,
+            source_sandbox_metadata,
+        } = metadata.source.clone()
+        else {
+            unreachable!("sandbox_publishing requires a sandbox publish source");
+        };
+        Self {
+            id: metadata.id.clone(),
+            alias: metadata.alias.clone(),
+            source: SnapshotSource::Sandbox {
+                source_sandbox_id,
+                source_sandbox_metadata,
+            },
+            resources: metadata.resources,
+            created_at_unix_ms: now_unix_ms,
+            updated_at_unix_ms: now_unix_ms,
+            revision: 0,
+            committed: None,
+            publication: Some(SnapshotPublicationInfo::publishing(
+                publisher_node_id,
+                now_unix_ms,
+            )),
             deleting: false,
         }
     }
@@ -454,6 +533,11 @@ impl SnapshotRecord {
             build.status = TemplateBuildStatus::Ready;
             build.finished_at_unix_ms = Some(now_unix_ms);
             build.error_reason = None;
+        }
+        if let Some(publication) = &mut self.publication {
+            publication.status = SnapshotPublicationStatus::Ready;
+            publication.finished_at_unix_ms = Some(now_unix_ms);
+            publication.error = None;
         }
         self.alias = alias;
         self.resources = resources;
@@ -524,6 +608,7 @@ impl SnapshotRecord {
             updated_at_unix_ms: 0,
             revision: 0,
             committed: Some(committed),
+            publication: None,
             deleting: false,
         }
     }

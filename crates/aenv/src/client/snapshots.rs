@@ -18,6 +18,13 @@ pub struct SnapshotInfo {
     pub names: Vec<String>,
     #[serde(rename = "imageRef", default, skip_serializing_if = "Option::is_none")]
     pub image_ref: Option<String>,
+    /// Publication state: `publishing`, `ready` or `failed`. Absent on a
+    /// server that predates the field, which is treated as `ready`.
+    #[serde(rename = "status", default)]
+    pub status: String,
+    /// Why publication failed; set only when `status` is `failed`.
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl Client {
@@ -27,6 +34,13 @@ impl Client {
             self.post(&format!("/sandboxes/{}/snapshots", sandbox_id))
                 .send_json(&body),
         )?;
+        Ok(resp.into_json()?)
+    }
+
+    /// Fetches one snapshot by id or alias: the poll endpoint for
+    /// publications still uploading.
+    pub fn get_snapshot(&self, id_or_alias: &str) -> Result<SnapshotInfo> {
+        let resp = handle_status(self.get(&format!("/snapshots/{}", id_or_alias)).call())?;
         Ok(resp.into_json()?)
     }
 

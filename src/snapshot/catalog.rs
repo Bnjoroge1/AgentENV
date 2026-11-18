@@ -13,9 +13,9 @@ use tracing::warn;
 use super::publish;
 use super::publish::SnapshotPublication;
 use super::{
-    CommittedSnapshot, MemoryStartupPackInfo, SnapshotAlias, SnapshotId, SnapshotPublishMetadata,
-    SnapshotPublishSource, SnapshotRecord, SnapshotSource, SnapshotSourceKind,
-    TemplateBuildErrorReason, TemplateBuildInfo, TemplateBuildStatus,
+    CommittedSnapshot, MemoryStartupPackInfo, SnapshotAlias, SnapshotId, SnapshotPublicationStatus,
+    SnapshotPublishMetadata, SnapshotPublishSource, SnapshotRecord, SnapshotSource,
+    SnapshotSourceKind, TemplateBuildErrorReason, TemplateBuildInfo, TemplateBuildStatus,
 };
 use crate::repository::{
     DocumentChange, DocumentCollection, DocumentKey, Repository, RepositoryError, RepositoryResult,
@@ -95,9 +95,6 @@ impl SnapshotListFilter {
 /// Snapshot records and alias bindings shared by every node.
 #[async_trait]
 pub trait SnapshotCatalog {
-    /// Creates a durable template snapshot record before build artifacts exist.
-    async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord>;
-
     /// Stores a captured snapshot and commits its record.
     async fn publish(
         &self,
@@ -135,19 +132,39 @@ pub trait SnapshotCatalog {
         id: &SnapshotId,
         reason: TemplateBuildErrorReason,
     ) -> RepositoryResult<()>;
+    /// Marks one sandbox-capture publication as failed. A no-op when the
+    /// record is already committed, being deleted, or gone.
+    async fn mark_publication_error(&self, id: &SnapshotId, error: String) -> RepositoryResult<()>;
+
+    /// Writes a record that is not finished yet: a waiting template build, or
+    /// a sandbox capture whose layers are still uploading (`publication`
+    /// status `Publishing`). The alias is reserved in the same step, so the
+    /// name cannot be taken by another writer while the capture publishes.
+    /// Rejects a record that is already committed or is neither shape.
+    async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord>;
 }
 
 #[async_trait]
 impl<R: Repository + ?Sized> SnapshotCatalog for R {
     async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord> {
-        if !matches!(record.source, SnapshotSource::Template { .. }) {
+        let pre_created = match &record.source {
+            SnapshotSource::Template { build } => build.status == TemplateBuildStatus::Waiting,
+            SnapshotSource::Sandbox { .. } => {
+                record.publication.as_ref().is_some_and(|publication| {
+                    publication.status == SnapshotPublicationStatus::Publishing
+                })
+            }
+        };
+        if !pre_created {
             return Err(RepositoryError::InvalidRequest {
-                reason: "only template snapshots can be pre-created".to_string(),
+                reason:
+                    "only waiting template builds and publishing sandbox snapshots can be pre-created"
+                        .to_string(),
             });
         }
         if record.committed.is_some() {
             return Err(RepositoryError::InvalidRequest {
-                reason: "pre-created template snapshots must not already be committed".to_string(),
+                reason: "pre-created snapshot records must not already be committed".to_string(),
             });
         }
         if let Some(alias) = record.alias.as_ref() {
@@ -327,6 +344,36 @@ impl<R: Repository + ?Sized> SnapshotCatalog for R {
         .await
         .map(|((), _)| ())
     }
+
+    /// Marks one sandbox-capture publication as failed. Committed, deleted,
+    /// and absent records are left untouched, so a late failure report after
+    /// the record moved on is a no-op.
+    async fn mark_publication_error(&self, id: &SnapshotId, error: String) -> RepositoryResult<()> {
+        let now = now_unix_ms();
+        update_record(self, id, move |_, record| {
+            let Some(mut record) = record else {
+                return Ok((None, ()));
+            };
+            if record.deleting {
+                return Ok((None, ()));
+            }
+            let Some(publication) = record.publication.as_mut() else {
+                return Ok((None, ()));
+            };
+            if record.committed.is_some()
+                || publication.status != SnapshotPublicationStatus::Publishing
+            {
+                return Ok((None, ()));
+            }
+            publication.status = SnapshotPublicationStatus::Failed;
+            publication.finished_at_unix_ms = Some(now);
+            publication.error = Some(error.clone());
+            record.updated_at_unix_ms = now;
+            Ok((Some(record), ()))
+        })
+        .await
+        .map(|((), _)| ())
+    }
 }
 
 /// Commits a stored snapshot's record and then claims its alias. A committed
@@ -345,6 +392,20 @@ where
         let metadata = metadata.clone();
         move |current: Option<SnapshotRecord>| -> RepositoryResult<SnapshotRecord> {
             let Some(mut record) = current else {
+                // Sandbox captures always pre-create their pending record
+                // (`SnapshotManager::begin_publication`, status `Publishing`)
+                // before this detached commit runs. A missing record here
+                // means `SnapshotCatalog::delete` removed it, files and all,
+                // while the upload was still in flight: creating a fresh
+                // record would resurrect a deleted snapshot that can
+                // reference files delete already removed. Template builds
+                // and other synchronous callers never pre-create a record,
+                // so `None` is their normal, expected first commit.
+                if matches!(metadata.source, SnapshotPublishSource::Sandbox { .. }) {
+                    return Err(RepositoryError::SnapshotNotFound {
+                        lookup: metadata.id.to_string(),
+                    });
+                }
                 return Ok(new_committed_record(&metadata, committed.clone(), now));
             };
             if record.committed.is_some() {
@@ -486,6 +547,7 @@ fn new_committed_record(
         updated_at_unix_ms: now,
         revision: 0,
         committed: Some(committed),
+        publication: None,
         deleting: false,
     }
 }
@@ -817,7 +879,15 @@ mod tests {
         alias: Option<&str>,
         source: SnapshotPublishSource,
     ) -> RepositoryResult<SnapshotId> {
-        let metadata = metadata(alias, source);
+        let metadata = metadata(alias, source.clone());
+        // Sandbox-sourced commits require a pre-created pending record (see
+        // `SnapshotManager::begin_publication`); mirror that here instead of
+        // calling `commit` straight from nothing.
+        if matches!(source, SnapshotPublishSource::Sandbox { .. }) {
+            repository
+                .create(SnapshotRecord::sandbox_publishing(&metadata, None))
+                .await?;
+        }
         commit(repository, &metadata, CommittedSnapshot::mock()).await?;
         Ok(metadata.id)
     }
@@ -1043,6 +1113,31 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(record.deleting && record.committed.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_commit_with_no_pre_created_record_fails_instead_of_resurrecting() {
+        let tempdir = TempDir::new().unwrap();
+        let repository = repository(tempdir.path());
+        let sandbox = SnapshotPublishSource::Sandbox {
+            source_sandbox_id: "src-sandbox".to_string(),
+            source_sandbox_metadata: None,
+        };
+        let metadata = metadata(Some("late-upload"), sandbox);
+        // Sandbox captures always pre-create a `Publishing` record via
+        // `SnapshotManager::begin_publication` before the detached upload
+        // commits it. No record here means a delete removed it (and its
+        // files) while the upload was still running; `commit` must not
+        // recreate the snapshot from a late-finishing upload.
+        let error = commit(repository.as_ref(), &metadata, CommittedSnapshot::mock())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RepositoryError::SnapshotNotFound { .. }));
+        assert!(read_record(repository.as_ref(), &metadata.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(repository.resolve_alias("late-upload").await.unwrap(), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

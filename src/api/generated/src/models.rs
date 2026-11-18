@@ -10061,6 +10061,16 @@ pub struct SnapshotInfo {
     #[validate(custom(function = "check_xss_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_sandbox_id: Option<String>,
+
+    #[serde(rename = "status")]
+    #[validate(nested)]
+    pub status: models::SnapshotStatus,
+
+    /// Why snapshot publication failed. Present only when `status` is `failed`; omitted otherwise.
+    #[serde(rename = "error")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl SnapshotInfo {
@@ -10073,6 +10083,7 @@ impl SnapshotInfo {
         disk_size_mb: u32,
         created_at: chrono::DateTime<chrono::Utc>,
         updated_at: chrono::DateTime<chrono::Utc>,
+        status: models::SnapshotStatus,
     ) -> SnapshotInfo {
         SnapshotInfo {
             snapshot_id,
@@ -10085,6 +10096,8 @@ impl SnapshotInfo {
             image_ref: None,
             repository: None,
             source_sandbox_id: None,
+            status,
+            error: None,
         }
     }
 }
@@ -10123,6 +10136,10 @@ impl std::fmt::Display for SnapshotInfo {
             self.source_sandbox_id.as_ref().map(|source_sandbox_id| {
                 ["sourceSandboxID".to_string(), source_sandbox_id.to_string()].join(",")
             }),
+            // Skipping status in query parameter serialization
+            self.error
+                .as_ref()
+                .map(|error| ["error".to_string(), error.to_string()].join(",")),
         ];
 
         write!(
@@ -10154,6 +10171,8 @@ impl std::str::FromStr for SnapshotInfo {
             pub image_ref: Vec<String>,
             pub repository: Vec<String>,
             pub source_sandbox_id: Vec<String>,
+            pub status: Vec<models::SnapshotStatus>,
+            pub error: Vec<String>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -10219,6 +10238,15 @@ impl std::str::FromStr for SnapshotInfo {
                     "sourceSandboxID" => intermediate_rep.source_sandbox_id.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "status" => intermediate_rep.status.push(
+                        <models::SnapshotStatus as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "error" => intermediate_rep.error.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SnapshotInfo".to_string(),
@@ -10271,6 +10299,12 @@ impl std::str::FromStr for SnapshotInfo {
             image_ref: intermediate_rep.image_ref.into_iter().next(),
             repository: intermediate_rep.repository.into_iter().next(),
             source_sandbox_id: intermediate_rep.source_sandbox_id.into_iter().next(),
+            status: intermediate_rep
+                .status
+                .into_iter()
+                .next()
+                .ok_or_else(|| "status missing in SnapshotInfo".to_string())?,
+            error: intermediate_rep.error.into_iter().next(),
         })
     }
 }
@@ -10313,6 +10347,54 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SnapshotInfo
             std::result::Result::Err(e) => std::result::Result::Err(format!(
                 r#"Unable to convert header: {hdr_value:?} to string: {e}"#
             )),
+        }
+    }
+}
+
+/// Publication state of a snapshot. `POST /sandboxes/{sandboxID}/snapshots` returns as soon as the durable record exists, with `publishing`; poll `GET /snapshots/{snapshotID}` until it becomes `ready` (launchable) or `failed` (see `error`). Snapshots committed before publication was tracked report `ready`.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum SnapshotStatus {
+    #[serde(rename = "publishing")]
+    Publishing,
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl validator::Validate for SnapshotStatus {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for SnapshotStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SnapshotStatus::Publishing => write!(f, "publishing"),
+            SnapshotStatus::Ready => write!(f, "ready"),
+            SnapshotStatus::Failed => write!(f, "failed"),
+        }
+    }
+}
+
+impl std::str::FromStr for SnapshotStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "publishing" => std::result::Result::Ok(SnapshotStatus::Publishing),
+            "ready" => std::result::Result::Ok(SnapshotStatus::Ready),
+            "failed" => std::result::Result::Ok(SnapshotStatus::Failed),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
         }
     }
 }

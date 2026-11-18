@@ -238,6 +238,7 @@ components:
         - diskSizeMB
         - createdAt
         - updatedAt
+        - status
       properties:
         snapshotID:
           type: string
@@ -283,6 +284,26 @@ components:
             ID of the sandbox this snapshot was captured from. Omitted for
             template snapshots and any record that was not produced by a
             sandbox capture.
+        status:
+          $ref: "#/components/schemas/SnapshotStatus"
+        error:
+          type: string
+          description: >
+            Why snapshot publication failed. Present only when `status` is
+            `failed`; omitted otherwise.
+
+    SnapshotStatus:
+      type: string
+      description: >
+        Publication state of a snapshot. `POST /sandboxes/{sandboxID}/snapshots`
+        returns as soon as the durable record exists, with `publishing`; poll
+        `GET /snapshots/{snapshotID}` until it becomes `ready` (launchable) or
+        `failed` (see `error`). Snapshots committed before publication was
+        tracked report `ready`.
+      enum:
+        - publishing
+        - ready
+        - failed
 
     EnvVars:
       additionalProperties:
@@ -3032,7 +3053,7 @@ paths:
   /sandboxes/{sandboxID}/snapshots:
     post:
       summary: Create snapshot
-      description: Create a persistent snapshot from the sandbox's current state. Snapshots can be used to create new sandboxes and persist beyond the original sandbox's lifetime.
+      description: Create a persistent snapshot from the sandbox's current state. Snapshots can be used to create new sandboxes and persist beyond the original sandbox's lifetime. The response returns as soon as the snapshot record is created, while layers upload in the background; the returned `status` is `publishing`. Poll `GET /snapshots/{snapshotID}` until `status` becomes `ready` or `failed`.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -3050,7 +3071,7 @@ paths:
               $ref: "#/components/schemas/SandboxSnapshotRequest"
       responses:
         "201":
-          description: Snapshot created successfully
+          description: Snapshot record created; publication runs in the background (status `publishing`). Poll GET /snapshots/{snapshotID} until `ready` or `failed`.
           content:
             application/json:
               schema:

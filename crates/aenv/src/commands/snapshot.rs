@@ -1,8 +1,15 @@
 use crate::client::{snapshots::SnapshotInfo, Client};
 use crate::output::{self, Format};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Args as ClapArgs, Subcommand};
+use std::thread;
+use std::time::Duration;
 use tabled::Tabled;
+
+/// How often `snapshot create` polls the publication until it resolves.
+/// The server owns the terminal state, so polling has no deadline: a
+/// publication only stops being `publishing` when it commits or fails.
+const PUBLICATION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(ClapArgs)]
 #[command(after_help = "Examples:
@@ -54,12 +61,24 @@ struct Row {
     snapshot_id: String,
     #[tabled(rename = "NAMES")]
     names: String,
+    #[tabled(rename = "STATUS")]
+    status: String,
     #[tabled(rename = "IMAGE REF")]
     image_ref: String,
 }
 
 fn create(client: &Client, sandbox_id: &str, name: Option<&str>) -> Result<()> {
-    let snapshot = client.create_snapshot(sandbox_id, name)?;
+    let mut snapshot = client.create_snapshot(sandbox_id, name)?;
+    while snapshot.status == "publishing" {
+        thread::sleep(PUBLICATION_POLL_INTERVAL);
+        snapshot = client.get_snapshot(&snapshot.snapshot_id)?;
+    }
+    if snapshot.status == "failed" {
+        let message = snapshot
+            .error
+            .unwrap_or_else(|| "unknown error".to_string());
+        bail!("Snapshot publication failed: {message}");
+    }
     println!("Created snapshot {}", snapshot.snapshot_id);
     if let Some(image_ref) = &snapshot.image_ref {
         println!("Image: {image_ref}");
@@ -75,6 +94,11 @@ fn list(client: &Client, sandbox_id: Option<&str>, format: Format) -> Result<()>
             "-".to_string()
         } else {
             snapshot.names.join(",")
+        },
+        status: if snapshot.status.is_empty() {
+            "ready".to_string()
+        } else {
+            snapshot.status.clone()
         },
         image_ref: snapshot
             .image_ref

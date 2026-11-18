@@ -28,6 +28,26 @@ fn snapshot_info_from_record(
 ) -> models::SnapshotInfo {
     let snapshot_id = record.id.to_string();
     let image_ref = record.published_rootfs_image_ref().map(str::to_owned);
+    // A commit is the terminal truth; `publication` carries progress and the
+    // failure message while the record is still pending.
+    let (status, error) = if record.committed.is_some() {
+        (models::SnapshotStatus::Ready, None)
+    } else {
+        match record.publication.as_ref() {
+            Some(publication) => match publication.status {
+                crate::snapshot::SnapshotPublicationStatus::Publishing => {
+                    (models::SnapshotStatus::Publishing, None)
+                }
+                crate::snapshot::SnapshotPublicationStatus::Failed => {
+                    (models::SnapshotStatus::Failed, publication.error.clone())
+                }
+                crate::snapshot::SnapshotPublicationStatus::Ready => {
+                    (models::SnapshotStatus::Ready, None)
+                }
+            },
+            None => (models::SnapshotStatus::Ready, None),
+        }
+    };
     let names = if let Some(alias) = record.alias {
         vec![alias.to_string()]
     } else {
@@ -54,6 +74,8 @@ fn snapshot_info_from_record(
         image_ref,
         repository,
         source_sandbox_id,
+        status,
+        error,
     }
 }
 

@@ -7,6 +7,15 @@ subcommands.
 
 Capture a persistent snapshot from a running sandbox. The snapshot can be used as a template to start new sandboxes with `aenv start`.
 
+The server persists a snapshot record and returns it as soon as capture
+commits, with `status: publishing`, while the layers upload in the
+background. `aenv snapshot create` polls the record until `status` becomes
+`ready` — and only then exits 0 — or `failed`, printing the server's error
+and exiting non-zero. The record is durable, so a client disconnect or CLI
+interrupt never cancels the upload; a server restart fails the publication
+with a visible "interrupted by server restart" error instead of leaving the
+snapshot `publishing` forever.
+
 ```bash
 aenv snapshot create <sandbox-id>
 aenv snapshot create <sandbox-id> --name my-base

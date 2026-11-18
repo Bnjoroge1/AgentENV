@@ -345,11 +345,16 @@ impl CandidateSet {
         self.extend_sorted(names, ids);
     }
 
-    /// Add every snapshot's names, then their IDs. See `extend_templates`.
+    /// Add every launchable snapshot's names, then their IDs. See
+    /// `extend_templates`. Publications still uploading or failed are never
+    /// launch targets; `status` is empty on servers that predate it.
     fn extend_snapshots(&mut self, snapshots: Vec<SnapshotInfo>) {
         let mut names = Vec::new();
         let mut ids = Vec::new();
         for snapshot in snapshots {
+            if !matches!(snapshot.status.as_str(), "" | "ready") {
+                continue;
+            }
             for name in &snapshot.names {
                 if !self.matches_prefix(name) {
                     continue;
@@ -514,6 +519,8 @@ mod tests {
             snapshot_id: id.to_string(),
             names: names.iter().map(|n| n.to_string()).collect(),
             image_ref: None,
+            status: "ready".to_string(),
+            error: None,
         }
     }
 

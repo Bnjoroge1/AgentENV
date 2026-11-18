@@ -21,8 +21,8 @@ use super::ApiImpl;
 use crate::image::ResolvedBlockImage;
 use crate::logging::LogLevel;
 use crate::snapshot::{
-    SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotRecord, SnapshotSource,
-    TemplateBuildErrorReason, TemplateBuildStatus,
+    SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotPublicationStatus, SnapshotRecord,
+    SnapshotSource, TemplateBuildErrorReason, TemplateBuildStatus,
 };
 use crate::template::{
     logs::{BuildLogEntry, BuildLogStore},
@@ -186,7 +186,24 @@ fn build_record_envd_version(record: &SnapshotRecord) -> String {
 pub(super) fn template_build_status(record: &SnapshotRecord) -> TemplateBuildStatus {
     match &record.source {
         SnapshotSource::Template { build } => build.status,
-        SnapshotSource::Sandbox { .. } => TemplateBuildStatus::Ready,
+        // Sandbox captures publish asynchronously: a record only launches
+        // once it is committed. Report its actual publication state instead
+        // of a blanket `Ready`, so this endpoint stops advertising snapshots
+        // that cannot launch yet (or ever, if the publish failed).
+        SnapshotSource::Sandbox { .. } => {
+            if record.committed.is_some() {
+                TemplateBuildStatus::Ready
+            } else if record
+                .publication
+                .as_ref()
+                .map(|publication| publication.status)
+                == Some(SnapshotPublicationStatus::Failed)
+            {
+                TemplateBuildStatus::Error
+            } else {
+                TemplateBuildStatus::Building
+            }
+        }
     }
 }
 
@@ -1216,7 +1233,7 @@ impl Templates<()> for ApiImpl {
 
 #[cfg(test)]
 mod tests {
-    use super::pipeline_build_error;
+    use super::{pipeline_build_error, template_build_status};
 
     #[test]
     fn pipeline_build_error_maps_invalid_input_to_bad_request() {
@@ -1240,5 +1257,54 @@ mod tests {
 
         assert_eq!(error.code, 400);
         assert!(error.message.contains("dup"));
+    }
+
+    fn sandbox_publish_metadata() -> crate::snapshot::SnapshotPublishMetadata {
+        crate::snapshot::SnapshotPublishMetadata {
+            source: crate::snapshot::SnapshotPublishSource::Sandbox {
+                source_sandbox_id: "src-sandbox".to_string(),
+                source_sandbox_metadata: None,
+            },
+            ..crate::snapshot::SnapshotPublishMetadata::mock()
+        }
+    }
+
+    #[test]
+    fn template_build_status_reports_building_while_a_sandbox_snapshot_publishes() {
+        let record =
+            crate::snapshot::SnapshotRecord::sandbox_publishing(&sandbox_publish_metadata(), None);
+        assert_eq!(
+            template_build_status(&record),
+            crate::snapshot::TemplateBuildStatus::Building
+        );
+    }
+
+    #[test]
+    fn template_build_status_reports_error_for_a_failed_sandbox_publication() {
+        let mut record =
+            crate::snapshot::SnapshotRecord::sandbox_publishing(&sandbox_publish_metadata(), None);
+        record.publication.as_mut().unwrap().status =
+            crate::snapshot::SnapshotPublicationStatus::Failed;
+        assert_eq!(
+            template_build_status(&record),
+            crate::snapshot::TemplateBuildStatus::Error
+        );
+    }
+
+    #[test]
+    fn template_build_status_reports_ready_for_a_committed_sandbox_snapshot() {
+        let metadata = sandbox_publish_metadata();
+        let mut record = crate::snapshot::SnapshotRecord::sandbox_publishing(&metadata, None);
+        record.mark_committed(
+            metadata.alias.clone(),
+            metadata.resources,
+            crate::snapshot::CommittedSnapshot::mock(),
+            metadata.source.clone(),
+            0,
+        );
+        assert_eq!(
+            template_build_status(&record),
+            crate::snapshot::TemplateBuildStatus::Ready
+        );
     }
 }

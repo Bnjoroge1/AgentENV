@@ -3,19 +3,19 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
 use futures::{stream, StreamExt};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::backends::build_snapshot_backend;
 use super::catalog::SnapshotCatalog;
 use super::p2p::SnapshotP2pArtifact;
-use super::publish::spawn_startup_manifest;
+use super::publish::{spawn_startup_manifest, SnapshotPublication};
+use super::resolver::SnapshotRuntimeResolver;
 use super::types::SNAPSHOT_ARTIFACT_LAYOUT;
-use super::{SnapshotListFilter, SnapshotPublication, SnapshotRuntimeResolver};
 use crate::p2p::P2pTransport;
 use crate::repository::Repository;
 use crate::snapshot::{
     ManagedLayer, OverlaybdLayerRef, RunnableSnapshot, SandboxSnapshotManifest, SnapshotId,
-    SnapshotPublishMetadata, SnapshotRecord,
+    SnapshotListFilter, SnapshotPublicationStatus, SnapshotPublishMetadata, SnapshotRecord,
 };
 
 /// Concurrency limit for publishing snapshot artifacts to P2P after commit.
@@ -81,6 +81,9 @@ pub struct SnapshotManager {
     /// `RUNNABLE_CACHE_CAPACITY` entries or the resolver's pinned-byte budget,
     /// so pins cannot grow past the artifact cache's size limit.
     runnable_cache: Arc<RwLock<HashMap<SnapshotId, CachedRunnable>>>,
+    /// Stable identity recorded as the publisher on pending sandbox-snapshot
+    /// records, so a restart sweep fails only publications this node owned.
+    publisher_node_id: Option<String>,
 }
 
 /// One cached template resolution plus the record revision it came from.
@@ -134,13 +137,95 @@ impl SnapshotManager {
             runtime_resolver,
             p2p_transport,
             runnable_cache: Arc::new(RwLock::new(HashMap::new())),
+            publisher_node_id: None,
         }
+    }
+
+    /// Records `node_id` as the publisher on pending sandbox-snapshot records
+    /// created through [`Self::begin_publication`].
+    pub fn with_publisher_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.publisher_node_id = Some(node_id.into());
+        self
     }
 
     /// Returns the configured durable repository so sibling resource catalogs
     /// can share the same PosixFS/OSS source of truth.
     pub fn repository(&self) -> Arc<dyn Repository> {
         Arc::clone(&self.repository)
+    }
+
+    /// Writes the durable pending record a sandbox-capture publication is
+    /// tracked by, before its layers exist in the repository. A poll answers
+    /// `publishing` from this record while the detached publication runs.
+    ///
+    /// Fails fast when the id is already taken or the alias belongs to a live
+    /// snapshot, the same errors a synchronous publish reports up front.
+    pub async fn begin_publication(
+        &self,
+        metadata: &SnapshotPublishMetadata,
+    ) -> crate::repository::RepositoryResult<SnapshotRecord> {
+        let pending = SnapshotRecord::sandbox_publishing(metadata, self.publisher_node_id.clone());
+        self.repository.create(pending).await
+    }
+
+    /// Marks the pending publication `id` as failed with `error` visible to
+    /// polls. A no-op once the record committed or disappeared.
+    pub async fn fail_publication(
+        &self,
+        id: &SnapshotId,
+        error: String,
+    ) -> crate::repository::RepositoryResult<()> {
+        self.repository.mark_publication_error(id, error).await
+    }
+
+    /// Fails pending publications owned by this node. Publications cannot
+    /// resume after a restart: their layer bytes live only in the dead
+    /// process's capture root, so the record would sit in `publishing`
+    /// forever and a poll would never finish.
+    ///
+    /// Records published by other live nodes are left alone: the publisher
+    /// identity stored by [`Self::begin_publication`] scopes the sweep. A
+    /// record with no publisher identity at all is also failed here rather
+    /// than skipped: every node that ships this recovery sweep always
+    /// configures an identity (`server.rs` sets one unconditionally), so no
+    /// node will ever again write `publisher_node_id: None` and no future
+    /// sweep could claim it as its own by matching identities. Leaving it
+    /// `publishing` would hang every poll on it forever, exactly the bug
+    /// this recovery exists to prevent.
+    pub async fn fail_interrupted_publications(&self) -> anyhow::Result<u64> {
+        let records = self
+            .repository
+            .list(SnapshotListFilter::sandbox_snapshots(None, None))
+            .await
+            .context("list sandbox snapshot records for publication recovery")?;
+        let mut failed = 0u64;
+        for record in records {
+            let Some(publication) = record.publication.as_ref() else {
+                continue;
+            };
+            let owned_by_this_node = match publication.publisher_node_id.as_ref() {
+                Some(publisher) => Some(publisher) == self.publisher_node_id.as_ref(),
+                None => true,
+            };
+            if record.committed.is_some()
+                || publication.status != SnapshotPublicationStatus::Publishing
+                || !owned_by_this_node
+            {
+                continue;
+            }
+            self.repository
+                .mark_publication_error(
+                    &record.id,
+                    "snapshot publication interrupted by server restart".to_string(),
+                )
+                .await
+                .with_context(|| {
+                    format!("fail interrupted snapshot publication '{}'", record.id)
+                })?;
+            info!(snapshot_id = %record.id, "failed snapshot publication interrupted by server restart");
+            failed += 1;
+        }
+        Ok(failed)
     }
 
     pub async fn create(
@@ -248,9 +333,10 @@ impl SnapshotManager {
                 .find_map(|committed_drive| match committed_drive {
                     crate::snapshot::CommittedAttachedDrive::Overlaybd {
                         drive_id, layers, ..
-                    } if drive_id == &drive.drive_id => {
-                        Some((committed_layer_digests(layers), managed_layer_uuids(layers)))
-                    }
+                    } if drive_id == &drive.drive_id => Some((
+                        committed_layer_digests(layers.as_slice()),
+                        managed_layer_uuids(layers.as_slice()),
+                    )),
                     _ => None,
                 })
                 .unwrap_or_default();
@@ -440,7 +526,10 @@ mod tests {
     use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
     use crate::snapshot::mock::write_mock_built_artifacts;
     use crate::snapshot::p2p::fixed_artifact_key;
-    use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotPublishMetadata};
+    use crate::snapshot::{
+        SnapshotAlias, SnapshotId, SnapshotPublicationStatus, SnapshotPublishMetadata,
+        SnapshotPublishSource, SnapshotRecord,
+    };
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -568,6 +657,92 @@ mod tests {
             .await
             .expect("load after delete should work")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_configured_with_a_node_identity_fails_ownerless_publications() {
+        // Mirrors `server.rs`, which always configures a node identity
+        // before running recovery; a manager left with `publisher_node_id:
+        // None` would not exercise the configuration that actually ships.
+        let tempdir = TempDir::new().expect("tempdir should exist");
+        let manager = test_manager(tempdir.path()).with_publisher_node_id("node-a");
+
+        let sandbox_metadata = |id: SnapshotId| SnapshotPublishMetadata {
+            id,
+            source: SnapshotPublishSource::Sandbox {
+                source_sandbox_id: "src-sandbox".to_string(),
+                source_sandbox_metadata: None,
+            },
+            ..SnapshotPublishMetadata::mock()
+        };
+
+        let own = sandbox_metadata(SnapshotId::generate());
+        manager
+            .begin_publication(&own)
+            .await
+            .expect("begin own publication");
+
+        let foreign_record = SnapshotRecord::sandbox_publishing(
+            &sandbox_metadata(SnapshotId::generate()),
+            Some("node-b".to_string()),
+        );
+        let foreign_id = foreign_record.id.clone();
+        manager
+            .repository()
+            .create(foreign_record)
+            .await
+            .expect("seed foreign record");
+
+        // No node will ever again write a publisher-less record, and no
+        // future sweep could match one by identity, so it must be failed
+        // too instead of being left to hang every poll forever.
+        let ownerless_record =
+            SnapshotRecord::sandbox_publishing(&sandbox_metadata(SnapshotId::generate()), None);
+        let ownerless_id = ownerless_record.id.clone();
+        manager
+            .repository()
+            .create(ownerless_record)
+            .await
+            .expect("seed ownerless record");
+
+        let failed = manager
+            .fail_interrupted_publications()
+            .await
+            .expect("recovery sweep should work");
+        assert_eq!(
+            failed, 2,
+            "this node's own and the ownerless record are failed"
+        );
+
+        let own_after = manager
+            .get(own.id.to_string())
+            .await
+            .unwrap()
+            .expect("own record remains");
+        assert_eq!(
+            own_after.publication.unwrap().status,
+            SnapshotPublicationStatus::Failed
+        );
+
+        let ownerless_after = manager
+            .get(ownerless_id.to_string())
+            .await
+            .unwrap()
+            .expect("ownerless record remains");
+        assert_eq!(
+            ownerless_after.publication.unwrap().status,
+            SnapshotPublicationStatus::Failed
+        );
+
+        let foreign_after = manager
+            .get(foreign_id.to_string())
+            .await
+            .unwrap()
+            .expect("foreign record remains");
+        assert_eq!(
+            foreign_after.publication.unwrap().status,
+            SnapshotPublicationStatus::Publishing
+        );
     }
 
     #[tokio::test]

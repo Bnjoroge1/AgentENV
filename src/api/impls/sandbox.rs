@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -24,8 +25,8 @@ use crate::sandbox::{
 };
 use crate::sandbox::{BaseSandboxNetworkPolicy, SandboxNetworkEgressPolicy, SandboxNetworkPolicy};
 use crate::snapshot::{
-    CommittedSnapshot, SnapshotAlias, SnapshotId, SnapshotPublishMetadata, SnapshotPublishSource,
-    SnapshotRecord, SnapshotVolume,
+    CommittedSnapshot, SnapshotAlias, SnapshotId, SnapshotManager, SnapshotPublishMetadata,
+    SnapshotPublishSource, SnapshotRecord, SnapshotVolume,
 };
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 use crate::volume::{VolumeManager, VolumeMode};
@@ -1398,6 +1399,38 @@ impl ApiImpl {
             }
         }
     }
+    /// Runs one committed capture's publication in a task detached from the
+    /// request: dropping the returned handle (or the HTTP connection behind
+    /// it) never cancels the publish. Failures land on the durable record
+    /// where polls report them, so a lost error response never loses the
+    /// error.
+    pub(crate) fn spawn_snapshot_publication<F, P>(
+        &self,
+        timer: SandboxStageTimer,
+        metadata: SnapshotPublishMetadata,
+        publish: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnOnce(Arc<SnapshotManager>, SnapshotPublishMetadata) -> P + Send + 'static,
+        P: Future<Output = crate::repository::RepositoryResult<SnapshotRecord>> + Send + 'static,
+    {
+        let snapshot_manager = Arc::clone(&self.snapshot_manager);
+        let snapshot_id = metadata.id.clone();
+        tokio::spawn(async move {
+            let result = timer
+                .time("publish", publish(Arc::clone(&snapshot_manager), metadata))
+                .await;
+            if let Err(err) = result {
+                warn!(snapshot_id = %snapshot_id, error = %err, "snapshot publication failed");
+                if let Err(mark) = snapshot_manager
+                    .fail_publication(&snapshot_id, err.to_string())
+                    .await
+                {
+                    warn!(snapshot_id = %snapshot_id, error = %mark, "failed to record snapshot publication failure");
+                }
+            }
+        })
+    }
 }
 
 #[async_trait]
@@ -2676,37 +2709,39 @@ impl Sandboxes<()> for ApiImpl {
             }
         };
 
-        let published = match timer
+        let publish_metadata = SnapshotPublishMetadata {
+            id: SnapshotId::generate(),
+            alias,
+            source: SnapshotPublishSource::Sandbox {
+                source_sandbox_id: capture.metadata.id.to_string(),
+                source_sandbox_metadata: capture.metadata.user_metadata.clone(),
+            },
+            context: capture.metadata.context.clone(),
+            startup: capture.metadata.startup.clone(),
+            resources: capture.metadata.resources,
+            runtime_versions: capture.metadata.runtime_versions.clone(),
+            virtualization_mode: capture.metadata.virtualization_mode,
+            image_configs: capture.metadata.image_configs.clone(),
+            volume_snapshots,
+            custom_extension_params: capture.metadata.custom_extension_params.clone(),
+        };
+
+        // Write the durable record the publication is tracked by before it
+        // starts, then detach the upload: the request answers `publishing`
+        // while the publish task runs to completion regardless of whether the
+        // client is still connected.
+        let pending = match timer
             .time(
-                "publish",
-                crate::sandbox::publish_captured(
-                    &self.snapshot_manager,
-                    SnapshotPublishMetadata {
-                        id: SnapshotId::generate(),
-                        alias: alias.clone(),
-                        source: SnapshotPublishSource::Sandbox {
-                            source_sandbox_id: capture.metadata.id.to_string(),
-                            source_sandbox_metadata: capture.metadata.user_metadata.clone(),
-                        },
-                        context: capture.metadata.context.clone(),
-                        startup: capture.metadata.startup.clone(),
-                        resources: capture.metadata.resources,
-                        runtime_versions: capture.metadata.runtime_versions.clone(),
-                        virtualization_mode: capture.metadata.virtualization_mode,
-                        image_configs: capture.metadata.image_configs.clone(),
-                        volume_snapshots,
-                        custom_extension_params: capture.metadata.custom_extension_params.clone(),
-                    },
-                    capture.captured_snapshot,
-                ),
+                "begin_publication",
+                self.snapshot_manager.begin_publication(&publish_metadata),
             )
             .await
         {
-            Ok(snapshot) => snapshot,
+            Ok(record) => record,
             Err(err) => {
                 let error =
                     Self::bad_request_for_repository_build_error(&err).unwrap_or_else(|| {
-                        warn!(error = ?err, %sandbox_id, "failed to publish captured snapshot");
+                        warn!(error = ?err, %sandbox_id, "failed to open snapshot publication");
                         Self::error(500, err.to_string())
                     });
                 return Ok(Self::client_or_server_response(
@@ -2716,10 +2751,21 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
+        let captured_snapshot = capture.captured_snapshot;
+        self.spawn_snapshot_publication(
+            timer,
+            publish_metadata,
+            move |snapshot_manager, metadata| async move {
+                crate::sandbox::publish_captured(&snapshot_manager, metadata, captured_snapshot)
+                    .await
+            },
+        );
 
-        let info = models::SnapshotInfo::from(published);
-
-        Ok(SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(info))
+        Ok(
+            SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(
+                models::SnapshotInfo::from(pending),
+            ),
+        )
     }
 
     async fn sandboxes_sandbox_id_refreshes_post(
@@ -3738,5 +3784,322 @@ mod metrics_contract_tests {
         assert!(valid_metrics_interval(Some(0), Some(i64::MAX as u64)));
         assert!(!valid_metrics_interval(Some(u64::MAX), None));
         assert!(!valid_metrics_interval(Some(2), Some(1)));
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use anyhow::Result;
+    use std::time::Instant;
+
+    use crate::api::impls::image_build::tests::test_api;
+    use crate::sandbox::CapturedSandboxSnapshot;
+    use crate::snapshot::mock::write_mock_built_artifacts;
+    use crate::snapshot::{SandboxSnapshotManifest, SnapshotCatalog, SnapshotPublicationStatus};
+    use crate::volume::VolumeLimits;
+
+    async fn publication_api() -> Result<(tempfile::TempDir, ApiImpl, SandboxSnapshotManifest)> {
+        let (root, api, _) = test_api(VolumeLimits::default()).await?;
+        let (_, _, manifest) = write_mock_built_artifacts(&root.path().join("publish-artifacts"))?;
+        Ok((root, api, manifest))
+    }
+
+    fn publish_metadata() -> SnapshotPublishMetadata {
+        SnapshotPublishMetadata {
+            source: SnapshotPublishSource::Sandbox {
+                source_sandbox_id: "src-sandbox".to_string(),
+                source_sandbox_metadata: None,
+            },
+            ..SnapshotPublishMetadata::mock()
+        }
+    }
+
+    /// The POST can answer while layers are still uploading, and dropping the
+    /// spawned task's handle — what disconnecting the request does to the
+    /// handler future — never cancels the publication.
+    #[tokio::test]
+    async fn detached_publication_outlives_the_request_handle() -> Result<()> {
+        let (_root, api, manifest) = publication_api().await?;
+        let metadata = publish_metadata();
+        let snapshot_id = metadata.id.clone();
+        let pending = api.snapshot_manager.begin_publication(&metadata).await?;
+        assert!(pending.committed.is_none());
+
+        // The gate holds the publish open the way a multi-GiB upload does.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = api.spawn_snapshot_publication(
+            SandboxStageTimer::new("snapshot"),
+            metadata,
+            move |snapshot_manager, metadata| async move {
+                entered_tx
+                    .send(())
+                    .expect("test is waiting for the publish");
+                release_rx.await.expect("test must release the publish");
+                crate::sandbox::publish_captured(
+                    &snapshot_manager,
+                    metadata,
+                    CapturedSandboxSnapshot::new(manifest, ()),
+                )
+                .await
+            },
+        );
+
+        // The request is answered while the publish is still parked.
+        entered_rx.await?;
+        let record = api
+            .snapshot_manager
+            .get(snapshot_id.to_string())
+            .await?
+            .expect("pending record is durable");
+        assert!(record.committed.is_none());
+        assert_eq!(
+            record.publication.as_ref().map(|p| p.status),
+            Some(SnapshotPublicationStatus::Publishing)
+        );
+        let info = models::SnapshotInfo::from(record);
+        assert_eq!(info.status, models::SnapshotStatus::Publishing);
+
+        // Disconnecting the client drops the request handle; the publish must
+        // still run to completion once it is released.
+        drop(handle);
+        release_tx
+            .send(())
+            .expect("publish task must still be alive");
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let record = api
+                .snapshot_manager
+                .get(snapshot_id.to_string())
+                .await?
+                .expect("snapshot record remains");
+            if record.committed.is_some() {
+                assert_eq!(
+                    record.publication.as_ref().map(|p| p.status),
+                    Some(SnapshotPublicationStatus::Ready)
+                );
+                return Ok(());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "publication did not commit after the request handle was dropped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A failed publication lands on the durable record with its error, so a
+    /// poll reports `failed` plus the message instead of hanging or 404ing.
+    #[tokio::test]
+    async fn failed_publication_is_visible_on_the_record() -> Result<()> {
+        let (root, api, manifest) = publication_api().await?;
+        let metadata = publish_metadata();
+        let snapshot_id = metadata.id.clone();
+        api.snapshot_manager.begin_publication(&metadata).await?;
+
+        // Remove the captured artifacts so the real publish path fails on the
+        // missing layer files, the same way an upload that cannot start dies.
+        std::fs::remove_dir_all(root.path().join("publish-artifacts"))?;
+        let handle = api.spawn_snapshot_publication(
+            SandboxStageTimer::new("snapshot"),
+            metadata,
+            move |snapshot_manager, metadata| async move {
+                crate::sandbox::publish_captured(
+                    &snapshot_manager,
+                    metadata,
+                    CapturedSandboxSnapshot::new(manifest, ()),
+                )
+                .await
+            },
+        );
+        handle.await?;
+
+        let record = api
+            .snapshot_manager
+            .get(snapshot_id.to_string())
+            .await?
+            .expect("failed record stays");
+        assert!(record.committed.is_none());
+        let publication = record
+            .publication
+            .as_ref()
+            .expect("publication info remains");
+        assert_eq!(publication.status, SnapshotPublicationStatus::Failed);
+        assert!(publication.error.is_some());
+        let expected_error = publication.error.clone();
+        let info = models::SnapshotInfo::from(record);
+        assert_eq!(info.status, models::SnapshotStatus::Failed);
+        assert_eq!(info.error, expected_error);
+        Ok(())
+    }
+
+    /// Restart recovery fails only the interrupted publications this node
+    /// owned; another node's live publish is untouched, and a failed record
+    /// still answers polls with its error.
+    #[tokio::test]
+    async fn recovery_fails_only_this_nodes_interrupted_publications() -> Result<()> {
+        let (_root, api, _manifest) = publication_api().await?;
+        let metadata = publish_metadata();
+        let snapshot_id = metadata.id.clone();
+        api.snapshot_manager.begin_publication(&metadata).await?;
+
+        // A publication another node is still running.
+        let mut foreign = publish_metadata();
+        foreign.id = SnapshotId::generate();
+        let foreign_record =
+            SnapshotRecord::sandbox_publishing(&foreign, Some("other-node".to_string()));
+        let foreign_id = foreign_record.id.clone();
+        api.snapshot_manager
+            .repository()
+            .create(foreign_record)
+            .await?;
+
+        let failed = api.snapshot_manager.fail_interrupted_publications().await?;
+        assert_eq!(failed, 1);
+
+        let record = api
+            .snapshot_manager
+            .get(snapshot_id.to_string())
+            .await?
+            .expect("record remains");
+        let publication = record.publication.as_ref().expect("publication info");
+        assert_eq!(publication.status, SnapshotPublicationStatus::Failed);
+        assert_eq!(
+            publication.error.as_deref(),
+            Some("snapshot publication interrupted by server restart")
+        );
+
+        let foreign = api
+            .snapshot_manager
+            .get(foreign_id.to_string())
+            .await?
+            .expect("foreign record remains");
+        assert_eq!(
+            foreign.publication.as_ref().map(|p| p.status),
+            Some(SnapshotPublicationStatus::Publishing)
+        );
+        Ok(())
+    }
+
+    /// Deleting a sandbox snapshot while its upload is still running must not
+    /// let the late-finishing publish resurrect it: `SnapshotCatalog::delete`
+    /// removes the pre-created pending record (and any committed files), so
+    /// `commit`'s fallback for an unknown id must not recreate a snapshot
+    /// that can reference files the delete already removed.
+    #[tokio::test]
+    async fn deleting_a_publishing_snapshot_via_the_snapshot_route_is_not_resurrected() -> Result<()>
+    {
+        use agentenv_http_server::apis::snapshots::{Snapshots, SnapshotsSnapshotIdDeleteResponse};
+
+        let (_root, api, manifest) = publication_api().await?;
+        let metadata = publish_metadata();
+        let snapshot_id = metadata.id.clone();
+        api.snapshot_manager.begin_publication(&metadata).await?;
+
+        let response = api
+            .snapshots_snapshot_id_delete(
+                &Method::DELETE,
+                &Host::from(http::uri::Authority::from_static("localhost")),
+                &CookieJar::new(),
+                &super::super::Claims,
+                &models::SnapshotsSnapshotIdDeletePathParams {
+                    snapshot_id: snapshot_id.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            response,
+            SnapshotsSnapshotIdDeleteResponse::Status204_TheSnapshotWasDeletedSuccessfully
+        ));
+        assert!(api
+            .snapshot_manager
+            .get(snapshot_id.to_string())
+            .await?
+            .is_none());
+
+        // The upload that started before the delete finishes afterward.
+        let handle = api.spawn_snapshot_publication(
+            SandboxStageTimer::new("snapshot"),
+            metadata,
+            move |snapshot_manager, metadata| async move {
+                crate::sandbox::publish_captured(
+                    &snapshot_manager,
+                    metadata,
+                    CapturedSandboxSnapshot::new(manifest, ()),
+                )
+                .await
+            },
+        );
+        handle.await?;
+
+        assert!(
+            api.snapshot_manager
+                .get(snapshot_id.to_string())
+                .await?
+                .is_none(),
+            "a late-finishing publish must not resurrect a deleted snapshot"
+        );
+        Ok(())
+    }
+
+    /// Same race, reached through the template deletion route: `DELETE
+    /// /templates/{id}` also calls `SnapshotManager::delete` for any record,
+    /// sandbox-sourced ones included.
+    #[tokio::test]
+    async fn deleting_a_publishing_snapshot_via_the_template_route_is_not_resurrected() -> Result<()>
+    {
+        use agentenv_http_server::apis::templates::{Templates, TemplatesTemplateIdDeleteResponse};
+
+        let (_root, api, manifest) = publication_api().await?;
+        let metadata = publish_metadata();
+        let snapshot_id = metadata.id.clone();
+        api.snapshot_manager.begin_publication(&metadata).await?;
+
+        let response = api
+            .templates_template_id_delete(
+                &Method::DELETE,
+                &Host::from(http::uri::Authority::from_static("localhost")),
+                &CookieJar::new(),
+                &super::super::Claims,
+                &models::TemplatesTemplateIdDeletePathParams {
+                    template_id: snapshot_id.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            response,
+            TemplatesTemplateIdDeleteResponse::Status204_TheTemplateWasDeletedSuccessfully
+        ));
+        assert!(api
+            .snapshot_manager
+            .get(snapshot_id.to_string())
+            .await?
+            .is_none());
+
+        let handle = api.spawn_snapshot_publication(
+            SandboxStageTimer::new("snapshot"),
+            metadata,
+            move |snapshot_manager, metadata| async move {
+                crate::sandbox::publish_captured(
+                    &snapshot_manager,
+                    metadata,
+                    CapturedSandboxSnapshot::new(manifest, ()),
+                )
+                .await
+            },
+        );
+        handle.await?;
+
+        assert!(
+            api.snapshot_manager
+                .get(snapshot_id.to_string())
+                .await?
+                .is_none(),
+            "a late-finishing publish must not resurrect a deleted snapshot"
+        );
+        Ok(())
     }
 }

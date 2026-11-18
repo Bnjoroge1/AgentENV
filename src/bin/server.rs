@@ -179,7 +179,9 @@ async fn main() -> anyhow::Result<()> {
         .snapshot
         .p2p_enabled
         .then(|| Arc::clone(&p2p_transport));
-    let snapshot_manager = Arc::new(SnapshotManager::new(snapshot_p2p_transport)?);
+    let snapshot_manager = Arc::new(
+        SnapshotManager::new(snapshot_p2p_transport)?.with_publisher_node_id(identity.id.clone()),
+    );
     let cluster_cpu_arc: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     let template_builder = Arc::new(TemplateBuilder::with_cpu_config(Arc::clone(
         &cluster_cpu_arc,
@@ -317,7 +319,7 @@ async fn main() -> anyhow::Result<()> {
 
     let api_impl = Arc::new(ApiImpl::new(
         Arc::clone(&orchestrator),
-        snapshot_manager,
+        Arc::clone(&snapshot_manager),
         template_builder,
         Arc::new(image_resolver),
         volume_manager,
@@ -327,6 +329,12 @@ async fn main() -> anyhow::Result<()> {
     ));
     if let Err(error) = api_impl.recover_image_builds().await {
         warn!(error = %format_args!("{error:#}"), "build recovery unavailable; will retry after startup");
+    }
+    // A restart killed any publication this node was running, and nothing
+    // resumes it: fail those records so polls stop waiting. Other nodes'
+    // in-flight publications are left alone via their stored publisher id.
+    if let Err(error) = snapshot_manager.fail_interrupted_publications().await {
+        warn!(error = %format_args!("{error:#}"), "snapshot publication recovery failed; stale records may stay in publishing");
     }
     let app = server::new(Arc::clone(&api_impl));
     let shutdown_orchestrator = Arc::clone(&orchestrator);
