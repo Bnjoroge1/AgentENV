@@ -318,6 +318,13 @@ pub struct FirecrackerConfig {
     /// When set (non-empty), enables stdout/stderr capture and Firecracker logging
     /// to `firecracker.log` in the same directory. Unset/empty disables all three.
     pub log_level: Option<String>,
+    /// Optional host CPU affinity for Firecracker vCPU threads, as a cpuset
+    /// string (e.g. "0-15" or "0,2,4,6"). When set, the Firecracker process is
+    /// spawned with `sched_setaffinity`, which its vCPU threads inherit. Use to
+    /// pin sandboxes to performance cores on hybrid hosts (e.g. Intel P/E).
+    /// Unset leaves scheduling to the kernel across all cores.
+    #[config(env = "AENV_FIRECRACKER_CPU_AFFINITY")]
+    pub cpu_affinity: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

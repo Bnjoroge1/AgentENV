@@ -169,6 +169,10 @@ impl FirecrackerInstance {
 
         cmd.stdout(stdout).stderr(stderr);
 
+        let cpu_affinity = crate::cfg::ConfigManager::global_config()
+            .firecracker
+            .cpu_affinity
+            .clone();
         let child = crate::privileges::spawn_tokio_command_scoped(cmd, &[], move || {
             if let Some(netns) = netns {
                 // SAFETY: `netns` is an open network namespace descriptor and
@@ -177,6 +181,12 @@ impl FirecrackerInstance {
                 if rc != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+            }
+            if let Some(cpus) = cpu_affinity.as_deref() {
+                // Pin the process (and its vCPU threads, which inherit the
+                // mask) to the configured host cores. On hybrid CPUs this keeps
+                // latency-sensitive vCPUs off efficiency cores.
+                apply_cpu_affinity(cpus)?;
             }
             Ok(())
         })
@@ -647,6 +657,50 @@ impl FirecrackerInstance {
     }
 }
 
+/// Parse a cpuset string ("0-15", "0,2,4", "0-3,8-11") into a CPU set.
+fn parse_cpu_affinity(cpus: &str) -> std::io::Result<libc::cpu_set_t> {
+    let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    unsafe { libc::CPU_ZERO(&mut set) };
+    let mut count = 0usize;
+    for part in cpus.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(std::io::Error::other("empty cpu id"));
+        }
+        let (lo, hi) = match part.split_once('-') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (part, part),
+        };
+        let lo: usize = lo
+            .parse()
+            .map_err(|_| std::io::Error::other(format!("invalid cpu id '{lo}'")))?;
+        let hi: usize = hi
+            .parse()
+            .map_err(|_| std::io::Error::other(format!("invalid cpu id '{hi}'")))?;
+        if hi < lo || hi >= libc::CPU_SETSIZE as usize {
+            return Err(std::io::Error::other(format!("invalid cpu range '{part}'")));
+        }
+        for cpu in lo..=hi {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(std::io::Error::other("empty cpu affinity set"));
+    }
+    Ok(set)
+}
+
+/// Apply a parsed cpuset to the current process via `sched_setaffinity`.
+fn apply_cpu_affinity(cpus: &str) -> std::io::Result<()> {
+    let set = parse_cpu_affinity(cpus)?;
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Drop for FirecrackerInstance {
     fn drop(&mut self) {
         let mut had_child = false;
@@ -710,6 +764,33 @@ mod tests {
     use super::*;
     use std::process::Command as StdCommand;
     use tempfile::tempdir;
+
+    fn cpu_is_set(set: &libc::cpu_set_t, cpu: usize) -> bool {
+        unsafe { libc::CPU_ISSET(cpu, set) }
+    }
+
+    #[test]
+    fn parses_cpu_affinity_ranges_and_lists() -> Result<()> {
+        let set = parse_cpu_affinity("0-3,8,10-11")?;
+        for cpu in [0, 1, 2, 3, 8, 10, 11] {
+            assert!(cpu_is_set(&set, cpu), "cpu {cpu} should be set");
+        }
+        for cpu in [4, 5, 6, 7, 9, 12] {
+            assert!(!cpu_is_set(&set, cpu), "cpu {cpu} should not be set");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_cpu_affinity_strings() {
+        for invalid in ["", " ", "abc", "1-", "-1", "4-2", "0,,", "999999"] {
+            assert!(
+                parse_cpu_affinity(invalid).is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+        assert!(parse_cpu_affinity("0").is_ok());
+    }
 
     #[tokio::test]
     async fn wait_for_ready_times_out_when_socket_never_appears() {
