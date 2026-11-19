@@ -270,6 +270,117 @@ pub struct AppConfig {
     pub network: NetworkConfig,
     #[config(nested)]
     pub custom_extension: CustomExtensionConfig,
+    #[config(nested)]
+    pub memory_autoscaling: MemoryAutoscalingConfig,
+    #[config(nested)]
+    pub usage_metering: UsageMeteringConfig,
+}
+
+/// Balloon controller operating mode for [`MemoryAutoscalingConfig::mode`].
+/// `Observe` computes the same decisions
+/// as `Enforce` but never issues a `PATCH /balloon` — it is the production
+/// shadow mode operators run first to validate the controller's decisions
+/// against real traffic before trusting it to move memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryControllerMode {
+    /// Move the balloon (the default).
+    #[default]
+    Enforce,
+    /// Compute and record the decision, never move the balloon.
+    Observe,
+}
+
+/// Live per-sandbox memory rightsizing through the virtio-balloon device.
+///
+/// Disabled by default. Free page reporting (and DAMON reclaim inside the
+/// guest) already return unused guest memory to the host without it; the
+/// controller exists to impose a *ceiling* on guest-usable memory in `Auto`
+/// mode, or a fixed cap in `Manual` mode. It is fail-safe by construction:
+/// every target is clamped to `[0, total - min_usable_mib]` in `Auto` mode,
+/// steps are bounded, and `deflate_on_oom` stays armed in the guest.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Config)]
+pub struct MemoryAutoscalingConfig {
+    /// Move the balloon at all. `false` still enables the statistics queue at
+    /// boot (see `stats_interval_s`) so a later enable needs no rebake.
+    #[config(default = false)]
+    pub enabled: bool,
+    /// `enforce` issues `PATCH /balloon`; `observe` computes and records the
+    /// decision it would have made and never moves the balloon (production
+    /// shadow mode).
+    #[config(default = "enforce")]
+    pub mode: MemoryControllerMode,
+    /// Balloon statistics refresh interval, also the controller tick, in
+    /// seconds. Applied to the device at boot even when `enabled = false`,
+    /// because Firecracker cannot enable statistics after a VM starts. A VM
+    /// restored from a snapshot baked with `0` never has statistics; the
+    /// controller then degrades to `Manual`-only and logs once. `0` disables
+    /// statistics permanently for newly booted VMs.
+    #[config(default = 5u64)]
+    pub stats_interval_s: u64,
+    /// Inflate when guest-available memory exceeds this (MiB).
+    #[config(default = 1024u32)]
+    pub high_watermark_mib: u32,
+    /// Deflate when guest-available memory drops below this (MiB).
+    #[config(default = 256u32)]
+    pub low_watermark_mib: u32,
+    /// Maximum balloon growth per tick (MiB); bounds reclaim speed so a guest
+    /// that just freed a large chunk is not shrunk in one step.
+    #[config(default = 256u32)]
+    pub inflate_step_mib: u32,
+    /// Guest-usable floor the controller never crosses in `Auto` mode (MiB).
+    #[config(default = 256u32)]
+    pub min_usable_mib: u32,
+    /// Ticks the controller holds off inflation after a guest memory-pressure
+    /// signal (OOM kill or allocation stall in the balloon stats).
+    #[config(default = 12u32)]
+    pub pressure_cooldown_ticks: u32,
+    /// Hard ceiling on reclaim speed (MiB per minute), applied on top of the
+    /// per-tick `inflate_step_mib` cap.
+    #[config(default = 1024u32)]
+    pub max_reclaim_mib_per_minute: u32,
+}
+
+impl Default for MemoryAutoscalingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: MemoryControllerMode::Enforce,
+            stats_interval_s: 5,
+            high_watermark_mib: 1024,
+            low_watermark_mib: 256,
+            inflate_step_mib: 256,
+            min_usable_mib: 256,
+            pressure_cooldown_ticks: 12,
+            max_reclaim_mib_per_minute: 1024,
+        }
+    }
+}
+
+/// Host-side resource metering for billing (`GET /sandboxes/{id}/usage`).
+///
+/// Measures the Firecracker VMM process from `/proc`, never the guest: CPU
+/// time from `/proc/<pid>/stat`, resident memory from `/proc/<pid>/status`,
+/// integrated over time. Cumulative counters are monotonic per meter
+/// generation, so a consumer bills by differencing two readings. Counters are
+/// persisted with a paused sandbox; a node crash that loses them is visible as
+/// a `meterGeneration` bump rather than a silent restart from zero.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Config)]
+pub struct UsageMeteringConfig {
+    #[config(default = true)]
+    pub enabled: bool,
+    /// Sampling interval in milliseconds (clamped to 100..=10000).
+    #[config(default = 1000u64)]
+    pub interval_ms: u64,
+}
+
+impl Default for UsageMeteringConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_ms: 1000,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Config)]

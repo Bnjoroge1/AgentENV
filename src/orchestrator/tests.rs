@@ -33,9 +33,10 @@ use crate::sandbox::mock::{
     MockAction, MockBackendFactory, MockBehavior, MockOperation, MockSandboxBackend, MockSnapshot,
 };
 use crate::sandbox::{
-    BaseSandboxNetworkPolicy, PausedSandboxState, RuntimeArtifactSet, SandboxLaunchConfig,
-    SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy, SandboxNetworkPolicy,
-    SandboxRuntimeInfo,
+    register_usage_source, BaseSandboxNetworkPolicy, MeterStart, PausedSandboxState,
+    RuntimeArtifactSet, SandboxLaunchConfig, SandboxLogEntry, SandboxMetric,
+    SandboxNetworkEgressPolicy, SandboxNetworkPolicy, SandboxRuntimeInfo, SandboxUsageMeter,
+    UsageReadSource,
 };
 use crate::snapshot::RunnableSnapshot;
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
@@ -7251,5 +7252,70 @@ async fn sandbox_logs_filters_inherited_history_and_does_not_hold_runtime_lock()
     );
     release.notify_one();
     assert!(task.await.unwrap()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_usage_reads_bypass_a_held_sandbox_lock() -> Result<()> {
+    let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::default());
+    let held = SandboxId::new();
+    let other = SandboxId::new();
+    for id in [held, other] {
+        orchestrator
+            .store
+            .add(SandboxMetadata {
+                id,
+                state: SandboxState::Running,
+                ..Default::default()
+            })
+            .await?;
+    }
+    let handle: SandboxHandle = Arc::new(Mutex::new(Box::new(MockSandboxBackend::new(Arc::new(
+        MockBehavior::default(),
+    )))));
+    orchestrator
+        .sandboxes
+        .write()
+        .await
+        .insert(held, handle.clone());
+
+    // One real /proc-readable process backs both meters.
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30")
+        .spawn()
+        .map_err(anyhow::Error::from)?;
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).map_err(anyhow::Error::from)?);
+    let mut registrations = Vec::new();
+    for id in [held, other] {
+        let meter =
+            SandboxUsageMeter::spawn(id, pid, Duration::from_millis(100), MeterStart::Fresh)
+                .expect("meter starts on the test process");
+        let source = Arc::new(UsageReadSource::new(id, 2, 1024));
+        source.set_meter(Some(meter.host_handle()));
+        registrations.push(register_usage_source(id, source));
+    }
+
+    // Holding a sandbox's backend lock is what a pause/snapshot does for
+    // seconds; the batch must answer both ids from the meter registry anyway.
+    let guard = handle.lock().await;
+    let (held_usage, other_usage) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            orchestrator.sandbox_usage_for_batch(held),
+            orchestrator.sandbox_usage_for_batch(other)
+        )
+    })
+    .await
+    .expect("batch reads must never wait for a held sandbox lock");
+
+    assert!(
+        held_usage.is_ok(),
+        "the held sandbox still reports its meter"
+    );
+    assert!(other_usage.is_ok(), "another tenant is not delayed");
+    drop(guard);
+    drop(registrations);
+    let _ = child.kill();
+    let _ = child.wait();
     Ok(())
 }

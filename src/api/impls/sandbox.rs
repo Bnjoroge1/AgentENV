@@ -16,7 +16,7 @@ use crate::image::ResolvedBlockImage;
 use crate::orchestrator::{
     validate_user_metadata, CreateSandboxRequest, NewTimeout, OrchestratorError,
     ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource, SandboxListFilter,
-    SandboxMetadata, SandboxState, SandboxTimeoutAction,
+    SandboxMetadata, SandboxOperation, SandboxState, SandboxTimeoutAction, UsageReadFailure,
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::sandbox::custom_extension::HookStatusError;
@@ -1691,7 +1691,7 @@ impl Sandboxes<()> for ApiImpl {
         query: &models::SandboxesMetricsGetQueryParams,
     ) -> Result<SandboxesMetricsGetResponse, ()> {
         use SandboxesMetricsGetResponse::*;
-        let ids = match parse_metrics_ids(&query.sandbox_ids) {
+        let ids = match parse_sandbox_ids(&query.sandbox_ids, 100) {
             Ok(ids) => ids,
             Err(message) => return Ok(Status400_BadRequest(ApiImpl::error(400, message))),
         };
@@ -1798,6 +1798,66 @@ impl Sandboxes<()> for ApiImpl {
             }
             Err(error) => Ok(Status500_ServerError(error.into())),
         }
+    }
+
+    async fn sandboxes_sandbox_id_usage_get(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path: &models::SandboxesSandboxIdUsageGetPathParams,
+    ) -> Result<SandboxesSandboxIdUsageGetResponse, ()> {
+        use SandboxesSandboxIdUsageGetResponse::*;
+        let Ok(id) = SandboxId::parse_str(&path.sandbox_id) else {
+            return Ok(Status404_NotFound(sandbox_not_found(&path.sandbox_id)));
+        };
+        match self.orchestrator.sandbox_usage(id).await {
+            Ok(usage) => Ok(Status200_SuccessfullyReturnedTheSandboxUsage(usage.into())),
+            Err(OrchestratorError::SandboxNotFound(_)) => {
+                Ok(Status404_NotFound(sandbox_not_found(&path.sandbox_id)))
+            }
+            Err(OrchestratorError::InvalidSandboxState { state, .. })
+                if !matches!(state, SandboxState::Running) =>
+            {
+                Ok(Status409_Conflict(ApiImpl::error(
+                    409,
+                    "sandbox is not running: usage is measured for a live sandbox only; collect the final reading before pausing or deleting it",
+                )))
+            }
+            Err(OrchestratorError::SandboxOperationFailed {
+                operation: SandboxOperation::ReadUsage,
+                ..
+            }) => Ok(Status409_Conflict(ApiImpl::error(
+                409,
+                "sandbox has no usage meter",
+            ))),
+            Err(error) => Ok(Status500_ServerError(error.into())),
+        }
+    }
+
+    async fn sandboxes_usage_get(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        query: &models::SandboxesUsageGetQueryParams,
+    ) -> Result<SandboxesUsageGetResponse, ()> {
+        use SandboxesUsageGetResponse::*;
+        let ids = match parse_sandbox_ids(&query.sandbox_ids, 256) {
+            Ok(ids) => ids,
+            Err(message) => return Ok(Status400_BadRequest(ApiImpl::error(400, message))),
+        };
+        let (usage, missing, missing_reasons) =
+            collect_sandbox_usage(&ids, |id| self.orchestrator.sandbox_usage_for_batch(id)).await;
+        Ok(Status200_SuccessfullyReturnedTheSandboxUsageBatch(
+            models::SandboxUsageBatch {
+                usage,
+                missing,
+                missing_reasons,
+            },
+        ))
     }
 
     async fn sandboxes_get(
@@ -3711,6 +3771,78 @@ mod tests {
     }
 }
 
+impl From<crate::sandbox::SandboxUsage> for models::SandboxUsage {
+    fn from(usage: crate::sandbox::SandboxUsage) -> Self {
+        let started_at = chrono::DateTime::parse_from_rfc3339(&usage.started_at)
+            .map(|time| time.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let sampled_at = chrono::DateTime::parse_from_rfc3339(&usage.sampled_at)
+            .map(|time| time.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let terminated_at = usage
+            .terminated_at
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|time| time.with_timezone(&chrono::Utc));
+        let mut memory = models::SandboxUsageMemory::new(
+            usage.memory.resident_bytes as i64,
+            usage.memory.anon_bytes as i64,
+            usage.memory.file_bytes as i64,
+            usage.memory.shmem_bytes as i64,
+            usage.memory.swap_bytes as i64,
+            usage.memory.private_bytes as i64,
+            usage.memory.peak_resident_bytes as i64,
+            usage.memory.high_water_bytes as i64,
+            usage.memory.resident_byte_seconds,
+            usage.memory.private_byte_seconds,
+        );
+        memory.balloon = usage.memory.balloon.map(|balloon| {
+            let mut generated = models::SandboxUsageBalloon::new(
+                balloon.policy,
+                balloon.mode,
+                balloon.target_mib as i32,
+                balloon.observed_target_mib as i32,
+                balloon.stats_available,
+            );
+            generated.actual_mib = balloon
+                .actual_mib
+                .map(|value| Nullable::Present(value as i32));
+            generated.stats_age_ms = balloon
+                .stats_age_ms
+                .map(|value| Nullable::Present(value as i64));
+            generated
+        });
+        let mut generated = models::SandboxUsage::new(
+            usage.sandbox_id,
+            usage.meter_version as i32,
+            i64::try_from(usage.meter_generation).unwrap_or(i64::MAX),
+            usage.state,
+            started_at,
+            sampled_at,
+            usage.running_ms as i64,
+            usage.vcpu_count as i32,
+            usage.configured_memory_mib as i32,
+            models::SandboxUsageCpu::new(
+                usage.cpu.usage_usec as i64,
+                usage.cpu.user_usec as i64,
+                usage.cpu.system_usec as i64,
+                usage.cpu.guest_usec as i64,
+            ),
+            memory,
+            models::SandboxUsageSampling::new(
+                usage.sampling.interval_ms as i32,
+                usage.sampling.samples as i64,
+                usage.sampling.failed_samples as i64,
+                usage.sampling.late_samples as i64,
+                usage.sampling.max_gap_ms as i64,
+                usage.sampling.degraded,
+            ),
+        );
+        generated.terminated_at = terminated_at.map(Nullable::Present);
+        generated
+    }
+}
+
 impl From<crate::sandbox::SandboxMetric> for models::SandboxMetric {
     fn from(sample: crate::sandbox::SandboxMetric) -> Self {
         Self::new(
@@ -3733,37 +3865,80 @@ fn valid_metrics_interval(start: Option<u64>, end: Option<u64>) -> bool {
         && !matches!((start, end), (Some(s), Some(e)) if s > e)
 }
 
-fn parse_metrics_ids(values: &[String]) -> Result<Vec<SandboxId>, &'static str> {
+/// Parse the `sandbox_ids` query parameter: one comma-separated list of
+/// distinct sandbox IDs, at most `limit` of them.
+fn parse_sandbox_ids(values: &[String], limit: usize) -> Result<Vec<SandboxId>, String> {
     if values.len() != 1 {
-        return Err("sandbox_ids must be a single comma-separated list");
+        return Err("sandbox_ids must be a single comma-separated list".to_string());
     }
     let ids: Vec<_> = values[0].split(',').collect();
-    if ids.len() > 100 {
-        return Err("sandbox_ids must contain at most 100 IDs");
+    if ids.len() > limit {
+        return Err(format!("sandbox_ids must contain at most {limit} IDs"));
     }
     let mut seen = HashSet::new();
     let mut parsed = Vec::new();
     for id in ids {
-        let id =
-            SandboxId::parse_str(id).map_err(|_| "sandbox_ids must contain valid sandbox IDs")?;
+        let id = SandboxId::parse_str(id)
+            .map_err(|_| "sandbox_ids must contain valid sandbox IDs".to_string())?;
         if !seen.insert(id) {
-            return Err("sandbox_ids must contain distinct IDs");
+            return Err("sandbox_ids must contain distinct IDs".to_string());
         }
         parsed.push(id);
     }
     Ok(parsed)
 }
 
+/// Fetch one reading per requested id, preserving request order.
+///
+/// An id without a reading is reported in `missing` with a stable reason code,
+/// so a caller can tell a paused sandbox (no longer billable), a deleted one,
+/// and a metering failure apart. One bad id never fails a batch a billing
+/// reader depends on.
+async fn collect_sandbox_usage<F, Fut>(
+    ids: &[SandboxId],
+    fetch: F,
+) -> (
+    Vec<models::SandboxUsage>,
+    Vec<String>,
+    HashMap<String, String>,
+)
+where
+    F: Fn(SandboxId) -> Fut,
+    Fut: Future<Output = std::result::Result<crate::sandbox::SandboxUsage, UsageReadFailure>>,
+{
+    let mut usage = Vec::with_capacity(ids.len());
+    let mut missing = Vec::new();
+    let mut missing_reasons = HashMap::new();
+    for &id in ids {
+        match fetch(id).await {
+            Ok(reading) => usage.push(reading.into()),
+            Err(failure) => {
+                let id = id.to_string();
+                missing.push(id.clone());
+                missing_reasons.insert(id, failure.reason().to_string());
+            }
+        }
+    }
+    (usage, missing, missing_reasons)
+}
+
 #[cfg(test)]
 mod metrics_contract_tests {
     use super::*;
+
+    fn joined_ids(count: usize) -> String {
+        (0..count)
+            .map(|_| SandboxId::new().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 
     #[test]
     fn sandbox_metrics_validates_csv_and_interval() {
         let a = SandboxId::new();
         let b = SandboxId::new();
         assert_eq!(
-            parse_metrics_ids(&[format!("{a},{b}")]).unwrap(),
+            parse_sandbox_ids(&[format!("{a},{b}")], 100).unwrap(),
             vec![a, b]
         );
         let alternate_a = a.to_string().replace('-', "");
@@ -3776,13 +3951,19 @@ mod metrics_contract_tests {
             vec![format!("{a},{alternate_a}")],
             vec![format!("{a},")],
             vec![a.to_string(), b.to_string()],
-            vec![(0..101)
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>()
-                .join(",")],
+            vec![joined_ids(101)],
         ] {
-            assert!(parse_metrics_ids(&values).is_err());
+            assert!(parse_sandbox_ids(&values, 100).is_err());
         }
+        // /sandboxes/metrics keeps its own limit of 100.
+        assert_eq!(
+            parse_sandbox_ids(&[joined_ids(100)], 100).unwrap().len(),
+            100
+        );
+        assert_eq!(
+            parse_sandbox_ids(&[joined_ids(256)], 256).unwrap().len(),
+            256
+        );
         assert!(valid_metrics_interval(Some(0), Some(i64::MAX as u64)));
         assert!(!valid_metrics_interval(Some(u64::MAX), None));
         assert!(!valid_metrics_interval(Some(2), Some(1)));
@@ -4103,5 +4284,171 @@ mod publication_tests {
             "a late-finishing publish must not resurrect a deleted snapshot"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod usage_batch_contract_tests {
+    use super::*;
+
+    fn sample_usage(sandbox_id: SandboxId) -> crate::sandbox::SandboxUsage {
+        crate::sandbox::SandboxUsage {
+            sandbox_id: sandbox_id.to_string(),
+            meter_version: 1,
+            meter_generation: 2,
+            state: "running".to_string(),
+            started_at: "2026-01-01T00:00:00.000Z".to_string(),
+            sampled_at: "2026-01-01T00:00:10.000Z".to_string(),
+            terminated_at: None,
+            running_ms: 10_000,
+            vcpu_count: 2,
+            configured_memory_mib: 512,
+            cpu: crate::sandbox::SandboxUsageCpu {
+                usage_usec: 123,
+                user_usec: 100,
+                system_usec: 23,
+                guest_usec: 90,
+            },
+            memory: crate::sandbox::SandboxUsageMemory {
+                resident_bytes: 1024,
+                anon_bytes: 512,
+                file_bytes: 256,
+                shmem_bytes: 0,
+                swap_bytes: 0,
+                private_bytes: 512,
+                peak_resident_bytes: 1024,
+                high_water_bytes: 1024,
+                resident_byte_seconds: "10".to_string(),
+                private_byte_seconds: "5".to_string(),
+                balloon: None,
+            },
+            sampling: crate::sandbox::SandboxUsageSampling {
+                interval_ms: 1000,
+                samples: 10,
+                failed_samples: 0,
+                late_samples: 0,
+                max_gap_ms: 1000,
+                degraded: false,
+            },
+        }
+    }
+
+    #[test]
+    fn batch_ids_enforce_distinctness_and_the_256_limit() {
+        let a = SandboxId::new();
+        let b = SandboxId::new();
+        assert_eq!(
+            parse_sandbox_ids(&[format!("{a},{b}")], 256).unwrap(),
+            vec![a, b]
+        );
+        for values in [
+            vec![],
+            vec!["".into()],
+            vec!["not-a-uuid".into()],
+            vec![format!("{a},not-a-uuid")],
+            vec![format!("{a},{a}")],
+            vec![format!("{a},")],
+            vec![a.to_string(), b.to_string()],
+        ] {
+            assert!(parse_sandbox_ids(&values, 256).is_err());
+        }
+        assert_eq!(
+            parse_sandbox_ids(&[], 256).unwrap_err(),
+            "sandbox_ids must be a single comma-separated list"
+        );
+        assert_eq!(
+            parse_sandbox_ids(&[String::new()], 256).unwrap_err(),
+            "sandbox_ids must contain valid sandbox IDs"
+        );
+        assert_eq!(
+            parse_sandbox_ids(&[format!("{a},{a}")], 256).unwrap_err(),
+            "sandbox_ids must contain distinct IDs"
+        );
+        let at_limit = (0..256)
+            .map(|_| SandboxId::new().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            parse_sandbox_ids(std::slice::from_ref(&at_limit), 256)
+                .unwrap()
+                .len(),
+            256
+        );
+        let over_limit = format!("{},{}", at_limit, SandboxId::new());
+        assert_eq!(
+            parse_sandbox_ids(&[over_limit], 256).unwrap_err(),
+            "sandbox_ids must contain at most 256 IDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_keeps_request_order_and_reports_missing_ids_with_reasons() {
+        let running = SandboxId::new();
+        let unknown = SandboxId::new();
+        let paused = SandboxId::new();
+        let unmetered = SandboxId::new();
+        let broken = SandboxId::new();
+        let ids = [running, unknown, paused, unmetered, broken];
+
+        let (usage, missing, missing_reasons) = collect_sandbox_usage(&ids, |id| async move {
+            match id {
+                id if id == running => Ok(sample_usage(id)),
+                id if id == unknown => Err(UsageReadFailure::NotFound),
+                id if id == paused => Err(UsageReadFailure::NotRunning(SandboxState::Paused)),
+                id if id == unmetered => Err(UsageReadFailure::Unmetered),
+                _ => Err(UsageReadFailure::Error),
+            }
+        })
+        .await;
+
+        assert_eq!(
+            usage,
+            vec![models::SandboxUsage::from(sample_usage(running))]
+        );
+        assert_eq!(
+            missing,
+            vec![
+                unknown.to_string(),
+                paused.to_string(),
+                unmetered.to_string(),
+                broken.to_string(),
+            ]
+        );
+        assert_eq!(
+            missing_reasons,
+            HashMap::from([
+                (unknown.to_string(), "not_found".to_string()),
+                (paused.to_string(), "not_running".to_string()),
+                (unmetered.to_string(), "unmetered".to_string()),
+                (broken.to_string(), "error".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn batch_always_carries_both_arrays_and_the_reason_map() {
+        let batch = models::SandboxUsageBatch {
+            usage: Vec::new(),
+            missing: Vec::new(),
+            missing_reasons: HashMap::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&batch).unwrap(),
+            serde_json::json!({"usage": [], "missing": [], "missingReasons": {}})
+        );
+        let missing_id = SandboxId::new().to_string();
+        let missing_only = models::SandboxUsageBatch {
+            usage: Vec::new(),
+            missing: vec![missing_id.clone()],
+            missing_reasons: HashMap::from([(missing_id, "not_running".to_string())]),
+        };
+        assert_eq!(
+            serde_json::to_value(&missing_only).unwrap()["usage"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            serde_json::to_value(&missing_only).unwrap()["missingReasons"],
+            serde_json::json!({ missing_only.missing[0].clone(): "not_running" })
+        );
     }
 }

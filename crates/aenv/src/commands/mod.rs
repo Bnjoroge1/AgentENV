@@ -17,6 +17,7 @@ pub mod storage;
 pub mod template;
 pub mod timeout;
 pub mod upload;
+pub mod usage;
 pub mod volume;
 
 use crate::client::Client;

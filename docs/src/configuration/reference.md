@@ -911,6 +911,43 @@ and are then re-fetched on demand.
 | `concurrency` | integer | `4` | Maximum number of in-flight block remote reads within a single remote layer. `1` keeps the historical serial behavior. Must be greater than zero. |
 | `max_inflight_blocks` | integer | `16` | Cap on concurrently downloading chunks enforced by each file-cache backend's download scheduler, shared by every concurrent layer download on that backend; bounds total scratch memory to `max_inflight_blocks` × the download chunk size (`block_size`). The value is fixed when the backend is created from the global config; a per-image `download` override never resizes the scheduler-owned cap (the first mismatch per scheduler is logged as `max_inflight_blocks_override_ignored`). Must be greater than zero. |
 
+## `[memory_autoscaling]`
+
+Live per-sandbox memory rightsizing through the virtio-balloon device. Disabled
+by default; free page reporting (and DAMON reclaim inside the guest) already
+return unused guest memory to the host without it. The controller is fail-safe:
+every target is clamped to `[0, total - min_usable_mib]` in `Auto` mode, steps
+are bounded, and `deflate_on_oom` stays armed in the guest. See
+[Memory Autoscaling](../concepts/sandboxes/working.md).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Move the balloon at all. `false` still enables the statistics queue at boot (see `stats_interval_s`) so a later enable needs no rebake. |
+| `mode` | string | `"enforce"` | `enforce` issues `PATCH /balloon`; `observe` computes and records the decision it would have made and never moves the balloon (production shadow mode). |
+| `stats_interval_s` | integer | `5` | Balloon statistics refresh interval, also the controller tick, in seconds. Applied at boot even when `enabled = false`, because Firecracker cannot enable statistics after a VM starts. A VM restored from a snapshot baked with `0` never has statistics; the controller then degrades to `Manual`-only and logs once. `0` disables statistics permanently for newly booted VMs. |
+| `high_watermark_mib` | integer | `1024` | Inflate when guest-available memory exceeds this (MiB). |
+| `low_watermark_mib` | integer | `256` | Deflate when guest-available memory drops below this (MiB). |
+| `inflate_step_mib` | integer | `256` | Maximum balloon growth per tick (MiB); bounds reclaim speed so a guest that just freed a large chunk is not shrunk in one step. |
+| `min_usable_mib` | integer | `256` | Guest-usable floor the controller never crosses in `Auto` mode (MiB). |
+| `pressure_cooldown_ticks` | integer | `12` | Ticks the controller holds off inflation after a guest memory-pressure signal (OOM kill or allocation stall in the balloon stats). |
+| `max_reclaim_mib_per_minute` | integer | `1024` | Hard ceiling on reclaim speed (MiB per minute), applied on top of the per-tick `inflate_step_mib` cap. |
+
+## `[usage_metering]`
+
+Host-side resource metering for billing (`GET /sandboxes/{id}/usage`). Measures
+the Firecracker VMM process from `/proc`, never the guest: CPU time from
+`/proc/<pid>/stat`, resident memory from `/proc/<pid>/status`, integrated over
+time. Cumulative counters are monotonic per meter generation, so a consumer
+bills by differencing two readings. Counters are persisted with a paused
+sandbox; a node crash that loses them is visible as a `meterGeneration` bump
+rather than a silent restart from zero. See
+[Usage Metering](../concepts/usage-metering.md).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `true` | Enable the per-sandbox usage meter. Sandboxes on a node with metering disabled answer the usage API with `unmetered`. |
+| `interval_ms` | integer | `1000` | Sampling interval in milliseconds (clamped to 100..=10000). |
+
 ## `[template_build]`
 
 Managed Dockerfile builder resources. The first Dockerfile

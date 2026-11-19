@@ -18,6 +18,7 @@ use super::config::{
     FirecrackerRuntimePolicy, FirecrackerSandboxConfig, FirecrackerSnapshotConfig,
     PersistentSnapshotRootGuard, MAX_EXTRA_DRIVES,
 };
+use super::memory_controller::MemoryController;
 use super::mmds::MmdsMetadata;
 use super::overlaybd_snapshot::{
     build_mem_snapshot_image_config, convert_dirty_memory_to_overlaybd,
@@ -25,6 +26,10 @@ use super::overlaybd_snapshot::{
 };
 use super::pool::{warm_stdio_paths, FirecrackerPool};
 use super::resources::SandboxResources;
+use super::usage::{
+    register_usage_source, MeterStart, SandboxUsageMeter, UsageReadSource, UsageSourceRegistration,
+};
+use super::usage_meter::{UsageMeter, UsageMeterCheckpoint, UsageSnapshot};
 use super::FirecrackerInstance;
 use crate::sandbox::custom_extension::{
     CustomExtensionClient, CustomExtensionHookGuard, CustomExtensionParams,
@@ -36,8 +41,10 @@ use crate::drive::DriveManager;
 use crate::overlaybd::OverlaybdCompactOutput;
 use crate::sandbox::access::EnvdAccessToken;
 use crate::sandbox::backend::{
-    CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend, SandboxCaptureError,
-    SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxRuntimeInfo,
+    CapturedSandboxSnapshot, MemoryControllerMode, PausedSandboxState, SandboxBackend,
+    SandboxCaptureError, SandboxCaptureResult, SandboxExecutor, SandboxForkResult, SandboxForkSpec,
+    SandboxMemoryPolicy, SandboxMemoryStatus, SandboxRuntimeInfo, SandboxUsage,
+    SandboxUsageBalloon, SandboxUsageCpu, SandboxUsageMemory, SandboxUsageSampling,
 };
 use crate::sandbox::envd::EnvdInstance;
 use crate::sandbox::extra_drive::{prepare_extra_drives, DriveMount, ExtraDrivePrepareMode};
@@ -186,6 +193,42 @@ pub struct FirecrackerSandbox {
     runtime_policy: FirecrackerRuntimePolicy,
     resources: SandboxResources,
     current_network_policy: Option<SandboxNetworkPolicy>,
+    /// Current guest-usable memory policy. Initialized from the launch
+    /// config (or the backend default) and updated via `set_memory_policy`;
+    /// persisted into snapshots on pause.
+    current_memory_policy: Option<SandboxMemoryPolicy>,
+    /// Live balloon controller task handle. `None` while paused/stopped;
+    /// spawned after `start()`, aborted (via `Drop`) before pause/snapshot.
+    memory_controller: Option<MemoryController>,
+    /// Live host-side usage meter for this sandbox's VMM process. `None`
+    /// before start and after a terminal state.
+    usage_meter: Option<SandboxUsageMeter>,
+    /// Counters carried across a pause: present while paused/stopped so the
+    /// sandbox keeps reporting its last reading and a resume continues the
+    /// same cumulative totals.
+    usage_checkpoint: Option<UsageMeterCheckpoint>,
+    /// Whether this handle is a brand-new VM or the continuation of a paused
+    /// one. Only matters when a meter starts without a checkpoint: a new VM
+    /// starts at generation 1, while a paused continuation whose counters are
+    /// missing must announce a new generation instead of pretending to be
+    /// fresh.
+    usage_origin: UsageOrigin,
+    /// True while the sandbox should have a live meter (running). A running
+    /// sandbox whose meter failed to attach reports no reading at all rather
+    /// than serving its stale paused checkpoint as if it were current.
+    usage_meter_expected: bool,
+    /// Registry entry that lets a usage read sample through the meter's own
+    /// lock without taking the sandbox lock (which pause/snapshot/fork hold
+    /// for seconds).
+    usage_source: Arc<UsageReadSource>,
+    /// Removes [`Self::usage_source`] from the registry when the sandbox
+    /// handle is dropped.
+    _usage_source_registration: UsageSourceRegistration,
+    /// vCPUs the VM was last known to run with (from the launch config or a
+    /// resumed machine's `/machine-config`).
+    vcpu_count: u32,
+    /// Guest memory in MiB the VM was last known to run with.
+    mem_size_mib: u32,
     /// Current custom extension params. Initialized from the launch config and
     /// updated via `update_custom_extension_params`; persisted into snapshots
     /// on pause.
@@ -231,24 +274,66 @@ pub struct FirecrackerCaptureArtifacts {
 #[derive(Clone, Debug)]
 pub struct FirecrackerPausedState {
     snapshot_config: FirecrackerSnapshotConfig,
+    /// Cumulative usage counters frozen at pause. Persisted beside the
+    /// snapshot config so a resume continues the same meters instead of
+    /// restarting them from zero, and so a pause/resume cycle can never erase
+    /// usage a caller will be billed for.
+    usage: Option<UsageMeterCheckpoint>,
 }
 
 impl FirecrackerPausedState {
     pub fn new(snapshot_config: FirecrackerSnapshotConfig) -> Self {
-        Self { snapshot_config }
+        Self {
+            snapshot_config,
+            usage: None,
+        }
+    }
+
+    pub(crate) fn with_usage(
+        snapshot_config: FirecrackerSnapshotConfig,
+        usage: Option<UsageMeterCheckpoint>,
+    ) -> Self {
+        Self {
+            snapshot_config,
+            usage,
+        }
     }
 
     pub fn decode(_artifact_root: PathBuf, state: serde_json::Value) -> Result<Self> {
+        // The usage checkpoint rides as a sibling key; serde ignores unknown
+        // fields when reading the snapshot config, so older records (and
+        // records written by older builds) keep decoding. A record that is
+        // present but unreadable is NOT silently the same as an absent one:
+        // it starts the resumed meter in a new generation, and the operator
+        // must be able to see why.
+        let usage = match state.get("usageMeter").cloned() {
+            Some(value) => match serde_json::from_value(value) {
+                Ok(usage) => Some(usage),
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "paused sandbox usage checkpoint is unreadable; the resumed meter will start a new generation"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
         let snapshot_config: FirecrackerSnapshotConfig =
             serde_json::from_value(state).context("deserialize Firecracker paused state")?;
         snapshot_config
             .validate_persisted()
             .context("validate Firecracker paused state artifacts")?;
-        Ok(Self::new(snapshot_config))
+        Ok(Self::with_usage(snapshot_config, usage))
     }
 
     pub fn snapshot_config(&self) -> &FirecrackerSnapshotConfig {
         &self.snapshot_config
+    }
+
+    /// Usage counters frozen when this sandbox was paused, if it was metered.
+    pub(crate) fn usage(&self) -> Option<UsageMeterCheckpoint> {
+        self.usage.clone()
     }
 }
 
@@ -268,7 +353,17 @@ impl PausedSandboxState for FirecrackerPausedState {
     }
 
     fn encode(&self) -> Result<serde_json::Value> {
-        serde_json::to_value(&self.snapshot_config).context("serialize Firecracker paused state")
+        let mut value = serde_json::to_value(&self.snapshot_config)
+            .context("serialize Firecracker paused state")?;
+        if let Some(object) = value.as_object_mut() {
+            if let Some(usage) = &self.usage {
+                object.insert(
+                    "usageMeter".to_string(),
+                    serde_json::to_value(usage).context("serialize paused usage checkpoint")?,
+                );
+            }
+        }
+        Ok(value)
     }
 
     fn runtime_artifacts(&self) -> RuntimeArtifactSet {
@@ -420,7 +515,11 @@ impl SandboxBackend for FirecrackerSandbox {
             }
         };
         info!(sandbox_id = %self.id, pause_ms, "sandbox paused");
-        Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
+        let usage = self.take_usage_checkpoint();
+        Ok(Arc::new(FirecrackerPausedState::with_usage(
+            snapshot_config,
+            usage,
+        )))
     }
 
     async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
@@ -439,7 +538,7 @@ impl SandboxBackend for FirecrackerSandbox {
                     .await
             }
         };
-        FirecrackerSandbox::resume(self)
+        self.resume_with_metering()
             .await
             .map_err(SandboxCaptureError::terminal)?;
 
@@ -476,7 +575,19 @@ impl SandboxBackend for FirecrackerSandbox {
             .await
             .map_err(SandboxCaptureError::recoverable)?;
 
-        if let Err(error) = self.fc_instance.pause().await {
+        // The VM must stay paused while its drives are snapshotted. Freeze
+        // the meter for the same window (after the pause succeeds) so paused
+        // time is never added to `runningMs`.
+        if let Err(error) = Self::flush_pause_and_freeze(
+            std::future::ready(Ok(())),
+            self.fc_instance.pause(),
+            &mut self.usage_meter_expected,
+            &mut self.usage_meter,
+            &mut self.usage_checkpoint,
+            &self.usage_source,
+        )
+        .await
+        {
             return self.recover_capture_failure("volume snapshot", error).await;
         }
 
@@ -484,7 +595,7 @@ impl SandboxBackend for FirecrackerSandbox {
             return self.recover_capture_failure("volume snapshot", error).await;
         }
 
-        FirecrackerSandbox::resume(self)
+        self.resume_with_metering()
             .await
             .map_err(SandboxCaptureError::terminal)
     }
@@ -499,7 +610,7 @@ impl SandboxBackend for FirecrackerSandbox {
             Err(error) => return self.recover_capture_failure("fork snapshot", error).await,
         };
 
-        FirecrackerSandbox::resume(self)
+        self.resume_with_metering()
             .await
             .map_err(SandboxCaptureError::terminal)?;
 
@@ -575,7 +686,9 @@ impl SandboxBackend for FirecrackerSandbox {
     }
 
     async fn resume(&mut self) -> Result<()> {
-        FirecrackerSandbox::resume(self).await
+        // Resuming in place after a failed pause leaves a VM that the capture
+        // path stopped metering; restart it with everything else.
+        self.resume_with_metering().await
     }
 
     async fn stop(&mut self) -> Result<()> {
@@ -689,6 +802,65 @@ impl SandboxBackend for FirecrackerSandbox {
 
     fn update_custom_extension_params(&mut self, params: Option<CustomExtensionParams>) {
         self.current_custom_extension_params = params;
+    }
+
+    async fn set_memory_policy(&mut self, policy: SandboxMemoryPolicy) -> Result<()> {
+        if let SandboxMemoryPolicy::Manual { usable_mib } = policy {
+            anyhow::ensure!(
+                usable_mib >= 1 && usable_mib <= self.mem_size_mib,
+                "usable_mib must be between 1 and the configured guest memory ({} MiB)",
+                self.mem_size_mib
+            );
+        }
+        if self.memory_controller.is_none() {
+            anyhow::bail!("sandbox has no live memory device; start it first");
+        }
+        self.current_memory_policy = Some(policy);
+        if let Some(controller) = &self.memory_controller {
+            controller.set_policy(policy);
+        }
+        Ok(())
+    }
+
+    fn memory_status(&self) -> Option<SandboxMemoryStatus> {
+        let policy = self.current_memory_policy?;
+        let mode = self.memory_controller.as_ref()?.mode();
+        self.memory_controller
+            .as_ref()
+            .map(|controller| controller.status(self.mem_size_mib, policy, mode))
+    }
+
+    fn host_pid(&self) -> Option<nix::unistd::Pid> {
+        self.fc_instance.pid().ok()
+    }
+
+    fn usage_snapshot(&self) -> Option<SandboxUsage> {
+        // A running sandbox whose meter could not attach must not answer from
+        // its paused checkpoint: a frozen reading timestamped at the pause
+        // looks stale to the consumer and hides the metering failure. Report
+        // no reading instead, so the caller settles it as missing.
+        if self.usage_meter.is_none() && self.usage_meter_expected {
+            return None;
+        }
+        let snapshot = match (&self.usage_meter, &self.usage_checkpoint) {
+            (Some(meter), _) => meter.snapshot(),
+            (None, Some(checkpoint)) => {
+                let meter = UsageMeter::restore_from_checkpoint(
+                    checkpoint,
+                    SandboxUsageMeter::configured_interval(),
+                )
+                .ok()?;
+                meter.snapshot(Instant::now())
+            }
+            (None, None) => return None,
+        };
+        Some(usage_from_snapshot(
+            self.id,
+            self.vcpu_count,
+            self.mem_size_mib,
+            snapshot,
+            self.memory_status(),
+        ))
     }
 }
 
@@ -830,7 +1002,7 @@ impl FirecrackerSandbox {
         if capture_error.is_terminal() {
             return Err(capture_error);
         }
-        if let Err(resume_error) = FirecrackerSandbox::resume(self).await {
+        if let Err(resume_error) = self.resume_with_metering().await {
             return Err(SandboxCaptureError::terminal(anyhow::anyhow!(
                 "{operation} failed and sandbox could not be resumed: {capture_error}; resume error: {resume_error:#}"
             )));
@@ -1042,8 +1214,15 @@ impl FirecrackerSandbox {
 
     /// Mark this handle as continuing the same VM (paused-state resume) so the
     /// readiness gate does not reseal it.
+    ///
+    /// This is also the meter-continuation marker: a resume continues the
+    /// paused sandbox's counters, and a resume whose record carries none must
+    /// report a new generation rather than a fresh generation 1. Every other
+    /// launch (template create, fork child) is a brand-new VM and starts at
+    /// generation 1.
     pub(crate) fn without_clone_reseal(mut self) -> Self {
         self.reseal_mode = ResealMode::Skip;
+        self.usage_origin = UsageOrigin::PausedContinuation;
         self
     }
 
@@ -1165,7 +1344,7 @@ impl FirecrackerSandbox {
         self.prepare_tools_drive().await?;
         self.launch.validate()?;
         trace!("launch config validated");
-        match &self.launch {
+        let result = match &self.launch {
             LaunchMode::Fresh(config) => {
                 let result = self.start_fresh(config.clone()).await;
                 if result.is_err() {
@@ -1180,7 +1359,205 @@ impl FirecrackerSandbox {
             // must retain them, and a failed create-from-snapshot is released
             // by the orchestrator only after it has stopped the backend.
             LaunchMode::Resume(config) => self.start_resume(config.clone()).await,
+        };
+        result?;
+        // A resumed VM's shape lives in the snapshot state, not in this
+        // config; read it back once so status and usage report real numbers.
+        self.refresh_vm_shape().await;
+        self.spawn_memory_controller();
+        self.start_usage_meter();
+        Ok(())
+    }
+
+    /// Read the running VM's vCPU/memory shape back from Firecracker.
+    ///
+    /// Best effort: a failure only leaves the launch-time values in place.
+    async fn refresh_vm_shape(&mut self) {
+        match self.fc_instance.machine_config().await {
+            Ok(machine) => {
+                if machine.vcpu_count > 0 {
+                    self.vcpu_count = machine.vcpu_count as u32;
+                }
+                if machine.mem_size_mib > 0 {
+                    self.mem_size_mib = machine.mem_size_mib as u32;
+                }
+            }
+            Err(error) => {
+                debug!(sandbox_id = %self.id, %error, "could not read the machine configuration");
+            }
         }
+        self.usage_source
+            .set_shape(self.vcpu_count, self.mem_size_mib);
+    }
+
+    /// Spawn the balloon controller for a just-started VM.
+    ///
+    /// The controller is spawned even when disabled so `Manual` policy
+    /// changes still work and `memory_status` has real state; with
+    /// `enabled = false` it stays in `observe` semantics and never patches
+    /// the balloon.
+    fn spawn_memory_controller(&mut self) {
+        // One controller per sandbox: a resume after a capture that never
+        // dropped it must not spawn a second one.
+        if self.memory_controller.is_some() {
+            return;
+        }
+        let autoscaling = self.launch.common().memory_autoscaling.clone();
+        let effective_policy = self.current_memory_policy.unwrap_or_else(|| {
+            if autoscaling.enabled {
+                SandboxMemoryPolicy::Auto
+            } else {
+                SandboxMemoryPolicy::Manual {
+                    usable_mib: self.mem_size_mib.max(1),
+                }
+            }
+        });
+        self.current_memory_policy = Some(effective_policy);
+        // A disabled controller stays in observe mode: it tracks state and
+        // reports what it would do, but never PATCHes the balloon.
+        let mode = if autoscaling.enabled {
+            autoscaling.mode
+        } else {
+            MemoryControllerMode::Observe
+        };
+        let controller = MemoryController::spawn(
+            self.id,
+            self.fc_instance.balloon_client(),
+            self.mem_size_mib,
+            effective_policy,
+            autoscaling,
+            mode,
+            false,
+        );
+        self.usage_source
+            .set_memory(Some(controller.status_handle(self.mem_size_mib)));
+        self.memory_controller = Some(controller);
+    }
+
+    /// Start (or resume) the host-side usage meter for this VM.
+    fn start_usage_meter(&mut self) {
+        // This sandbox should have a live meter from here on. If it cannot
+        // attach, `usage_snapshot` reports no reading rather than serving a
+        // paused checkpoint for a running sandbox.
+        self.usage_meter_expected = true;
+        // Already sampling: a capture that never detached the meter (a volume
+        // snapshot that failed before pausing the VM) must not start a second
+        // sampler from a fresh baseline.
+        if self.usage_meter.is_some() {
+            return;
+        }
+        let metering = ConfigManager::global_config().usage_metering.clone();
+        if !metering.enabled {
+            return;
+        }
+        let Some(pid) = self.host_pid() else {
+            return;
+        };
+        let interval = SandboxUsageMeter::configured_interval();
+        // Borrow the checkpoint: if the meter cannot start (the process is
+        // already gone, or /proc is unreadable) the counters must survive for
+        // the next attempt instead of being discarded and silently restarted
+        // from zero.
+        //
+        // The origin decides only the no-checkpoint case. A checkpoint, when
+        // present, is always this sandbox's own frozen counters (a capture
+        // resumed in place), so it is always continued:
+        // - new VM (template create, fork child): generation 1;
+        // - paused continuation with no saved counters: announce the loss in
+        //   a new generation a consumer cannot confuse with a fresh meter.
+        let start = match &self.usage_checkpoint {
+            Some(checkpoint) => MeterStart::Checkpoint(checkpoint),
+            None => match self.usage_origin {
+                UsageOrigin::NewVm => MeterStart::Fresh,
+                UsageOrigin::PausedContinuation => MeterStart::LostCounters,
+            },
+        };
+        match SandboxUsageMeter::spawn(self.id, pid, interval, start) {
+            Some(meter) => {
+                debug!(sandbox_id = %self.id, interval_ms = interval.as_millis() as u64, "usage meter started");
+                self.usage_checkpoint = None;
+                self.usage_source.set_meter(Some(meter.host_handle()));
+                self.usage_meter = Some(meter);
+            }
+            None => {
+                self.usage_source.set_meter(None);
+                warn!(sandbox_id = %self.id, "usage meter unavailable: /proc read failed");
+            }
+        }
+    }
+
+    fn finalize_usage_for_terminate(&mut self) {
+        self.usage_meter_expected = false;
+        if let Some(mut meter) = self.usage_meter.take() {
+            self.usage_checkpoint = Some(meter.finalize_for_terminate());
+        }
+        self.usage_source.set_meter(None);
+    }
+
+    fn freeze_meter_after_pause(
+        usage_meter_expected: &mut bool,
+        usage_meter: &mut Option<SandboxUsageMeter>,
+        usage_checkpoint: &mut Option<UsageMeterCheckpoint>,
+        usage_source: &UsageReadSource,
+    ) {
+        *usage_meter_expected = false;
+        if let Some(mut meter) = usage_meter.take() {
+            *usage_checkpoint = Some(meter.finalize_for_pause());
+        }
+        usage_source.set_meter(None);
+    }
+
+    /// Run the capture pause in the billing-safe order: flush guest data while
+    /// the VM still runs and is metered, pause the VM, and only then freeze
+    /// the meter.
+    ///
+    /// Freezing before the pause leaves the flush window (up to ~30 s of
+    /// volume sync) unbilled; freezing after it keeps every moment the guest
+    /// could run billable. If the flush or pause fails, nothing has been
+    /// frozen and the meter keeps running for the recovered sandbox.
+    async fn flush_pause_and_freeze<F, P>(
+        flush: F,
+        pause: P,
+        usage_meter_expected: &mut bool,
+        usage_meter: &mut Option<SandboxUsageMeter>,
+        usage_checkpoint: &mut Option<UsageMeterCheckpoint>,
+        usage_source: &UsageReadSource,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = Result<()>>,
+        P: std::future::Future<Output = Result<()>>,
+    {
+        flush.await?;
+        pause.await?;
+        Self::freeze_meter_after_pause(
+            usage_meter_expected,
+            usage_meter,
+            usage_checkpoint,
+            usage_source,
+        );
+        Ok(())
+    }
+
+    /// Drop the balloon controller. No PATCH may race a pause or snapshot,
+    /// and the registry's status handle must not outlive the live controller.
+    fn stop_memory_controller(&mut self) {
+        self.memory_controller = None;
+        self.usage_source.set_memory(None);
+    }
+
+    /// Hand the pause-time checkpoint to the paused-state record that is
+    /// persisted with the sandbox, and stop reporting from a live meter.
+    fn take_usage_checkpoint(&mut self) -> Option<UsageMeterCheckpoint> {
+        // Clone, not take: the paused state must carry the counters for a
+        // later resume, AND the sandbox must keep answering `usage_snapshot`
+        // with its frozen reading while it is paused. Taking would make a
+        // paused sandbox look unmetered.
+        self.usage_checkpoint.clone()
+    }
+
+    /// Restore the counters persisted with a paused sandbox.
+    pub(crate) fn restore_usage_checkpoint(&mut self, checkpoint: Option<UsageMeterCheckpoint>) {
+        self.usage_checkpoint = checkpoint;
     }
 
     async fn prepare_tools_drive(&mut self) -> Result<()> {
@@ -1381,14 +1758,29 @@ impl FirecrackerSandbox {
         snapshot_dir: &Path,
     ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
-        if self.has_writable_persistent_volumes() {
-            let envd = self
-                .envd_instance
-                .clone()
-                .context("cannot flush writable volumes because envd is not running")?;
-            guest_volumes::sync_writable_volume_filesystems(envd).await?;
-        }
-        self.fc_instance.pause().await?;
+        // Stop the balloon controller first: a PATCH must never race a
+        // snapshot. The meter keeps running through the flush below — that is
+        // real guest work — and is frozen only after the VM has paused.
+        self.stop_memory_controller();
+        let has_writable_volumes = self.has_writable_persistent_volumes();
+        let envd = self.envd_instance.clone();
+        let flush = async move {
+            if has_writable_volumes {
+                let envd =
+                    envd.context("cannot flush writable volumes because envd is not running")?;
+                guest_volumes::sync_writable_volume_filesystems(envd).await?;
+            }
+            Ok(())
+        };
+        Self::flush_pause_and_freeze(
+            flush,
+            self.fc_instance.pause(),
+            &mut self.usage_meter_expected,
+            &mut self.usage_meter,
+            &mut self.usage_checkpoint,
+            &self.usage_source,
+        )
+        .await?;
 
         tokio::fs::create_dir_all(snapshot_dir)
             .await
@@ -1607,6 +1999,23 @@ impl FirecrackerSandbox {
         self.fc_instance.resume().await
     }
 
+    /// Resume after a capture that paused the sandbox, restarting what the
+    /// capture stopped.
+    ///
+    /// `pause_to_dir` freezes the usage meter into a checkpoint and drops the
+    /// balloon controller so the capture's own work is never billed and no
+    /// balloon PATCH races the snapshot. Both have to come back when the
+    /// sandbox does: a sandbox that keeps running after a template build or a
+    /// fork base is created is still a sandbox someone is billed for, and
+    /// without this it would report no further usage for the rest of its life.
+    async fn resume_with_metering(&mut self) -> Result<()> {
+        FirecrackerSandbox::resume(self).await?;
+        // Continues from the frozen counters (same meter generation).
+        self.start_usage_meter();
+        self.spawn_memory_controller();
+        Ok(())
+    }
+
     /// Resume a new sandbox instance from snapshot config.
     ///
     /// This creates a new sandbox, starts Firecracker, and loads the snapshot config.
@@ -1622,6 +2031,10 @@ impl FirecrackerSandbox {
     /// Sends SIGTERM and waits for exit; if it times out, sends SIGKILL.
     #[tracing::instrument(skip(self))]
     pub async fn stop(&mut self) -> Result<()> {
+        // The sandbox is going away: freeze the final counters before the
+        // VMM process is signalled so teardown work is never billed.
+        self.finalize_usage_for_terminate();
+        self.stop_memory_controller();
         debug!("stopping firecracker sandbox");
 
         let timeout = self.runtime_policy.socket_timeout;
@@ -1895,6 +2308,10 @@ impl FirecrackerSandbox {
             LaunchMode::Fresh(_) => ResealMode::Skip,
             LaunchMode::Resume(_) => ResealMode::Clone,
         };
+        let vcpu_count = launch_vcpu_count(&launch);
+        let mem_size_mib = launch_mem_size_mib(&launch);
+        let usage_source = Arc::new(UsageReadSource::new(id, vcpu_count, mem_size_mib));
+        let usage_source_registration = register_usage_source(id, Arc::clone(&usage_source));
 
         Ok(Self {
             id,
@@ -1914,8 +2331,18 @@ impl FirecrackerSandbox {
             initial_guest_drive_mounts: Vec::new(),
             captured_extra_drives: 0,
             live_snapshot_root: None,
+            current_memory_policy: None,
+            memory_controller: None,
             reseal_mode,
             restored_guest_envd_token: None,
+            usage_meter: None,
+            usage_checkpoint: None,
+            usage_origin: UsageOrigin::NewVm,
+            usage_meter_expected: false,
+            usage_source,
+            _usage_source_registration: usage_source_registration,
+            vcpu_count,
+            mem_size_mib,
         })
     }
 
@@ -2737,11 +3164,18 @@ impl FirecrackerSandbox {
             self.fc_instance.set_mmds(&mmds_metadata).await?;
         }
 
-        // ── Balloon: enable free page reporting ──
+        // ── Balloon: free page reporting + statistics queue ──
         // Paired with DAMON reclaim (kernel boot args): DAMON reclaims cold
         // pagecache pages inside the guest, and the balloon device reports the
         // resulting free pages to the host VMM so it can release physical memory.
-        self.fc_instance.set_balloon().await?;
+        //
+        // The statistics queue is enabled whenever an interval is configured,
+        // even with the controller disabled, because Firecracker cannot enable
+        // it after boot: baking it into the golden means enabling the
+        // controller later needs no rebake. `0` leaves it off for this VM.
+        self.fc_instance
+            .set_balloon(common.memory_autoscaling.stats_interval_s as u32)
+            .await?;
 
         Ok(())
     }
@@ -3080,6 +3514,110 @@ fn add_damon_monitor_region(
 enum LaunchMode {
     Fresh(FirecrackerSandboxConfig),
     Resume(FirecrackerSnapshotConfig),
+}
+
+/// Whether a meter that starts with no saved counters is a new VM or a
+/// continuation of a paused sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsageOrigin {
+    /// Template create, fork child, or any other brand-new VM: counters start
+    /// at zero in generation 1.
+    NewVm,
+    /// A paused sandbox resumed in place: counters continue from its
+    /// checkpoint, or — when the record carries none — restart in a new
+    /// generation that signals the loss to the consumer.
+    PausedContinuation,
+}
+
+/// Format an instant as RFC 3339 with millisecond precision, UTC.
+fn usage_timestamp(time: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Convert an internal [`UsageSnapshot`] into the wire [`SandboxUsage`].
+pub(super) fn usage_from_snapshot(
+    sandbox_id: SandboxId,
+    vcpu_count: u32,
+    mem_size_mib: u32,
+    snapshot: UsageSnapshot,
+    memory_status: Option<SandboxMemoryStatus>,
+) -> SandboxUsage {
+    let state = match snapshot.state {
+        super::usage_meter::MeterLifecycleState::Running => "running",
+        super::usage_meter::MeterLifecycleState::Paused => "paused",
+        super::usage_meter::MeterLifecycleState::Terminated => "terminated",
+    };
+    let balloon = memory_status.map(|status| SandboxUsageBalloon {
+        policy: match status.policy {
+            SandboxMemoryPolicy::Auto => "auto".to_string(),
+            SandboxMemoryPolicy::Manual { .. } => "manual".to_string(),
+        },
+        mode: match status.mode {
+            MemoryControllerMode::Enforce => "enforce".to_string(),
+            MemoryControllerMode::Observe => "observe".to_string(),
+        },
+        target_mib: status.target_balloon_mib,
+        observed_target_mib: status.observed_target_mib,
+        actual_mib: status.actual_balloon_mib,
+        stats_available: status.stats_available,
+        stats_age_ms: status.stats_age_ms,
+    });
+    SandboxUsage {
+        sandbox_id: sandbox_id.to_string(),
+        meter_version: snapshot.meter_version,
+        meter_generation: snapshot.meter_generation,
+        state: state.to_string(),
+        started_at: usage_timestamp(snapshot.started_at),
+        sampled_at: usage_timestamp(snapshot.sampled_at),
+        terminated_at: snapshot.terminated_at.map(usage_timestamp),
+        running_ms: snapshot.running_ms,
+        vcpu_count,
+        configured_memory_mib: mem_size_mib,
+        cpu: SandboxUsageCpu {
+            usage_usec: snapshot.cpu.usage_usec,
+            user_usec: snapshot.cpu.user_usec,
+            system_usec: snapshot.cpu.system_usec,
+            guest_usec: snapshot.cpu.guest_usec,
+        },
+        memory: SandboxUsageMemory {
+            resident_bytes: snapshot.memory.resident_bytes,
+            anon_bytes: snapshot.memory.anon_bytes,
+            file_bytes: snapshot.memory.file_bytes,
+            shmem_bytes: snapshot.memory.shmem_bytes,
+            swap_bytes: snapshot.memory.swap_bytes,
+            private_bytes: snapshot.memory.private_bytes,
+            peak_resident_bytes: snapshot.memory.peak_resident_bytes,
+            high_water_bytes: snapshot.memory.high_water_bytes,
+            resident_byte_seconds: snapshot.memory.resident_byte_seconds.to_string(),
+            private_byte_seconds: snapshot.memory.private_byte_seconds.to_string(),
+            balloon,
+        },
+        sampling: SandboxUsageSampling {
+            interval_ms: snapshot.sampling.interval_ms,
+            samples: snapshot.sampling.samples,
+            failed_samples: snapshot.sampling.failed_samples,
+            late_samples: snapshot.sampling.late_samples,
+            max_gap_ms: snapshot.sampling.max_gap_ms,
+            degraded: snapshot.sampling.degraded,
+        },
+    }
+}
+
+/// vCPUs a launch was configured with (0 on a resume, where the shape comes
+/// from the restored VM and is re-read from Firecracker after start).
+fn launch_vcpu_count(launch: &LaunchMode) -> u32 {
+    match launch {
+        LaunchMode::Fresh(config) => config.vcpu_count,
+        LaunchMode::Resume(_) => 0,
+    }
+}
+
+/// Guest memory in MiB a launch was configured with.
+fn launch_mem_size_mib(launch: &LaunchMode) -> u32 {
+    match launch {
+        LaunchMode::Fresh(config) => config.mem_size_mib,
+        LaunchMode::Resume(config) => (config.mem_virtual_size / (1024 * 1024)) as u32,
+    }
 }
 
 impl LaunchMode {
@@ -4234,6 +4772,387 @@ mod tests {
         // A cold boot seeds its own kernel state.
         let fresh = FirecrackerSandbox::new(fresh_config())?;
         assert_eq!(fresh.reseal_mode, ResealMode::Skip);
+        Ok(())
+    }
+
+    // ───────────────────────────── usage metering ─────────────────────────
+
+    use std::convert::Infallible;
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+
+    fn paused_snapshot_config() -> FirecrackerSnapshotConfig {
+        FirecrackerSnapshotConfig {
+            common: fresh_config().common,
+            vm_state_path: "snapshot/vm_state.bin".into(),
+            mem_overlaybd_config: OverlaybdConfig {
+                image_config_path: "snapshot/mem_image.json".into(),
+                read_only: true,
+                runtime_upper_mode: overlaybd::config::UpperMode::LogStructured,
+            },
+            mem_virtual_size: 4096,
+            managed_snapshot_root: None,
+            pack_recording: false,
+            memory_startup_pack: None,
+        }
+    }
+
+    /// Adopt a real `/proc`-readable process as this sandbox's VMM so meter
+    /// starts exercise the production sampling path without Firecracker.
+    fn attach_meter_process(sandbox: &mut FirecrackerSandbox) {
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg("sleep 60").kill_on_drop(true);
+        let child = command.spawn().expect("spawn metered process");
+        sandbox.fc_instance.attach_test_child(child);
+    }
+
+    /// Fake Firecracker API on the sandbox's unix socket: answers `PATCH /vm`
+    /// (pause/resume) after `delay` with `status`, and 404 for anything else.
+    fn serve_vm_patch(
+        socket_path: std::path::PathBuf,
+        delay: Duration,
+        status: StatusCode,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener =
+            tokio::net::UnixListener::bind(&socket_path).expect("bind fake firecracker api socket");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |request: Request<Incoming>| async move {
+                                let is_vm = request.uri().path() == "/vm";
+                                // Drain the body so the client never sees a
+                                // half-read request.
+                                let _ = request.into_body().collect().await;
+                                tokio::time::sleep(delay).await;
+                                let status = if is_vm { status } else { StatusCode::NOT_FOUND };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(bytes::Bytes::new()))
+                                        .expect("build fake response"),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        })
+    }
+
+    fn usage_generation(sandbox: &FirecrackerSandbox) -> u64 {
+        sandbox
+            .usage_snapshot()
+            .expect("a running sandbox with a live meter has a reading")
+            .meter_generation
+    }
+
+    fn frozen_checkpoint(generation: u64) -> UsageMeterCheckpoint {
+        let now = std::time::SystemTime::now();
+        UsageMeterCheckpoint {
+            meter_version: crate::sandbox::firecracker::usage_meter::METER_VERSION,
+            meter_generation: generation,
+            state: crate::sandbox::firecracker::usage_meter::MeterLifecycleState::Paused,
+            started_at: now,
+            sampled_at: Some(now),
+            terminated_at: None,
+            running_ms: 0,
+            user_usec: 0,
+            system_usec: 0,
+            guest_usec: 0,
+            resident_byte_micros: "0".to_string(),
+            private_byte_micros: "0".to_string(),
+            peak_resident_bytes: 0,
+            high_water_bytes: 0,
+            sampling_samples: 0,
+            sampling_failed_samples: 0,
+            sampling_late_samples: 0,
+            sampling_max_gap_ms: 0,
+            sampling_degraded: false,
+            interval_ms: 1000,
+        }
+    }
+
+    /// A brand-new VM — a template create or a fork child — starts its meter
+    /// at generation 1, whatever snapshot it booted from.
+    #[tokio::test]
+    async fn template_create_and_fork_child_start_at_generation_one() -> Result<()> {
+        let snapshot = RunnableSnapshot::from_test_manifest(
+            SnapshotRecord::mock_ready(CommittedSnapshot::mock()),
+            Vec::new(),
+        );
+        let launch_config = SandboxLaunchConfig {
+            sandbox_id: SandboxId::new(),
+            snapshot_id: "tpl-test".to_string(),
+            ..SandboxLaunchConfig::default()
+        };
+        let mut template = FirecrackerSandbox::from_snapshot(&snapshot, &launch_config)?;
+        attach_meter_process(&mut template);
+        template.start_usage_meter();
+        assert_eq!(
+            usage_generation(&template),
+            1,
+            "a template create is a new VM and must start at generation 1"
+        );
+
+        let mut fork_child = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?;
+        attach_meter_process(&mut fork_child);
+        fork_child.start_usage_meter();
+        assert_eq!(
+            usage_generation(&fork_child),
+            1,
+            "a fork child never inherits its parent's counters: generation 1"
+        );
+        Ok(())
+    }
+
+    /// A paused resume whose record carries no counters must announce a loss
+    /// in a new generation, and two such losses must never share a value.
+    #[tokio::test]
+    async fn paused_resume_without_counters_starts_a_new_generation() -> Result<()> {
+        let mut first = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?
+        .without_clone_reseal();
+        attach_meter_process(&mut first);
+        first.start_usage_meter();
+        let first_generation = usage_generation(&first);
+        assert!(
+            first_generation > 1,
+            "a loss with no prior checkpoint must not look like a fresh meter, got {first_generation}"
+        );
+        assert!(
+            first_generation <= crate::sandbox::firecracker::usage_meter::MAX_REPORTABLE_GENERATION,
+            "the signed-int64 wire contract must carry the generation, got {first_generation}"
+        );
+
+        let mut second = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?
+        .without_clone_reseal();
+        attach_meter_process(&mut second);
+        second.start_usage_meter();
+        let second_generation = usage_generation(&second);
+        assert!(
+            second_generation > first_generation,
+            "a later loss must outrank the earlier one: {first_generation} then {second_generation}"
+        );
+        Ok(())
+    }
+
+    /// A paused resume with a readable checkpoint continues its counters and
+    /// generation; a pause/resume is never a bill reset.
+    #[tokio::test]
+    async fn paused_resume_with_counters_continues_the_same_generation() -> Result<()> {
+        let mut source = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?;
+        attach_meter_process(&mut source);
+        source.start_usage_meter();
+        let mut meter = source.usage_meter.take().expect("live meter");
+        let checkpoint = meter.finalize_for_pause();
+        drop(meter);
+
+        let mut resumed = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?
+        .without_clone_reseal();
+        resumed.restore_usage_checkpoint(Some(checkpoint.clone()));
+        attach_meter_process(&mut resumed);
+        resumed.start_usage_meter();
+
+        assert_eq!(
+            usage_generation(&resumed),
+            checkpoint.meter_generation,
+            "a readable checkpoint continues the same generation"
+        );
+        Ok(())
+    }
+
+    /// A running sandbox whose meter failed to attach must report no reading:
+    /// serving its old paused checkpoint would look like a stale paused
+    /// sandbox and hide the metering failure.
+    #[tokio::test]
+    async fn resume_without_a_meter_reports_missing_instead_of_a_stale_reading() -> Result<()> {
+        let mut sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?
+        .without_clone_reseal();
+        sandbox.restore_usage_checkpoint(Some(frozen_checkpoint(3)));
+        // No process is attached, so the meter cannot start.
+        sandbox.start_usage_meter();
+        assert!(sandbox.usage_meter.is_none());
+        assert!(
+            sandbox.usage_snapshot().is_none(),
+            "a running sandbox without a live meter must report missing, not its paused checkpoint"
+        );
+        Ok(())
+    }
+
+    /// The capture pause must keep billing the VM through the flush and until
+    /// the pause has actually succeeded. A slow pause is the observable proof:
+    /// the checkpoint time includes it.
+    #[tokio::test]
+    async fn capture_pause_freezes_the_meter_only_after_the_vm_pauses() -> Result<()> {
+        let mut sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?;
+        attach_meter_process(&mut sandbox);
+        sandbox.start_usage_meter();
+        assert!(
+            sandbox.usage_meter.is_some(),
+            "meter starts on the test process"
+        );
+
+        let server = serve_vm_patch(
+            sandbox.fc_instance.socket_path().to_path_buf(),
+            Duration::from_millis(300),
+            StatusCode::NO_CONTENT,
+        );
+        // A directory cannot be created under a regular file: the capture
+        // fails after the pause, which is exactly the point under test.
+        let blocker = tempfile::NamedTempFile::new()?;
+        let snapshot_dir = blocker.path().join("capture");
+        let pause_started = Instant::now();
+        sandbox
+            .pause_to_dir(&snapshot_dir)
+            .await
+            .expect_err("capture directory creation must fail under a file");
+        let elapsed = pause_started.elapsed();
+        server.abort();
+
+        let checkpoint = sandbox
+            .usage_checkpoint
+            .as_ref()
+            .expect("a successful pause freezes a checkpoint");
+        assert!(
+            checkpoint.running_ms >= 300,
+            "the meter must count the 300 ms pause, got {}ms of {}ms",
+            checkpoint.running_ms,
+            elapsed.as_millis()
+        );
+        assert!(
+            checkpoint.running_ms <= elapsed.as_millis() as u64 + 100,
+            "the checkpoint must not exceed real elapsed time: {}ms vs {}ms",
+            checkpoint.running_ms,
+            elapsed.as_millis()
+        );
+        Ok(())
+    }
+
+    /// A failed pause must not freeze or drop the meter: the VM keeps running
+    /// and every one of those moments stays billable.
+    #[tokio::test]
+    async fn failed_pause_keeps_the_meter_running() -> Result<()> {
+        let mut sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?;
+        attach_meter_process(&mut sandbox);
+        sandbox.start_usage_meter();
+        assert!(sandbox.usage_meter.is_some());
+
+        let server = serve_vm_patch(
+            sandbox.fc_instance.socket_path().to_path_buf(),
+            Duration::ZERO,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+        let blocker = tempfile::NamedTempFile::new()?;
+        let error = sandbox
+            .pause_to_dir(&blocker.path().join("capture"))
+            .await
+            .expect_err("the fake Firecracker rejects the pause");
+        server.abort();
+
+        assert!(
+            format!("{error:#}").contains("pause"),
+            "the pause failure must surface: {error:#}"
+        );
+        assert!(
+            sandbox.usage_meter.is_some(),
+            "a failed pause must leave the meter sampling"
+        );
+        assert!(
+            sandbox.usage_checkpoint.is_none(),
+            "nothing may be frozen before the VM has paused"
+        );
+        Ok(())
+    }
+
+    /// The pause/freeze/resume cycle `snapshot_volumes` runs around its drive
+    /// snapshot must not bill the paused window as running time.
+    #[tokio::test]
+    async fn volume_snapshot_pause_window_is_not_running_time() -> Result<()> {
+        let mut sandbox = FirecrackerSandbox::from_snapshot_config_with_override(
+            paused_snapshot_config(),
+            SandboxId::new(),
+            None,
+        )?;
+        attach_meter_process(&mut sandbox);
+        sandbox.start_usage_meter();
+        let server = serve_vm_patch(
+            sandbox.fc_instance.socket_path().to_path_buf(),
+            Duration::ZERO,
+            StatusCode::NO_CONTENT,
+        );
+
+        // Exactly the step `snapshot_volumes` takes around the drive capture.
+        FirecrackerSandbox::flush_pause_and_freeze(
+            std::future::ready(Ok(())),
+            sandbox.fc_instance.pause(),
+            &mut sandbox.usage_meter_expected,
+            &mut sandbox.usage_meter,
+            &mut sandbox.usage_checkpoint,
+            &sandbox.usage_source,
+        )
+        .await?;
+        let frozen = sandbox
+            .usage_checkpoint
+            .clone()
+            .expect("the pause froze a checkpoint");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        sandbox.resume_with_metering().await?;
+        server.abort();
+
+        let after = sandbox
+            .usage_snapshot()
+            .expect("resumed sandbox has a live meter")
+            .running_ms;
+        assert!(
+            after.saturating_sub(frozen.running_ms) < 100,
+            "paused time must not be billed as running: {}ms -> {}ms",
+            frozen.running_ms,
+            after
+        );
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 use super::{handle_status, Client};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -125,6 +125,129 @@ pub struct ListedSandbox {
     pub started_at: Option<String>,
     #[serde(default, rename = "endAt")]
     pub end_at: Option<String>,
+}
+
+/// Host-measured cumulative resource usage of one sandbox
+/// (`GET /sandboxes/{sandboxID}/usage`).
+///
+/// Counters are monotonic within one `meterGeneration`; bill a period by
+/// differencing two readings. `residentByteSeconds` / `privateByteSeconds`
+/// are decimal strings because they can exceed 64 bits.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxUsage {
+    #[serde(default)]
+    pub sandbox_id: String,
+    #[serde(default)]
+    pub meter_version: u32,
+    #[serde(default)]
+    pub meter_generation: u64,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub sampled_at: String,
+    #[serde(default)]
+    pub terminated_at: Option<String>,
+    #[serde(default)]
+    pub running_ms: u64,
+    #[serde(default)]
+    pub vcpu_count: u32,
+    #[serde(default)]
+    pub configured_memory_mib: u32,
+    #[serde(default)]
+    pub cpu: UsageCpu,
+    #[serde(default)]
+    pub memory: UsageMemory,
+    #[serde(default)]
+    pub sampling: UsageSampling,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCpu {
+    #[serde(default)]
+    pub usage_usec: u64,
+    #[serde(default)]
+    pub user_usec: u64,
+    #[serde(default)]
+    pub system_usec: u64,
+    #[serde(default)]
+    pub guest_usec: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageMemory {
+    #[serde(default)]
+    pub resident_bytes: u64,
+    #[serde(default)]
+    pub anon_bytes: u64,
+    #[serde(default)]
+    pub file_bytes: u64,
+    #[serde(default)]
+    pub shmem_bytes: u64,
+    #[serde(default)]
+    pub swap_bytes: u64,
+    #[serde(default)]
+    pub private_bytes: u64,
+    #[serde(default)]
+    pub peak_resident_bytes: u64,
+    #[serde(default)]
+    pub high_water_bytes: u64,
+    #[serde(default)]
+    pub resident_byte_seconds: String,
+    #[serde(default)]
+    pub private_byte_seconds: String,
+    #[serde(default)]
+    pub balloon: Option<UsageBalloon>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBalloon {
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub target_mib: u32,
+    #[serde(default)]
+    pub observed_target_mib: u32,
+    #[serde(default)]
+    pub actual_mib: Option<u32>,
+    #[serde(default)]
+    pub stats_available: bool,
+    #[serde(default)]
+    pub stats_age_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSampling {
+    #[serde(default)]
+    pub interval_ms: u32,
+    #[serde(default)]
+    pub samples: u64,
+    #[serde(default)]
+    pub failed_samples: u64,
+    #[serde(default)]
+    pub late_samples: u64,
+    #[serde(default)]
+    pub max_gap_ms: u64,
+    #[serde(default)]
+    pub degraded: bool,
+}
+
+impl Client {
+    /// Fetch the host-measured cumulative usage of one sandbox.
+    pub fn get_sandbox_usage(&self, sandbox_id: &str) -> Result<SandboxUsage> {
+        let response = handle_status(self.get(&format!("/sandboxes/{sandbox_id}/usage")).call())?;
+        response
+            .into_json()
+            .with_context(|| format!("parse usage response for sandbox {sandbox_id}"))
+    }
 }
 
 impl Client {

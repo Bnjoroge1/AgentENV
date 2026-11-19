@@ -54,6 +54,8 @@ enum Cmd {
     Delete(commands::delete::Args),
     /// Set the sandbox expiration (seconds from now)
     Timeout(commands::timeout::Args),
+    /// Show host-measured CPU and memory usage of a sandbox
+    Usage(commands::usage::Args),
     /// Snapshot operations
     #[command(visible_alias = "snap")]
     Snapshot(commands::snapshot::Args),
@@ -97,6 +99,7 @@ fn main() -> Result<()> {
         Cmd::List(a) => commands::list::run(a),
         Cmd::Delete(a) => commands::delete::run(a),
         Cmd::Timeout(a) => commands::timeout::run(a),
+        Cmd::Usage(a) => commands::usage::run(a),
         Cmd::Snapshot(a) => commands::snapshot::run(a),
         Cmd::Template(a) => commands::template::run(a),
         Cmd::Volume(a) => commands::volume::run(a),

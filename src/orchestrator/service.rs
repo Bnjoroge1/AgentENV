@@ -15,12 +15,13 @@ use crate::cfg::ConfigManager;
 use crate::image::cache::{
     local_image_services_from_global_config, RuntimeImageOwner, RuntimeImageRefs,
 };
+use crate::sandbox::usage_source;
 use crate::sandbox::{
     CustomExtensionClient, CustomExtensionParams, EnvdAccessToken, EnvdApi,
     FirecrackerSandboxFactory, FreshSandboxBuildSpec, PausedSandboxState, RuntimeArtifactSet,
     SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
     SandboxForkSpec, SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy,
-    SandboxRuntimeInfo,
+    SandboxRuntimeInfo, SandboxUsage,
 };
 use crate::snapshot::{SnapshotRuntimeVersions, SnapshotSource};
 use crate::types::{bytes_to_mib_ceil, ImageConfigs, SandboxId, SandboxResources};
@@ -40,7 +41,7 @@ use super::types::{
     CreateSandboxRequest, ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource,
     SandboxLifecycleEvent, SandboxLifecycleEventType, SandboxState, SnapshotCaptureResult,
 };
-use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation};
+use super::{OrchestratorError, Result, SandboxForkOutcome, SandboxOperation, UsageReadFailure};
 
 #[path = "sandbox_metrics.rs"]
 mod sandbox_metrics;
@@ -1840,6 +1841,68 @@ where
         }
 
         self.pause_sandbox_impl(sandbox_id).await
+    }
+
+    /// Host-measured resource usage of a running sandbox.
+    ///
+    /// The backend takes a fresh sample before answering, so two calls
+    /// bracket a billing period exactly. A sandbox that is not running has no
+    /// live VMM process to measure: a caller collects the final reading while
+    /// the sandbox is still running (and therefore before pausing or deleting
+    /// it), which is what the `usage` field on the pause/destroy work item is
+    /// for.
+    pub async fn sandbox_usage(&self, sandbox_id: SandboxId) -> Result<SandboxUsage> {
+        // Fast path: a live meter is read through its own lock from the
+        // registry, never through the sandbox lock. A pause/snapshot/fork
+        // holds that lock for seconds and must not stall a billing read.
+        if let Some(source) = usage_source(sandbox_id) {
+            if let Some(usage) = source.snapshot() {
+                return Ok(usage);
+            }
+        }
+        let handle = self.sandboxes.read().await.get(&sandbox_id).cloned();
+        let Some(handle) = handle else {
+            let state = self.store.get(&sandbox_id).await?.map(|m| m.state);
+            return Err(match state {
+                Some(state) => OrchestratorError::InvalidSandboxState { sandbox_id, state },
+                None => OrchestratorError::SandboxNotFound(sandbox_id),
+            });
+        };
+        let sandbox = handle.lock().await;
+        sandbox
+            .usage_snapshot()
+            .ok_or_else(|| OrchestratorError::SandboxOperationFailed {
+                sandbox_id,
+                operation: SandboxOperation::ReadUsage,
+                source: anyhow::anyhow!("sandbox has no usage meter"),
+            })
+    }
+
+    /// One batch-route reading. Unlike [`Self::sandbox_usage`] this never
+    /// waits for a sandbox lock: the batch serves every tenant on the node,
+    /// and one sandbox busy pausing or snapshotting must not delay the rest.
+    /// Any id without a live meter is reported as missing with a reason.
+    pub(crate) async fn sandbox_usage_for_batch(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> std::result::Result<SandboxUsage, UsageReadFailure> {
+        if let Some(source) = usage_source(sandbox_id) {
+            if let Some(usage) = source.snapshot() {
+                return Ok(usage);
+            }
+        }
+        let state = match self.store.get(&sandbox_id).await {
+            Ok(Some(metadata)) => metadata.state,
+            Ok(None) => return Err(UsageReadFailure::NotFound),
+            Err(error) => {
+                warn!(%sandbox_id, %error, "failed to read sandbox state while collecting usage");
+                return Err(UsageReadFailure::Error);
+            }
+        };
+        if state != SandboxState::Running {
+            return Err(UsageReadFailure::NotRunning(state));
+        }
+        Err(UsageReadFailure::Unmetered)
     }
 
     async fn pause_sandbox_impl(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {

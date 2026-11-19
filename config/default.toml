@@ -206,6 +206,29 @@ vcpu_count = 2
 # iops = 3000                          # 3000 sustained IOPS
 # iops_burst = 500                     # 500 startup IOPS; not replenished
 
+[usage_metering]
+# Host-side resource metering for billing (GET /sandboxes/{sandboxID}/usage).
+# Reads the Firecracker VMM process from /proc; never the guest.
+enabled = true
+# Sampling interval. 1000 ms is the design point; 100..10000 is clamped.
+interval_ms = 1000
+
+[memory_autoscaling]
+# Live balloon rightsizing. Off by default: free page reporting and the
+# guest's DAMON reclaim already return unused memory without moving the
+# balloon. `mode = "observe"` records the decision without PATCHing it.
+enabled = false
+mode = "enforce"
+# Applied at boot even when disabled, so a golden baked with an interval
+# carries the statistics queue and enabling this later needs no rebake.
+stats_interval_s = 5
+high_watermark_mib = 1024
+low_watermark_mib = 256
+inflate_step_mib = 256
+min_usable_mib = 256
+pressure_cooldown_ticks = 12
+max_reclaim_mib_per_minute = 1024
+
 [envd]
 # Expected envd version baked into the tools drive.
 version = "0.5.15"

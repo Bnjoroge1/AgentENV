@@ -548,6 +548,210 @@ components:
           items:
             $ref: "#/components/schemas/SandboxLogEntry"
 
+    SandboxUsage:
+      type: object
+      description: Host-measured cumulative resource usage of one sandbox.
+      required:
+        - sandboxID
+        - meterVersion
+        - meterGeneration
+        - state
+        - startedAt
+        - sampledAt
+        - runningMs
+        - vcpuCount
+        - configuredMemoryMib
+        - cpu
+        - memory
+        - sampling
+      properties:
+        sandboxID:
+          type: string
+        meterVersion:
+          type: integer
+          format: int32
+          description: Metering schema version (1).
+        meterGeneration:
+          type: integer
+          format: int64
+          description: |
+            Meter incarnation. Counters are comparable only within one
+            generation; a change means the node lost its counters (crash
+            without a checkpoint) and the consumer must treat the period as
+            discontinuous.
+        state:
+          type: string
+          enum: [running, paused, terminated]
+        startedAt:
+          type: string
+          format: date-time
+        sampledAt:
+          type: string
+          format: date-time
+        terminatedAt:
+          type: string
+          format: date-time
+          nullable: true
+        runningMs:
+          type: integer
+          format: int64
+          description: Wall-clock milliseconds the sandbox has run; paused time is excluded.
+        vcpuCount:
+          type: integer
+          format: int32
+        configuredMemoryMib:
+          type: integer
+          format: int32
+        cpu:
+          $ref: '#/components/schemas/SandboxUsageCpu'
+        memory:
+          $ref: '#/components/schemas/SandboxUsageMemory'
+        sampling:
+          $ref: '#/components/schemas/SandboxUsageSampling'
+    SandboxUsageBatch:
+      type: object
+      description: |
+        Fresh per-sandbox usage readings for a batch request. `usage` holds one
+        entry per sandbox a reading was produced for, in request order;
+        `missing` lists every requested id without a reading, and
+        `missingReasons` maps each of those ids to a stable reason code.
+      required: [usage, missing, missingReasons]
+      properties:
+        usage:
+          type: array
+          items:
+            $ref: '#/components/schemas/SandboxUsage'
+        missing:
+          type: array
+          items:
+            type: string
+        missingReasons:
+          type: object
+          description: |
+            Why each id in `missing` has no reading. `not_found`: unknown or
+            already-deleted sandbox. `not_running`: paused, pausing, killing,
+            or otherwise not running (paused time is not billed). `unmetered`:
+            running but no live meter (metering disabled, the meter failed to
+            attach, or a capture has it frozen). `error`: an unexpected read
+            failure, logged at warn on the node.
+          additionalProperties:
+            type: string
+            enum: [not_found, not_running, unmetered, error]
+    SandboxUsageCpu:
+      type: object
+      required: [usageUsec, userUsec, systemUsec, guestUsec]
+      properties:
+        usageUsec:
+          type: integer
+          format: int64
+          description: Host CPU time consumed by the VMM process (user + system).
+        userUsec:
+          type: integer
+          format: int64
+        systemUsec:
+          type: integer
+          format: int64
+        guestUsec:
+          type: integer
+          format: int64
+          description: Time the guest itself executed (informational).
+    SandboxUsageMemory:
+      type: object
+      required:
+        - residentBytes
+        - anonBytes
+        - fileBytes
+        - shmemBytes
+        - swapBytes
+        - privateBytes
+        - peakResidentBytes
+        - highWaterBytes
+        - residentByteSeconds
+        - privateByteSeconds
+      properties:
+        residentBytes:
+          type: integer
+          format: int64
+          description: VmRSS + VmSwap of the VMM process, including shared image pages.
+        anonBytes:
+          type: integer
+          format: int64
+        fileBytes:
+          type: integer
+          format: int64
+        shmemBytes:
+          type: integer
+          format: int64
+        swapBytes:
+          type: integer
+          format: int64
+        privateBytes:
+          type: integer
+          format: int64
+          description: anon + shmem + swap; the marginal, non-shared host memory.
+        peakResidentBytes:
+          type: integer
+          format: int64
+        highWaterBytes:
+          type: integer
+          format: int64
+          description: Raw VmHWM of the VMM process (informational).
+        residentByteSeconds:
+          type: string
+          description: Decimal string; the value can exceed 64 bits.
+        privateByteSeconds:
+          type: string
+          description: Decimal string; the value can exceed 64 bits.
+        balloon:
+          $ref: '#/components/schemas/SandboxUsageBalloon'
+    SandboxUsageBalloon:
+      type: object
+      required: [policy, mode, targetMib, observedTargetMib, statsAvailable]
+      properties:
+        policy:
+          type: string
+          enum: [auto, manual]
+        mode:
+          type: string
+          enum: [enforce, observe]
+        targetMib:
+          type: integer
+          format: int32
+        observedTargetMib:
+          type: integer
+          format: int32
+        actualMib:
+          type: integer
+          format: int32
+          nullable: true
+        statsAvailable:
+          type: boolean
+        statsAgeMs:
+          type: integer
+          format: int64
+          nullable: true
+    SandboxUsageSampling:
+      type: object
+      required: [intervalMs, samples, failedSamples, lateSamples, maxGapMs, degraded]
+      properties:
+        intervalMs:
+          type: integer
+          format: int32
+        samples:
+          type: integer
+          format: int64
+        failedSamples:
+          type: integer
+          format: int64
+        lateSamples:
+          type: integer
+          format: int64
+        maxGapMs:
+          type: integer
+          format: int64
+        degraded:
+          type: boolean
+
     SandboxMetric:
       description: Metric entry with timestamp and line
       required:
@@ -2599,6 +2803,50 @@ paths:
         '500':
           $ref: '#/components/responses/500'
 
+  /sandboxes/usage:
+    get:
+      summary: Batch sandbox usage
+      description: |
+        Host-measured resource usage of up to 256 sandboxes, one fresh sample
+        per sandbox. Each `usage` entry is exactly the document
+        `GET /sandboxes/{sandboxID}/usage` returns, in request order.
+
+        An id with no reading — unknown, not running (paused, stopped,
+        deleted), or without a usage meter — is listed in `missing` instead;
+        one such id never fails the batch. Both arrays are always present.
+      tags: [sandboxes]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - name: sandbox_ids
+          in: query
+          required: true
+          description: Comma-separated sandbox IDs.
+          explode: false
+          schema:
+            type: array
+            maxItems: 256
+            uniqueItems: true
+            items:
+              type: string
+      responses:
+        '200':
+          description: Successfully returned the sandbox usage batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxUsageBatch'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '500':
+          $ref: '#/components/responses/500'
+
   /v2/sandboxes/{sandboxID}/logs:
     get:
       summary: Sandbox logs (v2)
@@ -2753,6 +3001,47 @@ paths:
           $ref: '#/components/responses/401'
         '404':
           $ref: '#/components/responses/404'
+        '500':
+          $ref: '#/components/responses/500'
+
+  /sandboxes/{sandboxID}/usage:
+    get:
+      summary: Sandbox resource usage
+      description: |
+        Host-measured resource usage of one sandbox: CPU microseconds consumed by
+        its Firecracker VMM process and the time integrals of resident and
+        private memory, plus health of the sampler. Counters are cumulative and
+        monotonic within one `meterGeneration`; a consumer bills a period by
+        differencing the readings taken at its boundaries.
+
+        Measured on the host from `/proc`, never inside the guest (guest-reported
+        numbers are untrusted and never appear here). Only a running sandbox has
+        a live meter: a paused, stopped or deleted sandbox answers 409, so a
+        billing reader collects the final reading while the sandbox still runs.
+        Pausing freezes the counters, so a later resume continues the same
+        totals instead of restarting them.
+      tags: [sandboxes]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: '#/components/parameters/sandboxID'
+      responses:
+        '200':
+          description: Successfully returned the sandbox usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxUsage'
+        '401':
+          $ref: '#/components/responses/401'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
         '500':
           $ref: '#/components/responses/500'
 

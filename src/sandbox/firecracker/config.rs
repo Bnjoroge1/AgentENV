@@ -179,6 +179,14 @@ pub struct FirecrackerCommonConfig {
     /// resume and is intentionally excluded from persisted snapshot configs.
     #[serde(skip)]
     pub envd_access_token: Option<EnvdAccessToken>,
+    /// Balloon controller settings. Copied from the node config at build time
+    /// so a sandbox's controller keeps the settings it started with.
+    #[serde(default)]
+    pub memory_autoscaling: crate::cfg::MemoryAutoscalingConfig,
+    /// Guest-usable memory policy in force, persisted into snapshots so a
+    /// manual pin survives pause/resume and a resumed sandbox keeps its mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_policy: Option<crate::sandbox::SandboxMemoryPolicy>,
 }
 
 impl FirecrackerCommonConfig {
@@ -216,6 +224,8 @@ impl FirecrackerCommonConfig {
             custom_extension_params: None,
             disk_rate_limit: crate::cfg::DiskRateLimitConfig::default(),
             envd_access_token: None,
+            memory_autoscaling: crate::cfg::MemoryAutoscalingConfig::default(),
+            memory_policy: None,
         }
     }
 
@@ -226,6 +236,7 @@ impl FirecrackerCommonConfig {
 
         let mut common = Self::new(firecracker_binary, tools_drive_version, runtime_policy);
         common.envd_version = config.envd.version.clone();
+        common.memory_autoscaling = config.memory_autoscaling.clone();
         common.disk_rate_limit = config.machine.disk_rate_limit.clone();
         common.track_dirty_pages = config.memory_snapshot.track_dirty_pages;
         common.rootfs_allow_shrink = config.ublk.overlaybd.allow_shrink;

@@ -97,6 +97,19 @@ impl FirecrackerInstance {
         }
     }
 
+    /// Test-only: adopt a child process so meter tests can exercise the real
+    /// `/proc` sampling path without launching Firecracker.
+    #[cfg(test)]
+    pub(crate) fn attach_test_child(&mut self, child: Child) {
+        self.process = Some(child);
+    }
+
+    /// Test-only: the unix socket path a fake Firecracker API server binds.
+    #[cfg(test)]
+    pub(crate) fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
     pub fn pid(&self) -> Result<Pid> {
         let raw_pid = self
             .process
@@ -383,6 +396,16 @@ impl FirecrackerInstance {
             .context("Failed to set machine configuration")
     }
 
+    /// Reads the machine configuration back (vCPUs, memory, SMT) from
+    /// Firecracker. Used by a resumed sandbox to learn the shape it restored
+    /// with, which the paused snapshot config does not carry.
+    pub async fn machine_config(&self) -> Result<MachineConfiguration> {
+        self.client
+            .request::<(), MachineConfiguration>(Method::GET, "/machine-config", None)
+            .await
+            .context("Failed to read machine configuration")
+    }
+
     /// Configures the boot source (kernel, initrd, boot args).
     /// Pre-boot only.
     pub async fn set_boot_source(
@@ -513,14 +536,20 @@ impl FirecrackerInstance {
     /// Configures the virtio-balloon device with free page reporting enabled.
     ///
     /// Pre-boot only. Sets `amount_mib = 0` (no target inflation) and
-    /// `deflate_on_oom = true` as a safety net. The primary purpose is to
-    /// enable free page reporting so the guest kernel can return unused pages
-    /// to the host via `MADV_DONTNEED`, reducing host memory pressure.
-    pub async fn set_balloon(&self) -> Result<()> {
+    /// `deflate_on_oom = true` as a safety net. Free page reporting lets the
+    /// guest kernel return unused pages to the host via `MADV_DONTNEED`,
+    /// reducing host memory pressure. `stats_polling_interval_s` enables the
+    /// guest statistics queue the memory controller polls; it is applied at
+    /// boot REGARDLESS of whether autoscaling is enabled, so a VM snapshot
+    /// baked with it carries the stats queue and enabling the controller
+    /// later needs no rebake. `0` leaves statistics permanently disabled for
+    /// this VM — Firecracker cannot enable them after boot.
+    pub async fn set_balloon(&self, stats_polling_interval_s: u32) -> Result<()> {
         let balloon = Balloon {
             amount_mib: 0,
             deflate_on_oom: true,
-            stats_polling_interval_s: None,
+            stats_polling_interval_s: (stats_polling_interval_s > 0)
+                .then_some(stats_polling_interval_s as i32),
             free_page_hinting: None,
             free_page_reporting: Some(true),
         };
@@ -528,6 +557,15 @@ impl FirecrackerInstance {
             .request_no_content(Method::PUT, "/balloon", Some(&balloon))
             .await
             .context("Failed to set balloon configuration")
+    }
+
+    /// Cloneable client handle for balloon runtime operations (`PATCH
+    /// /balloon`, `GET /balloon/statistics`, `PATCH /balloon/statistics`).
+    /// The memory controller task uses this instead of borrowing the
+    /// instance so it can run independently of the sandbox lock; the socket
+    /// is stateless, so cloning the client is cheap and safe.
+    pub(super) fn balloon_client(&self) -> UnixSocketClient {
+        self.client.clone()
     }
 
     /// Starts the microVM.

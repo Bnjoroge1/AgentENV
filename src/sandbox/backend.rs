@@ -9,6 +9,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use crate::cfg::MemoryControllerMode;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -121,6 +123,197 @@ pub struct SandboxForkSpec {
 pub struct SandboxRuntimeInfo {
     pub rootfs_virtual_size: Option<u64>,
     pub runtime_artifacts: RuntimeArtifactSet,
+}
+
+/// How a running sandbox's guest-usable memory is managed.
+///
+/// `Auto` lets the backend's memory controller keep guest-available memory
+/// inside a configured band by inflating/deflating the virtio-balloon.
+/// `Manual` pins guest-usable memory to `usable_mib` regardless of pressure;
+/// the guest's own OOM relief valve (`deflate_on_oom`) stays armed either
+/// way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMemoryPolicy {
+    /// Continuously rightsize: reclaim unused guest memory to the host.
+    Auto,
+    /// Fixed guest-usable memory ceiling in MiB.
+    Manual { usable_mib: u32 },
+}
+
+/// Point-in-time view of a sandbox's memory sizing state. Never lies: every
+/// field reflects what the controller actually knows right now, including
+/// staleness (`stats_age_ms`) and the last PATCH failure, if any.
+#[derive(Clone, Debug)]
+pub struct SandboxMemoryStatus {
+    /// The policy currently in force.
+    pub policy: SandboxMemoryPolicy,
+    /// The controller's operating mode.
+    pub mode: MemoryControllerMode,
+    /// Guest memory size configured at launch, in MiB.
+    pub total_mib: u32,
+    /// Balloon inflation the backend last actually requested via PATCH, in
+    /// MiB. In `Observe` mode this never changes once stats arrive.
+    pub target_balloon_mib: u32,
+    /// The target the controller currently computes from the band/pressure
+    /// logic, regardless of mode — in `Observe` mode this is the only
+    /// forward-looking signal an operator has before flipping to `Enforce`.
+    pub observed_target_mib: u32,
+    /// Balloon inflation the guest driver last reported, in MiB.
+    pub actual_balloon_mib: Option<u32>,
+    /// Guest free memory in bytes, as reported by the balloon stats queue.
+    pub free_memory_bytes: Option<u64>,
+    /// Guest estimate of memory available for new workloads, in bytes.
+    pub available_memory_bytes: Option<u64>,
+    /// Whether the guest balloon statistics queue is live for this VM.
+    pub stats_available: bool,
+    /// Age of the last stats sample in milliseconds, when available.
+    pub stats_age_ms: Option<u64>,
+    /// The most recent PATCH/stats-poll error, if any, for operator
+    /// visibility.
+    pub last_error: Option<String>,
+}
+
+/// Host-measured resource usage of one sandbox, as reported by
+/// `GET /sandboxes/{sandboxID}/usage`.
+///
+/// Every counter is cumulative and monotonic within one `meterGeneration`, so
+/// a consumer bills by differencing two readings taken at the boundaries of
+/// the period it wants to charge. `residentByteSeconds` and
+/// `privateByteSeconds` are decimal strings because the value can exceed 64
+/// bits over a sandbox's lifetime; everything else is a JSON number.
+///
+/// Measurement is host-side only (the Firecracker VMM process read from
+/// `/proc`). Guest-reported numbers never appear here: the guest is
+/// untrusted, and balloon statistics are an estimate, not a meter.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxUsage {
+    /// Sandbox this reading belongs to.
+    pub sandbox_id: String,
+    /// Metering schema version (`1`).
+    pub meter_version: u32,
+    /// Meter incarnation. Counters are comparable only within one generation;
+    /// a change means the node lost its counters (crash without a checkpoint)
+    /// and the consumer must treat the period as discontinuous. Generation
+    /// values are within the int64 wire range; the meter never repeats one
+    /// after a loss (see `usage_meter.rs`).
+    pub meter_generation: u64,
+    /// `running`, `paused`, or `terminated`.
+    pub state: String,
+    /// RFC 3339, milliseconds, UTC: when metering of this sandbox began.
+    pub started_at: String,
+    /// RFC 3339, milliseconds, UTC: when this reading was taken.
+    pub sampled_at: String,
+    /// RFC 3339, milliseconds, UTC: when the sandbox terminated, if it has.
+    pub terminated_at: Option<String>,
+    /// Wall-clock milliseconds the sandbox has run; paused time is excluded.
+    pub running_ms: u64,
+    /// vCPUs the VM was configured with.
+    pub vcpu_count: u32,
+    /// Guest memory the VM was configured with, MiB.
+    pub configured_memory_mib: u32,
+    /// CPU counters in microseconds.
+    pub cpu: SandboxUsageCpu,
+    /// Memory gauges (bytes) and time integrals (byte-seconds, decimal
+    /// strings).
+    pub memory: SandboxUsageMemory,
+    /// Sampler health, so a consumer can tell a clean reading from one that
+    /// may undercount.
+    pub sampling: SandboxUsageSampling,
+}
+
+/// CPU counters of one [`SandboxUsage`] reading, in microseconds.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxUsageCpu {
+    /// Host CPU time consumed by the VMM process: user + system, including
+    /// guest execution, exit handling and device emulation.
+    pub usage_usec: u64,
+    /// User-mode host CPU time.
+    pub user_usec: u64,
+    /// Kernel-mode host CPU time.
+    pub system_usec: u64,
+    /// Time the guest itself spent executing (informational; the host VMM's
+    /// counters above are the billable number because they include the work
+    /// done on the guest's behalf).
+    pub guest_usec: u64,
+}
+
+/// Memory gauges and integrals of one [`SandboxUsage`] reading.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxUsageMemory {
+    /// `VmRSS + VmSwap`: every resident byte of the VMM process, including
+    /// clean file-backed pages shared with sibling clones of the same image.
+    pub resident_bytes: u64,
+    /// Pages the guest wrote (copy-on-write) or holds anonymously.
+    pub anon_bytes: u64,
+    /// Clean file-backed pages, mostly the shared snapshot image.
+    pub file_bytes: u64,
+    /// Shared-memory pages.
+    pub shmem_bytes: u64,
+    /// Bytes swapped out (their resident cost moved to swap).
+    pub swap_bytes: u64,
+    /// `anon + shmem + swap`: the marginal, non-shared host memory this
+    /// sandbox holds. Prefer this for pricing when siblings share an image.
+    pub private_bytes: u64,
+    /// Largest `residentBytes` this meter has observed.
+    pub peak_resident_bytes: u64,
+    /// Raw `VmHWM` of the VMM process. Informational only: the process may be
+    /// an older pre-boot stub, so its lifetime high-water mark can predate
+    /// this sandbox.
+    pub high_water_bytes: u64,
+    /// Time integral of `residentBytes`, in byte-seconds, as a decimal
+    /// string.
+    pub resident_byte_seconds: String,
+    /// Time integral of `privateBytes`, in byte-seconds, as a decimal
+    /// string.
+    pub private_byte_seconds: String,
+    /// Balloon state at the reading, when the sandbox has a balloon device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<SandboxUsageBalloon>,
+}
+
+/// Balloon state included in a [`SandboxUsage`] reading.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxUsageBalloon {
+    /// `auto` or `manual`.
+    pub policy: String,
+    /// `enforce` or `observe`.
+    pub mode: String,
+    /// Balloon inflation last requested (`PATCH /balloon`), MiB.
+    pub target_mib: u32,
+    /// Target the controller would request right now, MiB. Differs from
+    /// `targetMib` in `observe` mode or while a step is pending.
+    pub observed_target_mib: u32,
+    /// Inflation the guest driver reports, MiB, when statistics are live.
+    pub actual_mib: Option<u32>,
+    /// Whether the guest statistics queue is live for this VM.
+    pub stats_available: bool,
+    /// Age of the last statistics sample, milliseconds.
+    pub stats_age_ms: Option<u64>,
+}
+
+/// Sampler health of one [`SandboxUsage`] reading.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxUsageSampling {
+    /// Configured sampling interval, milliseconds.
+    pub interval_ms: u32,
+    /// Scheduled samples folded in.
+    pub samples: u64,
+    /// Scheduled samples that failed (process busy, socket gone).
+    pub failed_samples: u64,
+    /// Samples later than 1.5 intervals; their gaps are integrated with real
+    /// elapsed time.
+    pub late_samples: u64,
+    /// Largest observed gap between samples, milliseconds.
+    pub max_gap_ms: u64,
+    /// True when a gap exceeded five intervals: counters stay monotonic but
+    /// may undercount the sandbox's real usage.
+    pub degraded: bool,
 }
 
 /// Opaque captured snapshot artifacts produced from a running sandbox.
@@ -332,6 +525,45 @@ pub trait SandboxBackend: Send + 'static {
     /// patch-params hook is invoked by the caller (orchestrator layer), not
     /// by the backend. Cannot fail.
     fn update_custom_extension_params(&mut self, params: Option<CustomExtensionParams>);
+
+    /// Change how guest-usable memory is managed for this sandbox.
+    ///
+    /// `Manual { usable_mib }` pins the guest to `usable_mib` MiB; `Auto`
+    /// hands control to the backend's memory controller. Implementations
+    /// without a memory device may return an error.
+    async fn set_memory_policy(&mut self, policy: SandboxMemoryPolicy) -> Result<()> {
+        let _ = policy;
+        anyhow::bail!("memory resizing is not supported by this backend")
+    }
+
+    /// Current memory sizing state, or `None` when the backend has no memory
+    /// device to report on.
+    fn memory_status(&self) -> Option<SandboxMemoryStatus> {
+        None
+    }
+
+    /// Host process ID whose CPU and RSS represent this sandbox's billable
+    /// resource usage (the Firecracker VMM process, measured via
+    /// `/proc/<pid>`). `None` when the sandbox currently has no live host
+    /// process to meter (e.g. paused).
+    ///
+    /// Billing-grade: ONLY this host-observed number may be used for
+    /// metering — never a guest/envd-reported figure, because the guest is
+    /// untrusted.
+    fn host_pid(&self) -> Option<nix::unistd::Pid> {
+        None
+    }
+
+    /// Host-measured resource usage of this sandbox, or `None` when the
+    /// backend has no meter (paused and terminated sandboxes keep their last
+    /// reading in the paused state / tombstone instead).
+    ///
+    /// Implementations take a fresh sample before answering, so two calls
+    /// bracket a period exactly. Only host-observed counters may be returned
+    /// here; metering never trusts the guest.
+    fn usage_snapshot(&self) -> Option<SandboxUsage> {
+        None
+    }
 }
 
 /// Factory interface for creating and restoring sandbox backend instances.

@@ -233,6 +233,21 @@ pub struct SandboxesSandboxIdTimeoutPostPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdUsageGetPathParams {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesUsageGetQueryParams {
+    /// Comma-separated sandbox IDs.
+    #[serde(rename = "sandbox_ids")]
+    #[validate(length(max = 256))]
+    pub sandbox_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct V2SandboxesGetQueryParams {
     /// Metadata query used to filter the sandboxes (e.g. \"user=abc&app=prod\"). Each key and values must be URL encoded.
     #[serde(rename = "metadata")]
@@ -9736,6 +9751,1506 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxTimeo
                     }
                     std::result::Result::Err(err) => std::result::Result::Err(format!(
                         r#"Unable to convert header value '{value}' into SandboxTimeoutRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Host-measured cumulative resource usage of one sandbox.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxUsage {
+    #[serde(rename = "sandboxID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub sandbox_id: String,
+
+    /// Metering schema version (1).
+    #[serde(rename = "meterVersion")]
+    pub meter_version: i32,
+
+    /// Meter incarnation. Counters are comparable only within one generation; a change means the node lost its counters (crash without a checkpoint) and the consumer must treat the period as discontinuous.
+    #[serde(rename = "meterGeneration")]
+    pub meter_generation: i64,
+
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "state")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub state: String,
+
+    #[serde(rename = "startedAt")]
+    pub started_at: chrono::DateTime<chrono::Utc>,
+
+    #[serde(rename = "sampledAt")]
+    pub sampled_at: chrono::DateTime<chrono::Utc>,
+
+    #[serde(rename = "terminatedAt")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminated_at: Option<Nullable<chrono::DateTime<chrono::Utc>>>,
+
+    /// Wall-clock milliseconds the sandbox has run; paused time is excluded.
+    #[serde(rename = "runningMs")]
+    pub running_ms: i64,
+
+    #[serde(rename = "vcpuCount")]
+    pub vcpu_count: i32,
+
+    #[serde(rename = "configuredMemoryMib")]
+    pub configured_memory_mib: i32,
+
+    #[serde(rename = "cpu")]
+    #[validate(nested)]
+    pub cpu: models::SandboxUsageCpu,
+
+    #[serde(rename = "memory")]
+    #[validate(nested)]
+    pub memory: models::SandboxUsageMemory,
+
+    #[serde(rename = "sampling")]
+    #[validate(nested)]
+    pub sampling: models::SandboxUsageSampling,
+}
+
+impl SandboxUsage {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        sandbox_id: String,
+        meter_version: i32,
+        meter_generation: i64,
+        state: String,
+        started_at: chrono::DateTime<chrono::Utc>,
+        sampled_at: chrono::DateTime<chrono::Utc>,
+        running_ms: i64,
+        vcpu_count: i32,
+        configured_memory_mib: i32,
+        cpu: models::SandboxUsageCpu,
+        memory: models::SandboxUsageMemory,
+        sampling: models::SandboxUsageSampling,
+    ) -> SandboxUsage {
+        SandboxUsage {
+            sandbox_id,
+            meter_version,
+            meter_generation,
+            state,
+            started_at,
+            sampled_at,
+            terminated_at: None,
+            running_ms,
+            vcpu_count,
+            configured_memory_mib,
+            cpu,
+            memory,
+            sampling,
+        }
+    }
+}
+
+/// Converts the SandboxUsage value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("sandboxID".to_string()),
+            Some(self.sandbox_id.to_string()),
+            Some("meterVersion".to_string()),
+            Some(self.meter_version.to_string()),
+            Some("meterGeneration".to_string()),
+            Some(self.meter_generation.to_string()),
+            Some("state".to_string()),
+            Some(self.state.to_string()),
+            // Skipping startedAt in query parameter serialization
+
+            // Skipping sampledAt in query parameter serialization
+
+            // Skipping terminatedAt in query parameter serialization
+            Some("runningMs".to_string()),
+            Some(self.running_ms.to_string()),
+            Some("vcpuCount".to_string()),
+            Some(self.vcpu_count.to_string()),
+            Some("configuredMemoryMib".to_string()),
+            Some(self.configured_memory_mib.to_string()),
+            // Skipping cpu in query parameter serialization
+
+            // Skipping memory in query parameter serialization
+
+            // Skipping sampling in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxUsage value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxUsage {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub sandbox_id: Vec<String>,
+            pub meter_version: Vec<i32>,
+            pub meter_generation: Vec<i64>,
+            pub state: Vec<String>,
+            pub started_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub sampled_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub terminated_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub running_ms: Vec<i64>,
+            pub vcpu_count: Vec<i32>,
+            pub configured_memory_mib: Vec<i32>,
+            pub cpu: Vec<models::SandboxUsageCpu>,
+            pub memory: Vec<models::SandboxUsageMemory>,
+            pub sampling: Vec<models::SandboxUsageSampling>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxUsage".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "sandboxID" => intermediate_rep.sandbox_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "meterVersion" => intermediate_rep.meter_version.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "meterGeneration" => intermediate_rep.meter_generation.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "state" => intermediate_rep.state.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "startedAt" => intermediate_rep.started_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "sampledAt" => intermediate_rep.sampled_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    "terminatedAt" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SandboxUsage"
+                            .to_string(),
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "runningMs" => intermediate_rep.running_ms.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "vcpuCount" => intermediate_rep.vcpu_count.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "configuredMemoryMib" => intermediate_rep.configured_memory_mib.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "cpu" => intermediate_rep.cpu.push(
+                        <models::SandboxUsageCpu as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "memory" => intermediate_rep.memory.push(
+                        <models::SandboxUsageMemory as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "sampling" => intermediate_rep.sampling.push(
+                        <models::SandboxUsageSampling as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxUsage".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxUsage {
+            sandbox_id: intermediate_rep
+                .sandbox_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sandboxID missing in SandboxUsage".to_string())?,
+            meter_version: intermediate_rep
+                .meter_version
+                .into_iter()
+                .next()
+                .ok_or_else(|| "meterVersion missing in SandboxUsage".to_string())?,
+            meter_generation: intermediate_rep
+                .meter_generation
+                .into_iter()
+                .next()
+                .ok_or_else(|| "meterGeneration missing in SandboxUsage".to_string())?,
+            state: intermediate_rep
+                .state
+                .into_iter()
+                .next()
+                .ok_or_else(|| "state missing in SandboxUsage".to_string())?,
+            started_at: intermediate_rep
+                .started_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "startedAt missing in SandboxUsage".to_string())?,
+            sampled_at: intermediate_rep
+                .sampled_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sampledAt missing in SandboxUsage".to_string())?,
+            terminated_at: std::result::Result::Err(
+                "Nullable types not supported in SandboxUsage".to_string(),
+            )?,
+            running_ms: intermediate_rep
+                .running_ms
+                .into_iter()
+                .next()
+                .ok_or_else(|| "runningMs missing in SandboxUsage".to_string())?,
+            vcpu_count: intermediate_rep
+                .vcpu_count
+                .into_iter()
+                .next()
+                .ok_or_else(|| "vcpuCount missing in SandboxUsage".to_string())?,
+            configured_memory_mib: intermediate_rep
+                .configured_memory_mib
+                .into_iter()
+                .next()
+                .ok_or_else(|| "configuredMemoryMib missing in SandboxUsage".to_string())?,
+            cpu: intermediate_rep
+                .cpu
+                .into_iter()
+                .next()
+                .ok_or_else(|| "cpu missing in SandboxUsage".to_string())?,
+            memory: intermediate_rep
+                .memory
+                .into_iter()
+                .next()
+                .ok_or_else(|| "memory missing in SandboxUsage".to_string())?,
+            sampling: intermediate_rep
+                .sampling
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sampling missing in SandboxUsage".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxUsage> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxUsage>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxUsage>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxUsage - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxUsage> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxUsage as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxUsage - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxUsageBalloon {
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "policy")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub policy: String,
+
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "mode")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub mode: String,
+
+    #[serde(rename = "targetMib")]
+    pub target_mib: i32,
+
+    #[serde(rename = "observedTargetMib")]
+    pub observed_target_mib: i32,
+
+    #[serde(rename = "actualMib")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_mib: Option<Nullable<i32>>,
+
+    #[serde(rename = "statsAvailable")]
+    pub stats_available: bool,
+
+    #[serde(rename = "statsAgeMs")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats_age_ms: Option<Nullable<i64>>,
+}
+
+impl SandboxUsageBalloon {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        policy: String,
+        mode: String,
+        target_mib: i32,
+        observed_target_mib: i32,
+        stats_available: bool,
+    ) -> SandboxUsageBalloon {
+        SandboxUsageBalloon {
+            policy,
+            mode,
+            target_mib,
+            observed_target_mib,
+            actual_mib: None,
+            stats_available,
+            stats_age_ms: None,
+        }
+    }
+}
+
+/// Converts the SandboxUsageBalloon value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxUsageBalloon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("policy".to_string()),
+            Some(self.policy.to_string()),
+            Some("mode".to_string()),
+            Some(self.mode.to_string()),
+            Some("targetMib".to_string()),
+            Some(self.target_mib.to_string()),
+            Some("observedTargetMib".to_string()),
+            Some(self.observed_target_mib.to_string()),
+            self.actual_mib.as_ref().map(|actual_mib| {
+                [
+                    "actualMib".to_string(),
+                    actual_mib
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            Some("statsAvailable".to_string()),
+            Some(self.stats_available.to_string()),
+            self.stats_age_ms.as_ref().map(|stats_age_ms| {
+                [
+                    "statsAgeMs".to_string(),
+                    stats_age_ms
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxUsageBalloon value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxUsageBalloon {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub policy: Vec<String>,
+            pub mode: Vec<String>,
+            pub target_mib: Vec<i32>,
+            pub observed_target_mib: Vec<i32>,
+            pub actual_mib: Vec<i32>,
+            pub stats_available: Vec<bool>,
+            pub stats_age_ms: Vec<i64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxUsageBalloon".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "policy" => intermediate_rep.policy.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "mode" => intermediate_rep.mode.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "targetMib" => intermediate_rep.target_mib.push(<i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "observedTargetMib" => intermediate_rep.observed_target_mib.push(<i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    "actualMib" => return std::result::Result::Err("Parsing a nullable type in this style is not supported in SandboxUsageBalloon".to_string()),
+                    #[allow(clippy::redundant_clone)]
+                    "statsAvailable" => intermediate_rep.stats_available.push(<bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    "statsAgeMs" => return std::result::Result::Err("Parsing a nullable type in this style is not supported in SandboxUsageBalloon".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing SandboxUsageBalloon".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxUsageBalloon {
+            policy: intermediate_rep
+                .policy
+                .into_iter()
+                .next()
+                .ok_or_else(|| "policy missing in SandboxUsageBalloon".to_string())?,
+            mode: intermediate_rep
+                .mode
+                .into_iter()
+                .next()
+                .ok_or_else(|| "mode missing in SandboxUsageBalloon".to_string())?,
+            target_mib: intermediate_rep
+                .target_mib
+                .into_iter()
+                .next()
+                .ok_or_else(|| "targetMib missing in SandboxUsageBalloon".to_string())?,
+            observed_target_mib: intermediate_rep
+                .observed_target_mib
+                .into_iter()
+                .next()
+                .ok_or_else(|| "observedTargetMib missing in SandboxUsageBalloon".to_string())?,
+            actual_mib: std::result::Result::Err(
+                "Nullable types not supported in SandboxUsageBalloon".to_string(),
+            )?,
+            stats_available: intermediate_rep
+                .stats_available
+                .into_iter()
+                .next()
+                .ok_or_else(|| "statsAvailable missing in SandboxUsageBalloon".to_string())?,
+            stats_age_ms: std::result::Result::Err(
+                "Nullable types not supported in SandboxUsageBalloon".to_string(),
+            )?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxUsageBalloon> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxUsageBalloon>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxUsageBalloon>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxUsageBalloon - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxUsageBalloon> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxUsageBalloon as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxUsageBalloon - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Fresh per-sandbox usage readings for a batch request. `usage` holds one entry per sandbox a reading was produced for, in request order; `missing` lists every requested id without a reading, and `missingReasons` maps each of those ids to a stable reason code.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxUsageBatch {
+    #[serde(rename = "usage")]
+    #[validate(nested)]
+    pub usage: Vec<models::SandboxUsage>,
+
+    #[serde(rename = "missing")]
+    #[validate(custom(function = "check_xss_vec_string"))]
+    pub missing: Vec<String>,
+
+    /// Why each id in `missing` has no reading. `not_found`: unknown or already-deleted sandbox. `not_running`: paused, pausing, killing, or otherwise not running (paused time is not billed). `unmetered`: running but no live meter (metering disabled, the meter failed to attach, or a capture has it frozen). `error`: an unexpected read failure, logged at warn on the node.
+    #[serde(rename = "missingReasons")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    pub missing_reasons: std::collections::HashMap<String, String>,
+}
+
+impl SandboxUsageBatch {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        usage: Vec<models::SandboxUsage>,
+        missing: Vec<String>,
+        missing_reasons: std::collections::HashMap<String, String>,
+    ) -> SandboxUsageBatch {
+        SandboxUsageBatch {
+            usage,
+            missing,
+            missing_reasons,
+        }
+    }
+}
+
+/// Converts the SandboxUsageBatch value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxUsageBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            // Skipping usage in query parameter serialization
+            Some("missing".to_string()),
+            Some(
+                self.missing
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            // Skipping missingReasons in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxUsageBatch value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxUsageBatch {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub usage: Vec<Vec<models::SandboxUsage>>,
+            pub missing: Vec<Vec<String>>,
+            pub missing_reasons: Vec<std::collections::HashMap<String, String>>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxUsageBatch".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "usage" => return std::result::Result::Err(
+                        "Parsing a container in this style is not supported in SandboxUsageBatch"
+                            .to_string(),
+                    ),
+                    "missing" => return std::result::Result::Err(
+                        "Parsing a container in this style is not supported in SandboxUsageBatch"
+                            .to_string(),
+                    ),
+                    "missingReasons" => return std::result::Result::Err(
+                        "Parsing a container in this style is not supported in SandboxUsageBatch"
+                            .to_string(),
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxUsageBatch".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxUsageBatch {
+            usage: intermediate_rep
+                .usage
+                .into_iter()
+                .next()
+                .ok_or_else(|| "usage missing in SandboxUsageBatch".to_string())?,
+            missing: intermediate_rep
+                .missing
+                .into_iter()
+                .next()
+                .ok_or_else(|| "missing missing in SandboxUsageBatch".to_string())?,
+            missing_reasons: intermediate_rep
+                .missing_reasons
+                .into_iter()
+                .next()
+                .ok_or_else(|| "missingReasons missing in SandboxUsageBatch".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxUsageBatch> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxUsageBatch>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxUsageBatch>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxUsageBatch - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxUsageBatch> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxUsageBatch as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxUsageBatch - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxUsageCpu {
+    /// Host CPU time consumed by the VMM process (user + system).
+    #[serde(rename = "usageUsec")]
+    pub usage_usec: i64,
+
+    #[serde(rename = "userUsec")]
+    pub user_usec: i64,
+
+    #[serde(rename = "systemUsec")]
+    pub system_usec: i64,
+
+    /// Time the guest itself executed (informational).
+    #[serde(rename = "guestUsec")]
+    pub guest_usec: i64,
+}
+
+impl SandboxUsageCpu {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        usage_usec: i64,
+        user_usec: i64,
+        system_usec: i64,
+        guest_usec: i64,
+    ) -> SandboxUsageCpu {
+        SandboxUsageCpu {
+            usage_usec,
+            user_usec,
+            system_usec,
+            guest_usec,
+        }
+    }
+}
+
+/// Converts the SandboxUsageCpu value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxUsageCpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("usageUsec".to_string()),
+            Some(self.usage_usec.to_string()),
+            Some("userUsec".to_string()),
+            Some(self.user_usec.to_string()),
+            Some("systemUsec".to_string()),
+            Some(self.system_usec.to_string()),
+            Some("guestUsec".to_string()),
+            Some(self.guest_usec.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxUsageCpu value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxUsageCpu {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub usage_usec: Vec<i64>,
+            pub user_usec: Vec<i64>,
+            pub system_usec: Vec<i64>,
+            pub guest_usec: Vec<i64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxUsageCpu".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "usageUsec" => intermediate_rep.usage_usec.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "userUsec" => intermediate_rep.user_usec.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "systemUsec" => intermediate_rep.system_usec.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestUsec" => intermediate_rep.guest_usec.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxUsageCpu".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxUsageCpu {
+            usage_usec: intermediate_rep
+                .usage_usec
+                .into_iter()
+                .next()
+                .ok_or_else(|| "usageUsec missing in SandboxUsageCpu".to_string())?,
+            user_usec: intermediate_rep
+                .user_usec
+                .into_iter()
+                .next()
+                .ok_or_else(|| "userUsec missing in SandboxUsageCpu".to_string())?,
+            system_usec: intermediate_rep
+                .system_usec
+                .into_iter()
+                .next()
+                .ok_or_else(|| "systemUsec missing in SandboxUsageCpu".to_string())?,
+            guest_usec: intermediate_rep
+                .guest_usec
+                .into_iter()
+                .next()
+                .ok_or_else(|| "guestUsec missing in SandboxUsageCpu".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxUsageCpu> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxUsageCpu>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxUsageCpu>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxUsageCpu - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxUsageCpu> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxUsageCpu as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxUsageCpu - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxUsageMemory {
+    /// VmRSS + VmSwap of the VMM process, including shared image pages.
+    #[serde(rename = "residentBytes")]
+    pub resident_bytes: i64,
+
+    #[serde(rename = "anonBytes")]
+    pub anon_bytes: i64,
+
+    #[serde(rename = "fileBytes")]
+    pub file_bytes: i64,
+
+    #[serde(rename = "shmemBytes")]
+    pub shmem_bytes: i64,
+
+    #[serde(rename = "swapBytes")]
+    pub swap_bytes: i64,
+
+    /// anon + shmem + swap; the marginal, non-shared host memory.
+    #[serde(rename = "privateBytes")]
+    pub private_bytes: i64,
+
+    #[serde(rename = "peakResidentBytes")]
+    pub peak_resident_bytes: i64,
+
+    /// Raw VmHWM of the VMM process (informational).
+    #[serde(rename = "highWaterBytes")]
+    pub high_water_bytes: i64,
+
+    /// Decimal string; the value can exceed 64 bits.
+    #[serde(rename = "residentByteSeconds")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub resident_byte_seconds: String,
+
+    /// Decimal string; the value can exceed 64 bits.
+    #[serde(rename = "privateByteSeconds")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub private_byte_seconds: String,
+
+    #[serde(rename = "balloon")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<models::SandboxUsageBalloon>,
+}
+
+impl SandboxUsageMemory {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        resident_bytes: i64,
+        anon_bytes: i64,
+        file_bytes: i64,
+        shmem_bytes: i64,
+        swap_bytes: i64,
+        private_bytes: i64,
+        peak_resident_bytes: i64,
+        high_water_bytes: i64,
+        resident_byte_seconds: String,
+        private_byte_seconds: String,
+    ) -> SandboxUsageMemory {
+        SandboxUsageMemory {
+            resident_bytes,
+            anon_bytes,
+            file_bytes,
+            shmem_bytes,
+            swap_bytes,
+            private_bytes,
+            peak_resident_bytes,
+            high_water_bytes,
+            resident_byte_seconds,
+            private_byte_seconds,
+            balloon: None,
+        }
+    }
+}
+
+/// Converts the SandboxUsageMemory value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxUsageMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("residentBytes".to_string()),
+            Some(self.resident_bytes.to_string()),
+            Some("anonBytes".to_string()),
+            Some(self.anon_bytes.to_string()),
+            Some("fileBytes".to_string()),
+            Some(self.file_bytes.to_string()),
+            Some("shmemBytes".to_string()),
+            Some(self.shmem_bytes.to_string()),
+            Some("swapBytes".to_string()),
+            Some(self.swap_bytes.to_string()),
+            Some("privateBytes".to_string()),
+            Some(self.private_bytes.to_string()),
+            Some("peakResidentBytes".to_string()),
+            Some(self.peak_resident_bytes.to_string()),
+            Some("highWaterBytes".to_string()),
+            Some(self.high_water_bytes.to_string()),
+            Some("residentByteSeconds".to_string()),
+            Some(self.resident_byte_seconds.to_string()),
+            Some("privateByteSeconds".to_string()),
+            Some(self.private_byte_seconds.to_string()),
+            // Skipping balloon in query parameter serialization
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxUsageMemory value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxUsageMemory {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub resident_bytes: Vec<i64>,
+            pub anon_bytes: Vec<i64>,
+            pub file_bytes: Vec<i64>,
+            pub shmem_bytes: Vec<i64>,
+            pub swap_bytes: Vec<i64>,
+            pub private_bytes: Vec<i64>,
+            pub peak_resident_bytes: Vec<i64>,
+            pub high_water_bytes: Vec<i64>,
+            pub resident_byte_seconds: Vec<String>,
+            pub private_byte_seconds: Vec<String>,
+            pub balloon: Vec<models::SandboxUsageBalloon>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxUsageMemory".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "residentBytes" => intermediate_rep.resident_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "anonBytes" => intermediate_rep.anon_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "fileBytes" => intermediate_rep.file_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "shmemBytes" => intermediate_rep.shmem_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "swapBytes" => intermediate_rep.swap_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "privateBytes" => intermediate_rep.private_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "peakResidentBytes" => intermediate_rep.peak_resident_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "highWaterBytes" => intermediate_rep.high_water_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "residentByteSeconds" => intermediate_rep.resident_byte_seconds.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "privateByteSeconds" => intermediate_rep.private_byte_seconds.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "balloon" => intermediate_rep.balloon.push(
+                        <models::SandboxUsageBalloon as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxUsageMemory".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxUsageMemory {
+            resident_bytes: intermediate_rep
+                .resident_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "residentBytes missing in SandboxUsageMemory".to_string())?,
+            anon_bytes: intermediate_rep
+                .anon_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "anonBytes missing in SandboxUsageMemory".to_string())?,
+            file_bytes: intermediate_rep
+                .file_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "fileBytes missing in SandboxUsageMemory".to_string())?,
+            shmem_bytes: intermediate_rep
+                .shmem_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "shmemBytes missing in SandboxUsageMemory".to_string())?,
+            swap_bytes: intermediate_rep
+                .swap_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "swapBytes missing in SandboxUsageMemory".to_string())?,
+            private_bytes: intermediate_rep
+                .private_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "privateBytes missing in SandboxUsageMemory".to_string())?,
+            peak_resident_bytes: intermediate_rep
+                .peak_resident_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "peakResidentBytes missing in SandboxUsageMemory".to_string())?,
+            high_water_bytes: intermediate_rep
+                .high_water_bytes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "highWaterBytes missing in SandboxUsageMemory".to_string())?,
+            resident_byte_seconds: intermediate_rep
+                .resident_byte_seconds
+                .into_iter()
+                .next()
+                .ok_or_else(|| "residentByteSeconds missing in SandboxUsageMemory".to_string())?,
+            private_byte_seconds: intermediate_rep
+                .private_byte_seconds
+                .into_iter()
+                .next()
+                .ok_or_else(|| "privateByteSeconds missing in SandboxUsageMemory".to_string())?,
+            balloon: intermediate_rep.balloon.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxUsageMemory> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxUsageMemory>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxUsageMemory>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxUsageMemory - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxUsageMemory> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxUsageMemory as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxUsageMemory - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxUsageSampling {
+    #[serde(rename = "intervalMs")]
+    pub interval_ms: i32,
+
+    #[serde(rename = "samples")]
+    pub samples: i64,
+
+    #[serde(rename = "failedSamples")]
+    pub failed_samples: i64,
+
+    #[serde(rename = "lateSamples")]
+    pub late_samples: i64,
+
+    #[serde(rename = "maxGapMs")]
+    pub max_gap_ms: i64,
+
+    #[serde(rename = "degraded")]
+    pub degraded: bool,
+}
+
+impl SandboxUsageSampling {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        interval_ms: i32,
+        samples: i64,
+        failed_samples: i64,
+        late_samples: i64,
+        max_gap_ms: i64,
+        degraded: bool,
+    ) -> SandboxUsageSampling {
+        SandboxUsageSampling {
+            interval_ms,
+            samples,
+            failed_samples,
+            late_samples,
+            max_gap_ms,
+            degraded,
+        }
+    }
+}
+
+/// Converts the SandboxUsageSampling value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxUsageSampling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("intervalMs".to_string()),
+            Some(self.interval_ms.to_string()),
+            Some("samples".to_string()),
+            Some(self.samples.to_string()),
+            Some("failedSamples".to_string()),
+            Some(self.failed_samples.to_string()),
+            Some("lateSamples".to_string()),
+            Some(self.late_samples.to_string()),
+            Some("maxGapMs".to_string()),
+            Some(self.max_gap_ms.to_string()),
+            Some("degraded".to_string()),
+            Some(self.degraded.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxUsageSampling value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxUsageSampling {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub interval_ms: Vec<i32>,
+            pub samples: Vec<i64>,
+            pub failed_samples: Vec<i64>,
+            pub late_samples: Vec<i64>,
+            pub max_gap_ms: Vec<i64>,
+            pub degraded: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxUsageSampling".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "intervalMs" => intermediate_rep.interval_ms.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "samples" => intermediate_rep.samples.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "failedSamples" => intermediate_rep.failed_samples.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "lateSamples" => intermediate_rep.late_samples.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "maxGapMs" => intermediate_rep.max_gap_ms.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "degraded" => intermediate_rep.degraded.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxUsageSampling".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxUsageSampling {
+            interval_ms: intermediate_rep
+                .interval_ms
+                .into_iter()
+                .next()
+                .ok_or_else(|| "intervalMs missing in SandboxUsageSampling".to_string())?,
+            samples: intermediate_rep
+                .samples
+                .into_iter()
+                .next()
+                .ok_or_else(|| "samples missing in SandboxUsageSampling".to_string())?,
+            failed_samples: intermediate_rep
+                .failed_samples
+                .into_iter()
+                .next()
+                .ok_or_else(|| "failedSamples missing in SandboxUsageSampling".to_string())?,
+            late_samples: intermediate_rep
+                .late_samples
+                .into_iter()
+                .next()
+                .ok_or_else(|| "lateSamples missing in SandboxUsageSampling".to_string())?,
+            max_gap_ms: intermediate_rep
+                .max_gap_ms
+                .into_iter()
+                .next()
+                .ok_or_else(|| "maxGapMs missing in SandboxUsageSampling".to_string())?,
+            degraded: intermediate_rep
+                .degraded
+                .into_iter()
+                .next()
+                .ok_or_else(|| "degraded missing in SandboxUsageSampling".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxUsageSampling> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxUsageSampling>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxUsageSampling>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxUsageSampling - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxUsageSampling> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxUsageSampling as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxUsageSampling - {err}"#
                     )),
                 }
             }

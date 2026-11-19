@@ -33,12 +33,17 @@ pub use crate::types::{
 pub use ::envd::process::Signal;
 pub use access::{EnvdAccessToken, SandboxAccessTokenGenerator};
 pub use backend::{
-    publish_captured, CapturedSandboxSnapshot, PausedSandboxState, SandboxBackend,
-    SandboxBackendFactory, SandboxCaptureError, SandboxCaptureResult, SandboxExecutor,
-    SandboxForkResult, SandboxForkSpec, SandboxRuntimeInfo,
+    publish_captured, CapturedSandboxSnapshot, MemoryControllerMode, PausedSandboxState,
+    SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxCaptureResult,
+    SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxMemoryPolicy, SandboxMemoryStatus,
+    SandboxRuntimeInfo, SandboxUsage, SandboxUsageCpu, SandboxUsageMemory, SandboxUsageSampling,
 };
 pub use envd::EnvdApi;
-pub(crate) use firecracker::record_startup_pack;
+pub(crate) use firecracker::{record_startup_pack, usage_source};
+#[cfg(test)]
+pub(crate) use firecracker::{
+    register_usage_source, MeterStart, SandboxUsageMeter, UsageReadSource,
+};
 pub use firecracker::{
     FirecrackerCaptureArtifacts, FirecrackerCommonConfig, FirecrackerPausedState, FirecrackerPool,
     FirecrackerRuntimeIdentity, FirecrackerRuntimePolicy, FirecrackerSandbox,

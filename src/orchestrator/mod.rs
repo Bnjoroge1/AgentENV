@@ -43,6 +43,34 @@ pub enum SandboxOperation {
     PatchCustomExtensionParams,
     UpdateMetadata,
     Stop,
+    ReadUsage,
+}
+
+/// Why one sandbox produced no reading in a batch usage request. The wire
+/// carries these as stable reason codes beside the `missing` id list (the
+/// list itself stays a plain array of ids for older clients).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsageReadFailure {
+    /// Unknown or already-deleted sandbox id.
+    NotFound,
+    /// The sandbox exists but is not running (paused, pausing, killing, ...).
+    NotRunning(SandboxState),
+    /// Running, but no live meter is attached: metering disabled, the meter
+    /// failed to attach, or a capture has it frozen.
+    Unmetered,
+    /// An unexpected failure while reading the sandbox or its metadata.
+    Error,
+}
+
+impl UsageReadFailure {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::NotRunning(_) => "not_running",
+            Self::Unmetered => "unmetered",
+            Self::Error => "error",
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]

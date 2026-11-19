@@ -64,10 +64,13 @@ impl FirecrackerSandboxFactory {
         resolve_runtime(paused_state.snapshot_config())?;
         let mut launch_config = launch_config.clone();
         launch_config.sandbox_id = sandbox_id;
-        let sandbox = FirecrackerSandbox::from_paused_state(
+        let mut sandbox = FirecrackerSandbox::from_paused_state(
             paused_state.snapshot_config().clone(),
             &launch_config,
         )?;
+        // Continue the paused sandbox's usage counters instead of restarting
+        // them at zero: a pause/resume cycle must not erase billable usage.
+        sandbox.restore_usage_checkpoint(paused_state.usage());
         // Resuming a paused sandbox continues the same VM: its CRNG state,
         // machine-id and boot_id are already its own, so nothing is resealed.
         Ok(sandbox.without_clone_reseal())

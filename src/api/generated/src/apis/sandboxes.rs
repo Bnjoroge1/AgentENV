@@ -319,6 +319,36 @@ pub enum SandboxesSandboxIdTimeoutPostResponse {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
 #[allow(clippy::large_enum_variant)]
+pub enum SandboxesSandboxIdUsageGetResponse {
+    /// Successfully returned the sandbox usage
+    Status200_SuccessfullyReturnedTheSandboxUsage(models::SandboxUsage),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Conflict
+    Status409_Conflict(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum SandboxesUsageGetResponse {
+    /// Successfully returned the sandbox usage batch
+    Status200_SuccessfullyReturnedTheSandboxUsageBatch(models::SandboxUsageBatch),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum V2SandboxesGetResponse {
     /// Successfully returned all running sandboxes
     Status200_SuccessfullyReturnedAllRunningSandboxes {
@@ -637,6 +667,32 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         path_params: &models::SandboxesSandboxIdTimeoutPostPathParams,
         body: &Option<models::SandboxTimeoutRequest>,
     ) -> Result<SandboxesSandboxIdTimeoutPostResponse, E>;
+
+    /// Sandbox resource usage.
+    ///
+    /// SandboxesSandboxIdUsageGet - GET /sandboxes/{sandboxID}/usage
+    async fn sandboxes_sandbox_id_usage_get(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::SandboxesSandboxIdUsageGetPathParams,
+    ) -> Result<SandboxesSandboxIdUsageGetResponse, E>;
+
+    /// Batch sandbox usage.
+    ///
+    /// SandboxesUsageGet - GET /sandboxes/usage
+    async fn sandboxes_usage_get(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        query_params: &models::SandboxesUsageGetQueryParams,
+    ) -> Result<SandboxesUsageGetResponse, E>;
 
     /// List sandboxes (v2).
     ///
