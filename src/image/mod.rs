@@ -6,6 +6,7 @@ pub(crate) mod local_layer;
 mod metadata;
 pub(crate) mod oci_image;
 mod reference;
+pub(crate) mod registry_credentials;
 mod resolver;
 #[cfg(test)]
 mod test_support;
