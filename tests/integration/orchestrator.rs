@@ -294,6 +294,7 @@ async fn orchestrator_capture_snapshot_can_be_published_and_relaunched() -> Resu
         let published = agentenv::sandbox::publish_captured(
             &snapshot_manager,
             SnapshotPublishMetadata {
+                build_source: None,
                 id: SnapshotId::generate(),
                 alias: Some(SnapshotAlias::parse(&published_alias)?),
                 source: SnapshotPublishSource::Sandbox {

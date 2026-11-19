@@ -1,7 +1,9 @@
 use agentenv_http_server::models;
+use agentenv_http_server::types::Nullable;
 
-use crate::cfg::ConfigManager;
-use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotRecord};
+use crate::cfg::{AppConfig, ConfigManager};
+use crate::sandbox::kernel_is_default;
+use crate::snapshot::{SnapshotAlias, SnapshotId, SnapshotRecord, TemplateBuildSource};
 use crate::template::TemplateBuildSpec;
 use crate::types::SandboxResources;
 
@@ -148,6 +150,94 @@ pub(super) fn template_build_start_base_source(
     }
 }
 
+/// Kernel identity and build source of a committed record, in API shape.
+///
+/// Each field is serialized as `null` when unknown, so "not recorded" (legacy
+/// records, builds still running) reads differently from a field the server
+/// does not return. `kernel_is_default` is unknown when the recorded identity
+/// cannot be compared with the node's default kernel.
+pub(super) struct RecordIdentity {
+    pub kernel_version: Option<Nullable<String>>,
+    pub kernel_deps_version: Option<Nullable<String>>,
+    pub kernel_image_digest: Option<Nullable<String>>,
+    pub kernel_is_default: Option<Nullable<bool>>,
+    pub build_source: Option<Nullable<models::TemplateBuildSourceInfo>>,
+}
+
+impl RecordIdentity {
+    pub(super) fn of(record: &SnapshotRecord, config: &AppConfig) -> Self {
+        let committed = record.committed.as_ref();
+        let versions = committed.map(|committed| &committed.runtime_versions);
+        Self {
+            kernel_version: Some(nullable(
+                versions.and_then(|versions| known_version(&versions.kernel_version)),
+            )),
+            kernel_deps_version: Some(nullable(
+                versions.and_then(|versions| known_text(versions.kernel_deps_version.as_deref())),
+            )),
+            kernel_image_digest: Some(nullable(
+                versions.and_then(|versions| known_text(versions.kernel_image_digest.as_deref())),
+            )),
+            kernel_is_default: Some(nullable(
+                versions.and_then(|versions| kernel_is_default(config, versions)),
+            )),
+            build_source: Some(nullable(
+                committed
+                    .and_then(|committed| committed.build_source.as_ref())
+                    .map(models::TemplateBuildSourceInfo::from),
+            )),
+        }
+    }
+}
+
+fn nullable<T>(value: Option<T>) -> Nullable<T> {
+    value.map_or(Nullable::Null, Nullable::Present)
+}
+
+/// A recorded value, or `None` when it is blank.
+fn known_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// The recorded guest release, or `None` for the placeholder stored when the
+/// release could not be determined.
+fn known_version(value: &str) -> Option<String> {
+    known_text(Some(value)).filter(|value| value != "unknown")
+}
+
+impl From<&TemplateBuildSource> for models::TemplateBuildSourceInfo {
+    fn from(source: &TemplateBuildSource) -> Self {
+        match source {
+            TemplateBuildSource::Image {
+                image_ref,
+                image_digest,
+            } => {
+                let mut info = Self::new("image".to_string());
+                info.image_ref = Some(image_ref.clone());
+                info.image_digest = image_digest.clone();
+                info
+            }
+            TemplateBuildSource::Template { template_id } => {
+                let mut info = Self::new("template".to_string());
+                info.base_template_id = Some(template_id.to_string());
+                info
+            }
+            TemplateBuildSource::Dockerfile {
+                image_digest,
+                dockerfile_digest,
+            } => {
+                let mut info = Self::new("dockerfile".to_string());
+                info.image_digest = image_digest.clone();
+                info.dockerfile_digest = dockerfile_digest.clone();
+                info
+            }
+        }
+    }
+}
+
 fn apply_e2b_template_step(
     mut spec: TemplateBuildSpec,
     step: &models::TemplateStep,
@@ -267,10 +357,15 @@ fn apply_e2b_template_step(
 mod tests {
     use super::{
         template_build_spec_from_start_request, template_build_start_base_source,
-        template_registry_auth, TemplateBuildStartBaseSource,
+        template_registry_auth, RecordIdentity, TemplateBuildStartBaseSource,
+    };
+    use crate::cfg::AppConfig;
+    use crate::snapshot::{
+        CommittedSnapshot, SnapshotId, SnapshotRecord, SnapshotRuntimeVersions, TemplateBuildSource,
     };
     use crate::types::SandboxResources;
     use agentenv_http_server::models;
+    use agentenv_http_server::types::Nullable;
 
     #[test]
     fn expanded_env_pairs_share_their_client_step_number() {
@@ -385,5 +480,133 @@ mod tests {
         assert!(template_registry_auth(&models::TemplateBuildStartV2::new())
             .unwrap()
             .is_none());
+    }
+
+    fn node(deps: &std::path::Path) -> AppConfig {
+        let mut config = AppConfig {
+            deps_path: deps.to_path_buf(),
+            ..AppConfig::default()
+        };
+        config.kernel.version = Some("6.18.0-preloop3".to_string());
+        config
+    }
+
+    fn committed_with_identity() -> CommittedSnapshot {
+        let mut committed = CommittedSnapshot::mock();
+        committed.runtime_versions = SnapshotRuntimeVersions::new(
+            "6.18.0-preloop3".to_string(),
+            "1.16.1".to_string(),
+            "0.2.0".to_string(),
+            "0.1.0".to_string(),
+        )
+        .with_kernel_identity(
+            Some("6.18.0-preloop3".to_string()),
+            Some(format!("sha256:{}", "a".repeat(64))),
+        );
+        committed.build_source = Some(TemplateBuildSource::Image {
+            image_ref: "docker.io/library/ubuntu:24.04".to_string(),
+            image_digest: Some(format!("sha256:{}", "b".repeat(64))),
+        });
+        committed
+    }
+
+    #[test]
+    fn record_identity_reports_recorded_kernel_and_build_source() {
+        let deps = tempfile::tempdir().unwrap();
+        let record = SnapshotRecord::mock_ready(committed_with_identity());
+
+        let identity = RecordIdentity::of(&record, &node(deps.path()));
+
+        assert_eq!(
+            identity.kernel_version,
+            Some(Nullable::Present("6.18.0-preloop3".to_string()))
+        );
+        assert_eq!(
+            identity.kernel_deps_version,
+            Some(Nullable::Present("6.18.0-preloop3".to_string()))
+        );
+        assert_eq!(
+            identity.kernel_image_digest,
+            Some(Nullable::Present(format!("sha256:{}", "a".repeat(64))))
+        );
+        // The node's default image is absent, so the matching key decides.
+        assert_eq!(identity.kernel_is_default, Some(Nullable::Present(true)));
+        let Some(Nullable::Present(source)) = identity.build_source else {
+            panic!("build source should be reported");
+        };
+        assert_eq!(source.kind, "image");
+        assert_eq!(
+            source.image_ref.as_deref(),
+            Some("docker.io/library/ubuntu:24.04")
+        );
+        assert_eq!(
+            source.image_digest,
+            Some(format!("sha256:{}", "b".repeat(64)))
+        );
+    }
+
+    #[test]
+    fn record_identity_is_null_when_nothing_was_recorded() {
+        let deps = tempfile::tempdir().unwrap();
+        let config = node(deps.path());
+        let mut legacy = CommittedSnapshot::mock();
+        legacy.runtime_versions.kernel_version = "unknown".to_string();
+        let identities = [
+            RecordIdentity::of(&SnapshotRecord::mock_ready(legacy), &config),
+            RecordIdentity::of(
+                &SnapshotRecord::template_waiting(
+                    SnapshotId::generate(),
+                    None,
+                    SandboxResources::default(),
+                ),
+                &config,
+            ),
+        ];
+
+        for identity in identities {
+            assert_eq!(identity.kernel_version, Some(Nullable::Null));
+            assert_eq!(identity.kernel_deps_version, Some(Nullable::Null));
+            assert_eq!(identity.kernel_image_digest, Some(Nullable::Null));
+            assert_eq!(identity.kernel_is_default, Some(Nullable::Null));
+            assert_eq!(identity.build_source, Some(Nullable::Null));
+        }
+    }
+
+    #[test]
+    fn template_json_reports_recorded_kernel_identity_and_build_source() {
+        let template =
+            models::Template::from(SnapshotRecord::mock_ready(committed_with_identity()));
+
+        let serialized = serde_json::to_value(template).unwrap();
+
+        assert_eq!(serialized["kernelVersion"], "6.18.0-preloop3");
+        assert_eq!(
+            serialized["kernelImageDigest"],
+            format!("sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(serialized["buildSource"]["kind"], "image");
+        assert_eq!(
+            serialized["buildSource"]["imageRef"],
+            "docker.io/library/ubuntu:24.04"
+        );
+    }
+
+    #[test]
+    fn template_json_reports_unknown_kernel_identity_as_null() {
+        let mut legacy = CommittedSnapshot::mock();
+        legacy.runtime_versions.kernel_version = "unknown".to_string();
+        let template = models::Template::from(SnapshotRecord::mock_ready(legacy));
+
+        let serialized = serde_json::to_value(template).unwrap();
+
+        for field in [
+            "kernelVersion",
+            "kernelDepsVersion",
+            "kernelImageDigest",
+            "kernelIsDefault",
+            "buildSource",
+        ] {
+            assert_eq!(serialized[field], serde_json::Value::Null, "{field}");
+        }
     }
 }

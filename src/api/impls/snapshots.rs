@@ -12,6 +12,7 @@ use crate::cfg::ConfigManager;
 use crate::snapshot::{SnapshotId, SnapshotRecord, SnapshotSource};
 
 use super::pagination::PaginationCursor;
+use super::template_helpers::RecordIdentity;
 use super::ApiImpl;
 
 impl From<SnapshotRecord> for models::SnapshotInfo {
@@ -26,6 +27,7 @@ fn snapshot_info_from_record(
     record: SnapshotRecord,
     repository: Option<String>,
 ) -> models::SnapshotInfo {
+    let identity = RecordIdentity::of(&record, ConfigManager::global_config());
     let snapshot_id = record.id.to_string();
     let image_ref = record.published_rootfs_image_ref().map(str::to_owned);
     // A commit is the terminal truth; `publication` carries progress and the
@@ -76,6 +78,11 @@ fn snapshot_info_from_record(
         source_sandbox_id,
         status,
         error,
+        kernel_version: identity.kernel_version,
+        kernel_deps_version: identity.kernel_deps_version,
+        kernel_image_digest: identity.kernel_image_digest,
+        kernel_is_default: identity.kernel_is_default,
+        build_source: identity.build_source,
     }
 }
 
@@ -320,5 +327,54 @@ mod tests {
         let info = models::SnapshotInfo::from(record);
 
         assert_eq!(info.repository, expected);
+    }
+
+    #[test]
+    fn snapshot_info_returns_kernel_identity_and_build_source() {
+        let mut committed = CommittedSnapshot::mock();
+        committed.runtime_versions = crate::snapshot::SnapshotRuntimeVersions::new(
+            "6.18.0-preloop3".to_string(),
+            "1.16.1".to_string(),
+            "0.2.0".to_string(),
+            "0.1.0".to_string(),
+        )
+        .with_kernel_identity(
+            Some("6.18.0-preloop3".to_string()),
+            Some(format!("sha256:{}", "a".repeat(64))),
+        );
+        committed.build_source = Some(crate::snapshot::TemplateBuildSource::Template {
+            template_id: SnapshotId::generate(),
+        });
+        let record = SnapshotRecord::mock_ready(committed);
+
+        let serialized = serde_json::to_value(snapshot_info_from_record(record, None)).unwrap();
+
+        assert_eq!(serialized["kernelVersion"], "6.18.0-preloop3");
+        assert_eq!(serialized["kernelDepsVersion"], "6.18.0-preloop3");
+        assert_eq!(
+            serialized["kernelImageDigest"],
+            format!("sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(serialized["buildSource"]["kind"], "template");
+        assert!(serialized["buildSource"]["baseTemplateID"].is_string());
+    }
+
+    #[test]
+    fn snapshot_info_reports_legacy_kernel_identity_as_null() {
+        let mut committed = CommittedSnapshot::mock();
+        committed.runtime_versions.kernel_version = "unknown".to_string();
+        let record = SnapshotRecord::mock_ready(committed);
+
+        let serialized = serde_json::to_value(snapshot_info_from_record(record, None)).unwrap();
+
+        for field in [
+            "kernelVersion",
+            "kernelDepsVersion",
+            "kernelImageDigest",
+            "kernelIsDefault",
+            "buildSource",
+        ] {
+            assert_eq!(serialized[field], serde_json::Value::Null, "{field}");
+        }
     }
 }

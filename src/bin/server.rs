@@ -261,6 +261,7 @@ async fn main() -> anyhow::Result<()> {
                 agentenv::snapshot::mock::write_mock_built_artifacts(&artifacts_root)
                     .context("write mock snapshot artifacts")?;
             let metadata = agentenv::snapshot::SnapshotPublishMetadata {
+                build_source: None,
                 id: agentenv::snapshot::SnapshotId::generate(),
                 alias: Some(
                     agentenv::snapshot::SnapshotAlias::parse("bench-mock")
@@ -271,6 +272,8 @@ async fn main() -> anyhow::Result<()> {
                 startup: None,
                 resources: agentenv::types::SandboxResources::default(),
                 runtime_versions: agentenv::snapshot::SnapshotRuntimeVersions {
+                    kernel_deps_version: None,
+                    kernel_image_digest: None,
                     kernel_version: "mock".into(),
                     firecracker_version: "mock".into(),
                     envd_version: "mock".into(),

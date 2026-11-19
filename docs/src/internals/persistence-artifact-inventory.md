@@ -135,6 +135,19 @@ Owned by `src/repository/*` and `src/snapshot/types/*`.
 | Staging files | POSIX: `<snapshot_store>/repository/staging/*`; OSS: process temp dir | Dense-exported and recontainerized layers prepared for storage | On POSIX, the same filesystem as `managed-layers/`, so a prepared layer is hard-linked in without a copy | Temporary files, removed once the publish that made them is done. A process that crashes mid-publish leaves its files behind. | Yes. |
 | Source-registry publications | `SnapshotRecord.committed.disk_publications` plus remote OCI registry objects | Published rootfs/attached-drive image refs and manifest digests | Lets compatible snapshot deltas live in their source registry | Created during OSS publish when image publishing is enabled. Rolled back on failure or delete when possible. | Registry-owned; record is required to locate. |
 
+Within committed logical metadata, `runtime_versions` records guest kernel
+identity: `kernel_version` is the guest's `uname -r` (`unknown` when not
+known), and, only when the kernel came from the managed `deps_path` tree,
+`kernel_deps_version` is the installed-kernel directory name and
+`kernel_image_digest` is the `sha256:<hex>` digest of the kernel image file.
+Both are absent on legacy records and when `[kernel] image_path` points
+outside the managed tree. A separate optional `build_source` field (tagged
+`image`, `template`, or `dockerfile`) records template build provenance —
+image reference and digest, base template ID, or image and Dockerfile
+digests — and is absent for legacy templates and for sandbox snapshots whose
+lineage has no recorded template build. Dockerfile build arguments are never
+recorded.
+
 Repository records are the logical source of truth for committed snapshots. Build-time and runtime `image.json` files should not become committed truth unless they contain data that cannot be derived from committed metadata.
 
 ## Snapshot Runtime Resolution

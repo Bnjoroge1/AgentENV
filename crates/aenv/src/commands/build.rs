@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::Args as ClapArgs;
 use reqwest::Method;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
@@ -124,10 +125,17 @@ pub fn run(mut args: Args) -> Result<()> {
 }
 
 async fn run_async(client: Client, args: Args, context: BuildContext) -> Result<()> {
+    // The template records the Dockerfile's digest, never its build arguments,
+    // which can carry secrets.
+    let dockerfile_path = context.dockerfile_dir.join(&context.filename);
+    let dockerfile = std::fs::read(&dockerfile_path)
+        .with_context(|| format!("read Dockerfile {}", dockerfile_path.display()))?;
+    let dockerfile_digest = format!("sha256:{:x}", Sha256::digest(dockerfile));
     let request = json!({
         "timeout": args.timeout,
         "startCmd": args.start_cmd,
         "readyCmd": args.ready_cmd,
+        "dockerfileDigest": dockerfile_digest,
     });
     let mut session = None;
     let progress = BuildProgress::new(args.progress == "auto")?;

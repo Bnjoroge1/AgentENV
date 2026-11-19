@@ -486,6 +486,7 @@ async fn resolve_rejects_missing_artifact_paths() {
     let resolver = test_resolver(tempdir.path(), tempdir.path().join("runtime-cache"), cache);
     let metadata = sample_metadata(SnapshotId::generate(), None);
     let committed = CommittedSnapshot {
+        build_source: None,
         context: metadata.context.clone(),
         startup: metadata.startup.clone(),
         runtime_versions: metadata.runtime_versions.clone(),
@@ -543,6 +544,7 @@ async fn resolve_materializes_runtime_image_config_from_rootfs_layers() {
 
     let metadata = sample_metadata(snapshot_id, None);
     let committed = CommittedSnapshot {
+        build_source: None,
         context: metadata.context.clone(),
         startup: metadata.startup.clone(),
         runtime_versions: metadata.runtime_versions.clone(),

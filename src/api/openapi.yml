@@ -291,6 +291,36 @@ components:
           description: >
             Why snapshot publication failed. Present only when `status` is
             `failed`; omitted otherwise.
+        kernelVersion:
+          type: string
+          nullable: true
+          description: >
+            Guest kernel release (`uname -r`) recorded when the snapshot was
+            captured. Null when not recorded, for example for snapshots captured
+            before kernel identity was recorded.
+        kernelDepsVersion:
+          type: string
+          nullable: true
+          description: >
+            Installed-kernel key (`<deps>/kernel/<key>/vmlinux.bin`) of the guest
+            kernel. Null when unknown, or when the kernel came from an explicit
+            `[kernel] image_path`.
+        kernelImageDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          nullable: true
+          description: >
+            `sha256:` digest of the guest kernel image recorded when the snapshot
+            was captured. Null when unknown.
+        kernelIsDefault:
+          type: boolean
+          nullable: true
+          description: >
+            Whether the snapshot's guest kernel is the node's current default
+            kernel. `false` marks a snapshot that keeps its captured kernel on
+            restore. Null when the recorded identity cannot be compared.
+        buildSource:
+          $ref: "#/components/schemas/TemplateBuildSourceInfo"
 
     SnapshotStatus:
       type: string
@@ -1153,6 +1183,70 @@ components:
           $ref: "#/components/schemas/EnvdVersion"
         buildStatus:
           $ref: "#/components/schemas/TemplateBuildStatus"
+        kernelVersion:
+          type: string
+          nullable: true
+          description: >
+            Guest kernel release (`uname -r`) recorded when the template was
+            built. Null for templates built before kernel identity was recorded.
+        kernelDepsVersion:
+          type: string
+          nullable: true
+          description: >
+            Installed-kernel key (`<deps>/kernel/<key>/vmlinux.bin`) of the guest
+            kernel the template was built under. Null when unknown, or when the
+            kernel came from an explicit `[kernel] image_path`.
+        kernelImageDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          nullable: true
+          description: >
+            `sha256:` digest of the guest kernel image the template was built
+            under. Null when unknown.
+        kernelIsDefault:
+          type: boolean
+          nullable: true
+          description: >
+            Whether the template was built under the node's current default guest
+            kernel. `false` marks a template that keeps its captured kernel until
+            it is rebuilt. Null when the recorded identity cannot be compared.
+        buildSource:
+          $ref: "#/components/schemas/TemplateBuildSourceInfo"
+
+    TemplateBuildSourceInfo:
+      type: object
+      nullable: true
+      description: >
+        How a template build was produced, recorded when the build starts. Null
+        for templates built before build sources were recorded.
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum: [image, template, dockerfile]
+          description: >
+            `image` for a build from an OCI image, `template` for a build on top
+            of another template, `dockerfile` for a build from a Dockerfile
+            through BuildKit.
+        imageRef:
+          type: string
+          description: Registry-qualified image reference the build resolved to. Present for `image` builds.
+        imageDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: >
+            `sha256:` manifest digest of the image the build used. Present for
+            `dockerfile` builds, and for `image` builds when the digest was known.
+        baseTemplateID:
+          type: string
+          description: Snapshot ID of the template this build was made on. Present for `template` builds.
+        dockerfileDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: >
+            `sha256:` digest of the Dockerfile content, as reported by the client.
+            Present for `dockerfile` builds when the client sent it.
 
     TemplateRequestResponseV3:
       required:
@@ -1346,6 +1440,12 @@ components:
           minimum: 1
           maximum: 86400
           description: Builder preparation and Dockerfile build deadline in seconds; defaults to 3600.
+        dockerfileDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: >
+            `sha256:` digest of the Dockerfile content, recorded with the template
+            build source. Build arguments are not recorded.
 
     TemplateBuilder:
       type: object

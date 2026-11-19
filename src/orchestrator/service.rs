@@ -821,6 +821,7 @@ where
                     snapshot_alias: record.alias.as_ref().map(ToString::to_string),
                     virtualization_mode: committed.virtualization_mode,
                     runtime_versions: committed.runtime_versions.clone(),
+                    build_source: committed.build_source.clone(),
                     resources: *snapshot.resources(),
                     context: committed.context.clone(),
                     startup: committed.startup.clone(),
@@ -894,7 +895,7 @@ where
                     snapshot_id: image_ref,
                     snapshot_alias: None,
                     virtualization_mode: ConfigManager::global_config().virtualization_mode,
-                    runtime_versions: configured_runtime_versions(),
+                    runtime_versions: configured_runtime_versions().await,
                     resources,
                     context,
                     image_configs: launch_image_configs,
@@ -3968,14 +3969,16 @@ fn resources_with_runtime_info(
     resources
 }
 
-fn configured_runtime_versions() -> SnapshotRuntimeVersions {
+async fn configured_runtime_versions() -> SnapshotRuntimeVersions {
     let config = ConfigManager::global_config();
+    // The first read of a kernel image hashes it, so keep that off the runtime.
+    let kernel = tokio::task::spawn_blocking(|| {
+        crate::sandbox::DefaultKernel::resolve(ConfigManager::global_config())
+    })
+    .await
+    .unwrap_or_default();
     SnapshotRuntimeVersions::new(
-        config
-            .kernel
-            .version
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
+        kernel.release.unwrap_or_else(|| "unknown".to_string()),
         config
             .firecracker
             .version
@@ -3984,6 +3987,7 @@ fn configured_runtime_versions() -> SnapshotRuntimeVersions {
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )
+    .with_kernel_identity(kernel.deps_version, kernel.image_digest)
 }
 
 #[cfg(test)]

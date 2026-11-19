@@ -95,6 +95,12 @@ pub struct Template {
     pub kernel_version: Option<String>,
     #[serde(
         default,
+        rename = "kernelDepsVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kernel_deps_version: Option<String>,
+    #[serde(
+        default,
         rename = "kernelImageDigest",
         skip_serializing_if = "Option::is_none"
     )]

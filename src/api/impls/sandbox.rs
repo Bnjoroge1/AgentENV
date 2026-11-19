@@ -2720,6 +2720,7 @@ impl Sandboxes<()> for ApiImpl {
             startup: capture.metadata.startup.clone(),
             resources: capture.metadata.resources,
             runtime_versions: capture.metadata.runtime_versions.clone(),
+            build_source: capture.metadata.build_source.clone(),
             virtualization_mode: capture.metadata.virtualization_mode,
             image_configs: capture.metadata.image_configs.clone(),
             volume_snapshots,
@@ -3400,6 +3401,7 @@ mod tests {
             "WorkingDir": "/workspace"
         });
         let rootfs = ResolvedBlockImage {
+            image_digest: None,
             image_ref: "ubuntu:24.04".to_string(),
             overlaybd_config_path: "/tmp/rootfs-image.json".into(),
             base_context: crate::image::ImageBaseContext::default(),

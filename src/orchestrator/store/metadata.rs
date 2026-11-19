@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::orchestrator::SandboxState;
 use crate::sandbox::CustomExtensionParams;
 use crate::sandbox::{PausedSandboxState, SandboxNetworkPolicy};
-use crate::snapshot::{CommandContext, SnapshotRuntimeVersions, StartupCommand};
+use crate::snapshot::{
+    CommandContext, SnapshotRuntimeVersions, StartupCommand, TemplateBuildSource,
+};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 use crate::virtualization::VirtualizationMode;
 
@@ -45,6 +47,10 @@ pub struct SandboxMetadata {
     #[serde(default)]
     pub virtualization_mode: VirtualizationMode,
     pub runtime_versions: SnapshotRuntimeVersions,
+    /// Build request of the template this sandbox's lineage was started from.
+    /// Snapshots captured from the sandbox inherit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_source: Option<TemplateBuildSource>,
     pub resources: SandboxResources,
     pub context: CommandContext,
     pub startup: Option<StartupCommand>,
@@ -90,6 +96,7 @@ impl Default for SandboxMetadata {
                 "unknown".to_string(),
                 "unknown".to_string(),
             ),
+            build_source: None,
             resources: SandboxResources::default(),
             context: CommandContext::default(),
             startup: None,

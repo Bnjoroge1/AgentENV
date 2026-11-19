@@ -14,6 +14,7 @@ use crate::types::VolumeMode;
 use crate::virtualization::VirtualizationMode;
 use shell_util::shell_quote;
 
+use super::build_source::TemplateBuildSource;
 use super::drive::{CommittedAttachedDrive, ResolvedAttachedDrive};
 use super::version::SnapshotRuntimeVersions;
 use crate::snapshot::SandboxSnapshotManifest;
@@ -45,6 +46,9 @@ pub struct SnapshotPublishMetadata {
     /// Opaque user-provided JSON passed through to the custom extension hooks.
     /// Template launches inherit it unless overridden at create time.
     pub custom_extension_params: Option<CustomExtensionParams>,
+    /// How the template build that produces this snapshot was made. Sandbox
+    /// captures inherit it from their source lineage.
+    pub build_source: Option<TemplateBuildSource>,
 }
 
 #[cfg(test)]
@@ -62,11 +66,14 @@ impl SnapshotPublishMetadata {
                 firecracker_version: "firecracker".to_string(),
                 envd_version: "envd".to_string(),
                 tools_drive_version: "0.1.0".to_string(),
+                kernel_deps_version: None,
+                kernel_image_digest: None,
             },
             virtualization_mode: crate::cfg::ConfigManager::global_config().virtualization_mode,
             image_configs: ImageConfigs::new(),
             volume_snapshots: Vec::new(),
             custom_extension_params: None,
+            build_source: None,
         }
     }
 }
@@ -399,6 +406,10 @@ pub struct CommittedSnapshot {
     /// recording failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_startup: Option<crate::snapshot::MemoryStartupPackInfo>,
+    /// How the template build that produced this snapshot was made. Absent on
+    /// legacy records and on sandbox snapshots whose lineage has no template build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_source: Option<TemplateBuildSource>,
 }
 
 #[cfg(test)]
@@ -412,6 +423,8 @@ impl CommittedSnapshot {
                 firecracker_version: "firecracker".to_string(),
                 envd_version: "envd".to_string(),
                 tools_drive_version: "0.1.0".to_string(),
+                kernel_deps_version: None,
+                kernel_image_digest: None,
             },
             virtualization_mode: crate::cfg::ConfigManager::global_config().virtualization_mode,
             image_configs: ImageConfigs::new(),
@@ -422,6 +435,7 @@ impl CommittedSnapshot {
             disk_publications: Vec::new(),
             custom_extension_params: None,
             memory_startup: None,
+            build_source: None,
         }
     }
 }

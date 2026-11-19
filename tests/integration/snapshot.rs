@@ -19,6 +19,8 @@ use crate::common;
 
 fn sample_runtime_versions() -> SnapshotRuntimeVersions {
     SnapshotRuntimeVersions {
+        kernel_deps_version: None,
+        kernel_image_digest: None,
         kernel_version: "kernel".to_string(),
         firecracker_version: "fc".to_string(),
         envd_version: "envd".to_string(),
@@ -80,6 +82,7 @@ async fn publish_captured_snapshot_for_test(
     Ok(agentenv::sandbox::publish_captured(
         snapshot_manager,
         SnapshotPublishMetadata {
+            build_source: None,
             id: SnapshotId::generate(),
             alias: Some(SnapshotAlias::parse(alias)?),
             source: SnapshotPublishSource::Sandbox {

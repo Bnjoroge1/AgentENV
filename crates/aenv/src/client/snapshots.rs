@@ -25,6 +25,41 @@ pub struct SnapshotInfo {
     /// Why publication failed; set only when `status` is `failed`.
     #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Guest kernel release recorded for the snapshot; null when unknown.
+    #[serde(
+        rename = "kernelVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kernel_version: Option<String>,
+    /// Installed-kernel key of the recorded kernel, when it came from the deps tree.
+    #[serde(
+        rename = "kernelDepsVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kernel_deps_version: Option<String>,
+    /// `sha256:` digest of the recorded kernel image.
+    #[serde(
+        rename = "kernelImageDigest",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kernel_image_digest: Option<String>,
+    /// Whether the recorded kernel is the node's current default kernel.
+    #[serde(
+        rename = "kernelIsDefault",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kernel_is_default: Option<bool>,
+    /// How the template this snapshot descends from was built, as the server reports it.
+    #[serde(
+        rename = "buildSource",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub build_source: Option<serde_json::Value>,
 }
 
 impl Client {
@@ -335,5 +370,34 @@ mod tests {
             "an expired deadline is a normal stop, not a failure"
         );
         assert!(snapshots.is_empty());
+    }
+
+    #[test]
+    fn snapshot_info_reads_kernel_identity_and_treats_null_as_unknown() {
+        let known: SnapshotInfo = serde_json::from_value(serde_json::json!({
+            "snapshotID": "snap-1",
+            "kernelVersion": "6.18.0-preloop3",
+            "kernelDepsVersion": "6.18.0-preloop3",
+            "kernelImageDigest": "sha256:aa",
+            "kernelIsDefault": false,
+            "buildSource": {"kind": "image", "imageDigest": "sha256:bb"}
+        }))
+        .unwrap();
+        assert_eq!(known.kernel_version.as_deref(), Some("6.18.0-preloop3"));
+        assert_eq!(known.kernel_is_default, Some(false));
+        assert_eq!(known.build_source.unwrap()["imageDigest"], "sha256:bb");
+
+        let legacy: SnapshotInfo = serde_json::from_value(serde_json::json!({
+            "snapshotID": "snap-2",
+            "kernelVersion": null,
+            "kernelImageDigest": null,
+            "kernelIsDefault": null,
+            "buildSource": null
+        }))
+        .unwrap();
+        assert_eq!(legacy.kernel_version, None);
+        assert_eq!(legacy.kernel_image_digest, None);
+        assert_eq!(legacy.kernel_is_default, None);
+        assert!(legacy.build_source.is_none());
     }
 }

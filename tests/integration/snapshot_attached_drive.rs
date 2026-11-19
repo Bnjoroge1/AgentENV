@@ -176,6 +176,7 @@ async fn publish_capture(
     captured: agentenv::sandbox::CapturedSandboxSnapshot,
 ) -> Result<SnapshotRecord> {
     let metadata = SnapshotPublishMetadata {
+        build_source: None,
         id: SnapshotId::generate(),
         alias: Some(SnapshotAlias::parse(alias)?),
         source: agentenv::snapshot::SnapshotPublishSource::Sandbox {
@@ -190,6 +191,8 @@ async fn publish_capture(
             disk_size_mib: 0,
         },
         runtime_versions: SnapshotRuntimeVersions {
+            kernel_deps_version: None,
+            kernel_image_digest: None,
             kernel_version: "test-kernel".to_string(),
             firecracker_version: "test-firecracker".to_string(),
             envd_version: "test-envd".to_string(),

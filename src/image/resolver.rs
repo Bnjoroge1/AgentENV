@@ -52,6 +52,9 @@ const OVERLAYBD_REFERRER_ARTIFACT_TYPES: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedBlockImage {
     pub image_ref: String,
+    /// Manifest digest of the resolved source image, when the resolution path
+    /// produced one. Template build sources record it.
+    pub image_digest: Option<String>,
     pub overlaybd_config_path: PathBuf,
     pub base_context: ImageBaseContext,
     /// Raw source image config JSON, `None` when the image source has no config
@@ -139,6 +142,7 @@ impl ImageResolver {
         {
             return Ok(resolved_from_cached_config(
                 &fetched.manifest_digest,
+                Some(fetched.manifest_digest.clone()),
                 image_config_path,
                 metadata,
             ));
@@ -166,6 +170,7 @@ impl ImageResolver {
             .await?;
         Ok(resolved_from_cached_config(
             &fetched.manifest_digest,
+            Some(fetched.manifest_digest.clone()),
             path,
             metadata,
         ))
@@ -291,6 +296,7 @@ impl ImageResolver {
         {
             return Ok(resolved_from_cached_config(
                 digest,
+                Some(digest.to_string()),
                 image_config_path,
                 metadata,
             ));
@@ -310,7 +316,12 @@ impl ImageResolver {
         let path = source
             .publish_config(&config, metadata.clone(), conversion)
             .await?;
-        Ok(resolved_from_cached_config(digest, path, metadata))
+        Ok(resolved_from_cached_config(
+            digest,
+            Some(digest.to_string()),
+            path,
+            metadata,
+        ))
     }
 
     /// Resolves a tag to the digest it points to now. The result carries only
@@ -534,6 +545,7 @@ impl ImageResolver {
                 .increment(1);
                 return Ok(resolved_from_cached_config(
                     &source_image_ref,
+                    Some(manifest_digest.clone()),
                     image_config_path,
                     *metadata,
                 ));
@@ -560,6 +572,7 @@ impl ImageResolver {
                 source.write_metadata(metadata.clone()).await?;
                 return Ok(resolved_from_cached_config(
                     &source_image_ref,
+                    Some(manifest_digest.clone()),
                     image_config_path,
                     metadata,
                 ));
@@ -623,6 +636,7 @@ impl ImageResolver {
 
         Ok(resolved_from_cached_config(
             &source_image_ref,
+            Some(manifest_digest.clone()),
             image_config_path,
             image_config_metadata,
         ))
@@ -645,11 +659,13 @@ fn validate_registry_auth_for_format(
 
 fn resolved_from_cached_config(
     source_image_ref: &str,
+    image_digest: Option<String>,
     image_config_path: PathBuf,
     metadata: ImageResolutionMetadata,
 ) -> ResolvedBlockImage {
     ResolvedBlockImage {
         image_ref: source_image_ref.to_string(),
+        image_digest,
         overlaybd_config_path: image_config_path,
         base_context: metadata.base_context,
         raw_config: metadata.raw_config,
@@ -1508,6 +1524,7 @@ mod tests {
         let publisher = publisher.with_repository(repository.clone());
         let raw = json!({"Env": ["A=B"], "Entrypoint": ["/app"], "Cmd": ["serve"], "Healthcheck": {"Test": ["CMD", "true"]}});
         let built = ResolvedBlockImage {
+            image_digest: None,
             image_ref: crate::digest::sha256_digest(b"original OCI manifest"),
             overlaybd_config_path: write_built_image(source.path())?,
             base_context: ImageBaseContext::default(),
@@ -1578,6 +1595,7 @@ mod tests {
         let (resolver, _) = local_resolver(&node);
         let mut resolver = resolver.with_repository(repository.clone());
         let mut built = ResolvedBlockImage {
+            image_digest: None,
             image_ref: crate::digest::sha256_digest(b"source manifest"),
             overlaybd_config_path: write_built_image(&shared.path().join("build"))?,
             base_context: ImageBaseContext::default(),

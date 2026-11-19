@@ -5,6 +5,7 @@ mod envd;
 mod extra_drive;
 mod firecracker;
 mod guest_volumes;
+mod kernel;
 pub(crate) mod logs;
 mod metrics;
 pub mod mock;
@@ -43,6 +44,7 @@ pub use firecracker::{
     FirecrackerRuntimeIdentity, FirecrackerRuntimePolicy, FirecrackerSandbox,
     FirecrackerSandboxConfig, FirecrackerSandboxFactory, FirecrackerSnapshotConfig,
 };
+pub use kernel::{kernel_is_default, DefaultKernel};
 pub use logs::SandboxLogEntry;
 pub use metrics::SandboxMetric;
 pub use mock::{

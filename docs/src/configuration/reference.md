@@ -79,6 +79,12 @@ Linux kernel image for microVMs.
 | `url` | string | manifest value | Optional download URL template override with `{version}` placeholder. The bundled manifest SHA-256 still verifies the downloaded image |
 | `image_path` | string | derived from manifest/config version | Explicit path to a local `vmlinux.bin`. Setup skips the kernel download and requires this to be a readable, non-empty regular file |
 
+Firecracker restore uses the kernel recorded in the memory snapshot, so
+`image_path` and `version` only matter for cold boots and fresh template
+builds, and for what the API's `kernelIsDefault` field compares a record's
+kernel against. Changing them never invalidates existing snapshots or
+templates.
+
 ## `[overlaybd]`
 
 Optional override for the OverlayBD tools release that setup downloads. When the

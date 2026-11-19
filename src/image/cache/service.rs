@@ -2295,6 +2295,7 @@ mod tests {
         let digest = resolver
             .publish_image(
                 &ResolvedBlockImage {
+                    image_digest: None,
                     image_ref: crate::digest::sha256_digest(b"source manifest"),
                     overlaybd_config_path: write_built_image(&temp.path().join("build"))?,
                     base_context: ImageBaseContext::default(),

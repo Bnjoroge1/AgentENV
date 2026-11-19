@@ -15,14 +15,16 @@ use super::image_build::record::{self as image_build_record, ImageBuildRecord};
 use super::pagination::PaginationCursor;
 use super::template_helpers::{
     template_build_record_from_v3_request, template_build_spec_from_start_request,
-    template_build_start_base_source, template_registry_auth, TemplateBuildStartBaseSource,
+    template_build_start_base_source, template_registry_auth, RecordIdentity,
+    TemplateBuildStartBaseSource,
 };
 use super::ApiImpl;
+use crate::cfg::ConfigManager;
 use crate::image::ResolvedBlockImage;
 use crate::logging::LogLevel;
 use crate::snapshot::{
     SnapshotAlias, SnapshotId, SnapshotListFilter, SnapshotPublicationStatus, SnapshotRecord,
-    SnapshotSource, TemplateBuildErrorReason, TemplateBuildStatus,
+    SnapshotSource, TemplateBuildErrorReason, TemplateBuildSource, TemplateBuildStatus,
 };
 use crate::template::{
     logs::{BuildLogEntry, BuildLogStore},
@@ -211,7 +213,8 @@ impl From<SnapshotRecord> for models::Template {
     fn from(record: SnapshotRecord) -> Self {
         let created_at = datetime_from_unix_ms(record.created_at_unix_ms);
         let updated_at = datetime_from_unix_ms(record.updated_at_unix_ms);
-        Self::new(
+        let identity = RecordIdentity::of(&record, ConfigManager::global_config());
+        let mut template = Self::new(
             record.id.to_string(),
             record.id.to_string(),
             record.resources.cpu_count,
@@ -226,7 +229,13 @@ impl From<SnapshotRecord> for models::Template {
             1,
             build_record_envd_version(&record),
             template_build_status(&record).into(),
-        )
+        );
+        template.kernel_version = identity.kernel_version;
+        template.kernel_deps_version = identity.kernel_deps_version;
+        template.kernel_image_digest = identity.kernel_image_digest;
+        template.kernel_is_default = identity.kernel_is_default;
+        template.build_source = identity.build_source;
+        template
     }
 }
 
@@ -1117,7 +1126,11 @@ impl Templates<()> for ApiImpl {
                                     resolved_rootfs.overlaybd_config_path,
                                     image_configs,
                                 )
-                                .with_base_context(resolved_rootfs.base_context.into());
+                                .with_base_context(resolved_rootfs.base_context.into())
+                                .with_build_source(TemplateBuildSource::Image {
+                                    image_ref: resolved_rootfs.image_ref.clone(),
+                                    image_digest: resolved_rootfs.image_digest.clone(),
+                                });
                             match api
                                 .template_builder
                                 .build_and_publish_with_id(
@@ -1184,6 +1197,9 @@ impl Templates<()> for ApiImpl {
                                 base_snapshot_id = %base_runnable.record().id,
                                 "template build base template resolved"
                             );
+                            let spec = spec.with_build_source(TemplateBuildSource::Template {
+                                template_id: base_runnable.record().id.clone(),
+                            });
                             match api
                                 .template_builder
                                 .build_from_snapshot_and_publish(

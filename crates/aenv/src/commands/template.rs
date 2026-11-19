@@ -64,6 +64,8 @@ struct Row {
     mem: String,
     #[tabled(rename = "DISK (MiB)")]
     disk: String,
+    #[tabled(rename = "KERNEL")]
+    kernel: String,
     #[tabled(rename = "UPDATED")]
     updated: String,
 }
@@ -82,8 +84,19 @@ fn list(client: &Client, format: Format) -> Result<()> {
         cpu: output::dash(t.cpu_count),
         mem: output::dash(t.memory_mib),
         disk: output::dash(t.disk_size_mib),
+        kernel: kernel_label(t),
         updated: output::dash(t.updated_at.clone()),
     })
+}
+
+/// The guest kernel a template was built under: its recorded release, marked
+/// `(stale)` when it is not the node's default kernel.
+fn kernel_label(template: &Template) -> String {
+    let release = template.kernel_version.as_deref().unwrap_or("unknown");
+    match template.kernel_is_default {
+        Some(false) => format!("{release} (stale)"),
+        _ => release.to_string(),
+    }
 }
 
 fn delete(client: &Client, arg: &str) -> Result<()> {
@@ -293,5 +306,31 @@ fn format_build_failure_reason(reason: crate::client::templates::BuildStatusReas
     match reason.step.filter(|step| !step.trim().is_empty()) {
         Some(step) => format!("{message} (step: {step})"),
         None => message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template(json: serde_json::Value) -> Template {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn kernel_label_marks_stale_and_unknown_kernels() {
+        let current = template(serde_json::json!({
+            "templateID": "t", "buildID": "b",
+            "kernelVersion": "6.18.0-preloop3", "kernelIsDefault": true,
+        }));
+        let stale = template(serde_json::json!({
+            "templateID": "t", "buildID": "b",
+            "kernelVersion": "6.1.175", "kernelIsDefault": false,
+        }));
+        let unknown = template(serde_json::json!({"templateID": "t", "buildID": "b"}));
+
+        assert_eq!(kernel_label(&current), "6.18.0-preloop3");
+        assert_eq!(kernel_label(&stale), "6.1.175 (stale)");
+        assert_eq!(kernel_label(&unknown), "unknown");
     }
 }

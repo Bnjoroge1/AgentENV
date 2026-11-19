@@ -1075,6 +1075,21 @@ impl AppConfig {
         })
     }
 
+    /// Installed-kernel key of the default guest kernel. `None` when
+    /// `[kernel] image_path` points outside the managed deps tree, because such
+    /// kernels have no stable key and are identified by digest alone.
+    pub fn resolved_kernel_deps_version(&self) -> Option<String> {
+        if self.kernel.image_path.is_some() {
+            return None;
+        }
+        Some(
+            self.kernel
+                .version
+                .clone()
+                .unwrap_or_else(|| self.manifest_kernel().version.clone()),
+        )
+    }
+
     pub fn resolved_tools_version(&self) -> &str {
         self.tools
             .version

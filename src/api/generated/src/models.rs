@@ -10087,6 +10087,47 @@ pub struct SnapshotInfo {
     #[validate(custom(function = "check_xss_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+
+    /// Guest kernel release (`uname -r`) recorded when the snapshot was captured. Null when not recorded, for example for snapshots captured before kernel identity was recorded.
+    #[serde(rename = "kernelVersion")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_version: Option<Nullable<String>>,
+
+    /// Installed-kernel key (`<deps>/kernel/<key>/vmlinux.bin`) of the guest kernel. Null when unknown, or when the kernel came from an explicit `[kernel] image_path`.
+    #[serde(rename = "kernelDepsVersion")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_deps_version: Option<Nullable<String>>,
+
+    /// `sha256:` digest of the guest kernel image recorded when the snapshot was captured. Null when unknown.
+    #[serde(rename = "kernelImageDigest")]
+    #[validate(
+            regex(path = *RE_SNAPSHOTINFO_KERNEL_IMAGE_DIGEST),
+    )]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_image_digest: Option<Nullable<String>>,
+
+    /// Whether the snapshot's guest kernel is the node's current default kernel. `false` marks a snapshot that keeps its captured kernel on restore. Null when the recorded identity cannot be compared.
+    #[serde(rename = "kernelIsDefault")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_is_default: Option<Nullable<bool>>,
+
+    #[serde(rename = "buildSource")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_source: Option<Nullable<models::TemplateBuildSourceInfo>>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_SNAPSHOTINFO_KERNEL_IMAGE_DIGEST: regex::Regex = regex::Regex::new("^sha256:[0-9a-f]{64}$").unwrap();
 }
 
 impl SnapshotInfo {
@@ -10114,6 +10155,11 @@ impl SnapshotInfo {
             source_sandbox_id: None,
             status,
             error: None,
+            kernel_version: None,
+            kernel_deps_version: None,
+            kernel_image_digest: None,
+            kernel_is_default: None,
+            build_source: None,
         }
     }
 }
@@ -10156,6 +10202,47 @@ impl std::fmt::Display for SnapshotInfo {
             self.error
                 .as_ref()
                 .map(|error| ["error".to_string(), error.to_string()].join(",")),
+            self.kernel_version.as_ref().map(|kernel_version| {
+                [
+                    "kernelVersion".to_string(),
+                    kernel_version
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            self.kernel_deps_version
+                .as_ref()
+                .map(|kernel_deps_version| {
+                    [
+                        "kernelDepsVersion".to_string(),
+                        kernel_deps_version
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
+            self.kernel_image_digest
+                .as_ref()
+                .map(|kernel_image_digest| {
+                    [
+                        "kernelImageDigest".to_string(),
+                        kernel_image_digest
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
+            self.kernel_is_default.as_ref().map(|kernel_is_default| {
+                [
+                    "kernelIsDefault".to_string(),
+                    kernel_is_default
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            // Skipping buildSource in query parameter serialization
         ];
 
         write!(
@@ -10189,6 +10276,11 @@ impl std::str::FromStr for SnapshotInfo {
             pub source_sandbox_id: Vec<String>,
             pub status: Vec<models::SnapshotStatus>,
             pub error: Vec<String>,
+            pub kernel_version: Vec<String>,
+            pub kernel_deps_version: Vec<String>,
+            pub kernel_image_digest: Vec<String>,
+            pub kernel_is_default: Vec<bool>,
+            pub build_source: Vec<models::TemplateBuildSourceInfo>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -10263,6 +10355,26 @@ impl std::str::FromStr for SnapshotInfo {
                     "error" => intermediate_rep.error.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    "kernelVersion" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SnapshotInfo"
+                            .to_string(),
+                    ),
+                    "kernelDepsVersion" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SnapshotInfo"
+                            .to_string(),
+                    ),
+                    "kernelImageDigest" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SnapshotInfo"
+                            .to_string(),
+                    ),
+                    "kernelIsDefault" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SnapshotInfo"
+                            .to_string(),
+                    ),
+                    "buildSource" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in SnapshotInfo"
+                            .to_string(),
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SnapshotInfo".to_string(),
@@ -10321,6 +10433,21 @@ impl std::str::FromStr for SnapshotInfo {
                 .next()
                 .ok_or_else(|| "status missing in SnapshotInfo".to_string())?,
             error: intermediate_rep.error.into_iter().next(),
+            kernel_version: std::result::Result::Err(
+                "Nullable types not supported in SnapshotInfo".to_string(),
+            )?,
+            kernel_deps_version: std::result::Result::Err(
+                "Nullable types not supported in SnapshotInfo".to_string(),
+            )?,
+            kernel_image_digest: std::result::Result::Err(
+                "Nullable types not supported in SnapshotInfo".to_string(),
+            )?,
+            kernel_is_default: std::result::Result::Err(
+                "Nullable types not supported in SnapshotInfo".to_string(),
+            )?,
+            build_source: std::result::Result::Err(
+                "Nullable types not supported in SnapshotInfo".to_string(),
+            )?,
         })
     }
 }
@@ -11093,6 +11220,47 @@ pub struct Template {
     #[serde(rename = "buildStatus")]
     #[validate(nested)]
     pub build_status: models::TemplateBuildStatus,
+
+    /// Guest kernel release (`uname -r`) recorded when the template was built. Null for templates built before kernel identity was recorded.
+    #[serde(rename = "kernelVersion")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_version: Option<Nullable<String>>,
+
+    /// Installed-kernel key (`<deps>/kernel/<key>/vmlinux.bin`) of the guest kernel the template was built under. Null when unknown, or when the kernel came from an explicit `[kernel] image_path`.
+    #[serde(rename = "kernelDepsVersion")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_deps_version: Option<Nullable<String>>,
+
+    /// `sha256:` digest of the guest kernel image the template was built under. Null when unknown.
+    #[serde(rename = "kernelImageDigest")]
+    #[validate(
+            regex(path = *RE_TEMPLATE_KERNEL_IMAGE_DIGEST),
+    )]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_image_digest: Option<Nullable<String>>,
+
+    /// Whether the template was built under the node's current default guest kernel. `false` marks a template that keeps its captured kernel until it is rebuilt. Null when the recorded identity cannot be compared.
+    #[serde(rename = "kernelIsDefault")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_is_default: Option<Nullable<bool>>,
+
+    #[serde(rename = "buildSource")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_source: Option<Nullable<models::TemplateBuildSourceInfo>>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_TEMPLATE_KERNEL_IMAGE_DIGEST: regex::Regex = regex::Regex::new("^sha256:[0-9a-f]{64}$").unwrap();
 }
 
 impl Template {
@@ -11128,6 +11296,11 @@ impl Template {
             build_count,
             envd_version,
             build_status,
+            kernel_version: None,
+            kernel_deps_version: None,
+            kernel_image_digest: None,
+            kernel_is_default: None,
+            build_source: None,
         }
     }
 }
@@ -11170,6 +11343,47 @@ impl std::fmt::Display for Template {
             Some("envdVersion".to_string()),
             Some(self.envd_version.to_string()),
             // Skipping buildStatus in query parameter serialization
+            self.kernel_version.as_ref().map(|kernel_version| {
+                [
+                    "kernelVersion".to_string(),
+                    kernel_version
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            self.kernel_deps_version
+                .as_ref()
+                .map(|kernel_deps_version| {
+                    [
+                        "kernelDepsVersion".to_string(),
+                        kernel_deps_version
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
+            self.kernel_image_digest
+                .as_ref()
+                .map(|kernel_image_digest| {
+                    [
+                        "kernelImageDigest".to_string(),
+                        kernel_image_digest
+                            .as_ref()
+                            .map_or("null".to_string(), |x| x.to_string()),
+                    ]
+                    .join(",")
+                }),
+            self.kernel_is_default.as_ref().map(|kernel_is_default| {
+                [
+                    "kernelIsDefault".to_string(),
+                    kernel_is_default
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            // Skipping buildSource in query parameter serialization
         ];
 
         write!(
@@ -11205,6 +11419,11 @@ impl std::str::FromStr for Template {
             pub build_count: Vec<i32>,
             pub envd_version: Vec<String>,
             pub build_status: Vec<models::TemplateBuildStatus>,
+            pub kernel_version: Vec<String>,
+            pub kernel_deps_version: Vec<String>,
+            pub kernel_image_digest: Vec<String>,
+            pub kernel_is_default: Vec<bool>,
+            pub build_source: Vec<models::TemplateBuildSourceInfo>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -11289,6 +11508,36 @@ impl std::str::FromStr for Template {
                         <models::TemplateBuildStatus as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    "kernelVersion" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in Template"
+                                .to_string(),
+                        );
+                    }
+                    "kernelDepsVersion" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in Template"
+                                .to_string(),
+                        );
+                    }
+                    "kernelImageDigest" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in Template"
+                                .to_string(),
+                        );
+                    }
+                    "kernelIsDefault" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in Template"
+                                .to_string(),
+                        );
+                    }
+                    "buildSource" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in Template"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing Template".to_string(),
@@ -11371,6 +11620,21 @@ impl std::str::FromStr for Template {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "buildStatus missing in Template".to_string())?,
+            kernel_version: std::result::Result::Err(
+                "Nullable types not supported in Template".to_string(),
+            )?,
+            kernel_deps_version: std::result::Result::Err(
+                "Nullable types not supported in Template".to_string(),
+            )?,
+            kernel_image_digest: std::result::Result::Err(
+                "Nullable types not supported in Template".to_string(),
+            )?,
+            kernel_is_default: std::result::Result::Err(
+                "Nullable types not supported in Template".to_string(),
+            )?,
+            build_source: std::result::Result::Err(
+                "Nullable types not supported in Template".to_string(),
+            )?,
         })
     }
 }
@@ -12431,6 +12695,227 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateBuil
     }
 }
 
+/// How a template build was produced, recorded when the build starts. Null for templates built before build sources were recorded.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct TemplateBuildSourceInfo {
+    /// `image` for a build from an OCI image, `template` for a build on top of another template, `dockerfile` for a build from a Dockerfile through BuildKit.
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "kind")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub kind: String,
+
+    /// Registry-qualified image reference the build resolved to. Present for `image` builds.
+    #[serde(rename = "imageRef")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
+
+    /// `sha256:` manifest digest of the image the build used. Present for `dockerfile` builds, and for `image` builds when the digest was known.
+    #[serde(rename = "imageDigest")]
+    #[validate(
+            regex(path = *RE_TEMPLATEBUILDSOURCEINFO_IMAGE_DIGEST),
+          custom(function = "check_xss_string"),
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+
+    /// Snapshot ID of the template this build was made on. Present for `template` builds.
+    #[serde(rename = "baseTemplateID")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_template_id: Option<String>,
+
+    /// `sha256:` digest of the Dockerfile content, as reported by the client. Present for `dockerfile` builds when the client sent it.
+    #[serde(rename = "dockerfileDigest")]
+    #[validate(
+            regex(path = *RE_TEMPLATEBUILDSOURCEINFO_DOCKERFILE_DIGEST),
+          custom(function = "check_xss_string"),
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dockerfile_digest: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_TEMPLATEBUILDSOURCEINFO_IMAGE_DIGEST: regex::Regex = regex::Regex::new("^sha256:[0-9a-f]{64}$").unwrap();
+}
+lazy_static::lazy_static! {
+    static ref RE_TEMPLATEBUILDSOURCEINFO_DOCKERFILE_DIGEST: regex::Regex = regex::Regex::new("^sha256:[0-9a-f]{64}$").unwrap();
+}
+
+impl TemplateBuildSourceInfo {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(kind: String) -> TemplateBuildSourceInfo {
+        TemplateBuildSourceInfo {
+            kind,
+            image_ref: None,
+            image_digest: None,
+            base_template_id: None,
+            dockerfile_digest: None,
+        }
+    }
+}
+
+/// Converts the TemplateBuildSourceInfo value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for TemplateBuildSourceInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("kind".to_string()),
+            Some(self.kind.to_string()),
+            self.image_ref
+                .as_ref()
+                .map(|image_ref| ["imageRef".to_string(), image_ref.to_string()].join(",")),
+            self.image_digest.as_ref().map(|image_digest| {
+                ["imageDigest".to_string(), image_digest.to_string()].join(",")
+            }),
+            self.base_template_id.as_ref().map(|base_template_id| {
+                ["baseTemplateID".to_string(), base_template_id.to_string()].join(",")
+            }),
+            self.dockerfile_digest.as_ref().map(|dockerfile_digest| {
+                [
+                    "dockerfileDigest".to_string(),
+                    dockerfile_digest.to_string(),
+                ]
+                .join(",")
+            }),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a TemplateBuildSourceInfo value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for TemplateBuildSourceInfo {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub kind: Vec<String>,
+            pub image_ref: Vec<String>,
+            pub image_digest: Vec<String>,
+            pub base_template_id: Vec<String>,
+            pub dockerfile_digest: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing TemplateBuildSourceInfo".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "kind" => intermediate_rep.kind.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "imageRef" => intermediate_rep.image_ref.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "imageDigest" => intermediate_rep.image_digest.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "baseTemplateID" => intermediate_rep.base_template_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "dockerfileDigest" => intermediate_rep.dockerfile_digest.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing TemplateBuildSourceInfo".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(TemplateBuildSourceInfo {
+            kind: intermediate_rep
+                .kind
+                .into_iter()
+                .next()
+                .ok_or_else(|| "kind missing in TemplateBuildSourceInfo".to_string())?,
+            image_ref: intermediate_rep.image_ref.into_iter().next(),
+            image_digest: intermediate_rep.image_digest.into_iter().next(),
+            base_template_id: intermediate_rep.base_template_id.into_iter().next(),
+            dockerfile_digest: intermediate_rep.dockerfile_digest.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<TemplateBuildSourceInfo> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<TemplateBuildSourceInfo>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<TemplateBuildSourceInfo>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for TemplateBuildSourceInfo - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<TemplateBuildSourceInfo> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <TemplateBuildSourceInfo as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into TemplateBuildSourceInfo - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct TemplateBuildStartV2 {
@@ -12846,6 +13331,19 @@ pub struct TemplateBuilderRequest {
     #[validate(range(min = 1u32, max = 86400u32))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
+
+    /// `sha256:` digest of the Dockerfile content, recorded with the template build source. Build arguments are not recorded.
+    #[serde(rename = "dockerfileDigest")]
+    #[validate(
+            regex(path = *RE_TEMPLATEBUILDERREQUEST_DOCKERFILE_DIGEST),
+          custom(function = "check_xss_string"),
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dockerfile_digest: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_TEMPLATEBUILDERREQUEST_DOCKERFILE_DIGEST: regex::Regex = regex::Regex::new("^sha256:[0-9a-f]{64}$").unwrap();
 }
 
 impl TemplateBuilderRequest {
@@ -12855,6 +13353,7 @@ impl TemplateBuilderRequest {
             start_cmd: None,
             ready_cmd: None,
             timeout: None,
+            dockerfile_digest: None,
         }
     }
 }
@@ -12874,6 +13373,13 @@ impl std::fmt::Display for TemplateBuilderRequest {
             self.timeout
                 .as_ref()
                 .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
+            self.dockerfile_digest.as_ref().map(|dockerfile_digest| {
+                [
+                    "dockerfileDigest".to_string(),
+                    dockerfile_digest.to_string(),
+                ]
+                .join(",")
+            }),
         ];
 
         write!(
@@ -12898,6 +13404,7 @@ impl std::str::FromStr for TemplateBuilderRequest {
             pub start_cmd: Vec<String>,
             pub ready_cmd: Vec<String>,
             pub timeout: Vec<u32>,
+            pub dockerfile_digest: Vec<String>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -12931,6 +13438,10 @@ impl std::str::FromStr for TemplateBuilderRequest {
                     "timeout" => intermediate_rep.timeout.push(
                         <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "dockerfileDigest" => intermediate_rep.dockerfile_digest.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing TemplateBuilderRequest".to_string(),
@@ -12948,6 +13459,7 @@ impl std::str::FromStr for TemplateBuilderRequest {
             start_cmd: intermediate_rep.start_cmd.into_iter().next(),
             ready_cmd: intermediate_rep.ready_cmd.into_iter().next(),
             timeout: intermediate_rep.timeout.into_iter().next(),
+            dockerfile_digest: intermediate_rep.dockerfile_digest.into_iter().next(),
         })
     }
 }

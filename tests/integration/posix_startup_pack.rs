@@ -44,6 +44,7 @@ async fn posix_startup_pack_publish_resolve_and_resume() -> Result<()> {
         let record = agentenv::sandbox::publish_captured(
             &manager,
             SnapshotPublishMetadata {
+                build_source: None,
                 id: SnapshotId::generate(),
                 alias: Some(SnapshotAlias::parse(&format!(
                     "posix-startup-pack-{}",

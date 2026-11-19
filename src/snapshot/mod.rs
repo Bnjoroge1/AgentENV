@@ -30,6 +30,6 @@ pub use types::{
     SnapshotAlias, SnapshotId, SnapshotPublicationInfo, SnapshotPublicationStatus,
     SnapshotPublishMetadata, SnapshotPublishSource, SnapshotRecord, SnapshotRuntimeVersions,
     SnapshotSource, SnapshotSourceKind, SnapshotVolume, StartupCommand, TemplateBuildErrorReason,
-    TemplateBuildInfo, TemplateBuildStatus, SNAPSHOT_ARTIFACT_LAYOUT,
+    TemplateBuildInfo, TemplateBuildSource, TemplateBuildStatus, SNAPSHOT_ARTIFACT_LAYOUT,
 };
 pub use types::{SandboxSnapshotManifest, FIRECRACKER_BACKEND};

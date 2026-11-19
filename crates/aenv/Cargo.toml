@@ -20,6 +20,7 @@ crossterm = "0.28"
 directories = "5"
 envd = { path = "../../thirdparty/envd" }
 futures = "0.3"
+sha2 = "0.10"
 flate2 = "1"
 indicatif = "0.17"
 libc = "0.2"

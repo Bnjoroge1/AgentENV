@@ -506,6 +506,7 @@ mod tests {
             public: None,
             spawn_count: None,
             kernel_version: None,
+            kernel_deps_version: None,
             kernel_image_digest: None,
             kernel_is_default: None,
             build_source: None,
@@ -521,6 +522,11 @@ mod tests {
             image_ref: None,
             status: "ready".to_string(),
             error: None,
+            kernel_version: None,
+            kernel_deps_version: None,
+            kernel_image_digest: None,
+            kernel_is_default: None,
+            build_source: None,
         }
     }
 

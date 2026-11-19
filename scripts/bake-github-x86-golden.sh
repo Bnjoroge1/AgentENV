@@ -1554,7 +1554,7 @@ assert_ublk() {
 verify_server_metadata() {
     local snapshots record build_source
     # The candidate is a sandbox-sourced snapshot, which `template ls` never lists.
-    # Snapshot listings carry the same kernel identity fields.
+    # Snapshot listings carry the same kernel identity and buildSource fields.
     snapshots="$("$AENV_CLI" snapshot ls --output json)" || fail 'could not read server snapshot metadata'
     record="$(jq -cer --arg alias "$CANDIDATE_ALIAS" '.[] | select((.names // []) | index($alias))' <<<"$snapshots")" \
         || fail 'candidate alias is not visible in server snapshot metadata'
@@ -1562,13 +1562,12 @@ verify_server_metadata() {
     SERVER_KERNEL_DIGEST="$(jq -r '.kernelImageDigest // empty' <<<"$record")"
     build_source="$(jq -c '.buildSource // {}' <<<"$record")"
     SERVER_ROOTFS_DIGEST="$(jq -r '.imageDigest // empty' <<<"$build_source")"
-    # The server records kernel identity only for template builds and for
-    # sandboxes cold-booted from the kernel image. A snapshot captured from a
-    # restored clone has none (its kernel lives in the memory snapshot), so an
-    # empty value is "not recorded", never a match. A recorded value must match.
+    # Records written before kernel identity was recorded carry no kernel value,
+    # and so does a record whose kernel could not be read. An empty value is "not
+    # recorded", never a match; a recorded value must match.
     if [[ -z "$SERVER_KERNEL_VERSION" && -z "$SERVER_KERNEL_DIGEST" ]]; then
         KERNEL_SERVER_VERIFIED=false
-        KERNEL_SERVER_CHECK='not recorded: the server stores no kernel identity for a snapshot captured from a restored clone; the kernel is verified in the guest (uname -r on the base and the restored clone) and by the host kernel file sha256'
+        KERNEL_SERVER_CHECK='not recorded: the server has no kernel identity for this snapshot (a record written before kernel identity was recorded, or one whose kernel could not be read); the kernel is verified in the guest (uname -r on the base and the restored clone) and by the host kernel file sha256'
     else
         [[ "$SERVER_KERNEL_VERSION" == "$EXPECTED_KERNEL" ]] || fail \
             "server metadata kernel mismatch: got $SERVER_KERNEL_VERSION, expected $EXPECTED_KERNEL"
@@ -1582,7 +1581,7 @@ verify_server_metadata() {
     if [[ -n "$SERVER_ROOTFS_DIGEST" && "$SERVER_ROOTFS_DIGEST" == "$ROOTFS_DIGEST" ]]; then
         ROOTFS_SERVER_CHECK='verified'
     else
-        ROOTFS_SERVER_CHECK='skipped: snapshot records do not expose buildSource (SnapshotInfo); base rootfs digest was enforced before the build'
+        ROOTFS_SERVER_CHECK='skipped: no buildSource is recorded for this snapshot (no template build in its lineage, or a record written before build sources were recorded); base rootfs digest was enforced before the build'
     fi
 }
 

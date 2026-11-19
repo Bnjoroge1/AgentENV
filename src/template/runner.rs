@@ -19,7 +19,7 @@ use crate::sandbox::{
 };
 use crate::snapshot::{
     CommandContext, RunnableSnapshot, SnapshotAlias, SnapshotId, SnapshotRuntimeVersions,
-    StartupCommand,
+    StartupCommand, TemplateBuildSource,
 };
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 use crate::virtualization::VirtualizationMode;
@@ -71,6 +71,8 @@ pub(crate) struct TemplateBuildContext {
     pub base: TemplateBuildBase,
     pub cpu_config_json: Option<String>,
     pub virtualization_mode: VirtualizationMode,
+    /// How this build was produced, persisted with the published template.
+    pub build_source: Option<TemplateBuildSource>,
 }
 
 impl TemplateBuildContext {
@@ -96,6 +98,10 @@ struct TemplateBuildInputs {
     image_configs: ImageConfigs,
     vmm_binary: PathBuf,
     tools_drive_version: String,
+    /// Kernel identity of the image the build boots on. A build from a base
+    /// snapshot inherits the base's, since the guest kernel is the base's.
+    kernel_deps_version: Option<String>,
+    kernel_image_digest: Option<String>,
 }
 
 pub(crate) struct TemplateBuildExecution {
@@ -188,6 +194,7 @@ impl TemplateBuildRunner {
         config = config.apply_launch_config(&launch_config);
 
         let tools_drive_version = global.resolved_tools_version().to_string();
+        let kernel = crate::sandbox::DefaultKernel::resolve(global);
         self.run_template_build(
             context,
             TemplateBuildInputs {
@@ -196,6 +203,8 @@ impl TemplateBuildRunner {
                 image_configs,
                 vmm_binary: global.resolved_firecracker_binary_path(),
                 tools_drive_version,
+                kernel_deps_version: kernel.deps_version,
+                kernel_image_digest: kernel.image_digest,
             },
             move || FirecrackerSandbox::new_with_id(config, sandbox_id),
         )
@@ -224,6 +233,9 @@ impl TemplateBuildRunner {
             .runtime_versions
             .tools_drive_version
             .clone();
+        let base_kernel = &base_snapshot.committed().runtime_versions;
+        let kernel_deps_version = base_kernel.kernel_deps_version.clone();
+        let kernel_image_digest = base_kernel.kernel_image_digest.clone();
         self.run_template_build(
             context,
             TemplateBuildInputs {
@@ -232,6 +244,8 @@ impl TemplateBuildRunner {
                 image_configs,
                 vmm_binary: global.resolved_firecracker_binary_path(),
                 tools_drive_version,
+                kernel_deps_version,
+                kernel_image_digest,
             },
             move || FirecrackerSandbox::from_snapshot(&base_snapshot, &launch_config),
         )
@@ -253,6 +267,8 @@ impl TemplateBuildRunner {
             image_configs,
             vmm_binary,
             tools_drive_version,
+            kernel_deps_version,
+            kernel_image_digest,
         } = inputs;
         let worker_span = tracing::debug_span!("template_build_sandbox", sandbox_id = %sandbox_id);
         let logger = context.logger.clone();
@@ -291,7 +307,8 @@ impl TemplateBuildRunner {
                             vmm_binary,
                             tools_drive_version,
                         )
-                        .await?;
+                        .await?
+                        .with_kernel_identity(kernel_deps_version, kernel_image_digest);
 
                         info!("capturing template snapshot");
                         let (manifest, capture_artifacts) =

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{TemplateBuildError, TemplateBuildResult};
-use crate::snapshot::{CommandContext, SnapshotAlias};
+use crate::snapshot::{CommandContext, SnapshotAlias, TemplateBuildSource};
 use crate::types::{ImageConfigs, SandboxResources};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +110,8 @@ pub struct TemplateBuildSpec {
     ready_cmd: Option<String>,
     startup_shell: Option<String>,
     base_context: Option<CommandContext>,
+    /// How this build was produced. The published template keeps it.
+    build_source: Option<TemplateBuildSource>,
     pub(crate) logger: super::logs::BuildLogger,
 }
 
@@ -299,6 +301,16 @@ impl TemplateBuildSpec {
 
     pub(crate) fn base_context_ref(&self) -> Option<&CommandContext> {
         self.base_context.as_ref()
+    }
+
+    /// Records how this build was produced; the published template keeps it.
+    pub(crate) fn with_build_source(mut self, source: TemplateBuildSource) -> Self {
+        self.build_source = Some(source);
+        self
+    }
+
+    pub(crate) fn build_source_ref(&self) -> Option<&TemplateBuildSource> {
+        self.build_source.as_ref()
     }
 
     pub(crate) fn overrides_startup(&self) -> bool {

@@ -504,7 +504,11 @@ impl ApiImpl {
                         .resources(record.resources.cpu_count, record.resources.memory_mib)
                         .with_startup_shell("/bin/sh")
                         .with_resolved_overlaybd_image(resolved.overlaybd_config_path, configs)
-                        .with_base_context(context);
+                        .with_base_context(context)
+                        .with_build_source(crate::snapshot::TemplateBuildSource::Dockerfile {
+                            image_digest: Some(digest.clone()),
+                            dockerfile_digest: body.dockerfile_digest.clone(),
+                        });
                     if let Some(start) = start {
                         spec = spec.start_cmd(start);
                     }

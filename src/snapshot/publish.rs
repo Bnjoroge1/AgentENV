@@ -59,6 +59,7 @@ where
         virtualization_mode: metadata.virtualization_mode,
         image_configs: metadata.image_configs.clone(),
         custom_extension_params: metadata.custom_extension_params.clone(),
+        build_source: metadata.build_source.clone(),
         rootfs_layers,
         attached_drives,
         volume_snapshots: metadata.volume_snapshots.clone(),

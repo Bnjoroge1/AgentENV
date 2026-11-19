@@ -172,6 +172,7 @@ impl TemplateBuilder {
                 SnapshotPublishMetadata {
                     id: context.build_snapshot_id.clone(),
                     alias: context.alias.clone(),
+                    build_source: context.build_source.clone(),
                     source: SnapshotPublishSource::Template,
                     context: build_execution.build_context,
                     startup: build_execution.startup,
@@ -278,6 +279,7 @@ impl TemplateBuilder {
             base,
             cpu_config_json: self.current_cpu_config(),
             virtualization_mode: ConfigManager::global_config().virtualization_mode,
+            build_source: spec.build_source_ref().cloned(),
         })
     }
 
@@ -352,6 +354,7 @@ impl TemplateBuilder {
             },
             cpu_config_json: self.current_cpu_config(),
             virtualization_mode: base_mode,
+            build_source: spec.build_source_ref().cloned(),
         })
     }
 
