@@ -11,9 +11,10 @@
   },
   "host": {
     "validated": [
-      "7.0.0-38-generic"
+      "7.0.0-38-generic",
+      "7.0.0-42-generic"
     ],
-    "notes": "Exact uname -r values accepted on an AgentENV/Firecracker host. Changing this list or the host kernel triggers the kernel-rebuild workflow, which reruns the guest smoke test, lifecycle, and golden bake."
+    "notes": "Exact uname -r values accepted on an AgentENV/Firecracker host. Enforced by kernel-rebuild.yml and by scripts/bake-github-x86-golden.sh: a golden bake now refuses a host kernel that is not listed here unless it is explicitly acknowledged as unchecked. Adding a kernel requires the validation the kernel-rebuild workflow runs (guest smoke test, lifecycle, golden bake); see the validation evidence recorded on issue #85 for 7.0.0-42-generic."
   },
   "rebuild": {
     "trigger": "workflow_dispatch only; a merge never starts the self-hosted bake",

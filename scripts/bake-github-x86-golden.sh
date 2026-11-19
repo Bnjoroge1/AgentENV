@@ -246,6 +246,41 @@ log() { printf '[github-x86-golden] %s\n' "$*"; }
 require_cmd() { command -v "$1" >/dev/null 2>&1 || fail "required command not found: $1"; }
 sha256_file() { sha256sum "$1" | awk '{print $1}'; }
 
+# The guest kernel runs on the host's KVM, so a host kernel change can alter
+# guest behaviour (KVM, ublk, io_uring, nested virt) without touching anything
+# in this repo. `.github/kernel-baselines.json` records the host kernels that
+# have actually been validated. `kernel-rebuild.yml` has always enforced it;
+# this path did not, which meant a routine golden refresh could ship a golden
+# baked on an unvalidated host (see issue #85).
+#
+# Deliberately reuses the existing `--i-know-this-publishes-an-unchecked-golden`
+# acknowledgement instead of adding a second escape hatch: waivers here are
+# CLI-only so an environment variable cannot silently weaken the gate.
+verify_host_kernel_validated() {
+    local host baseline validated
+    host="$(uname -r)"
+    baseline="${AENV_GITHUB_X86_KERNEL_BASELINES:-$SCRIPT_DIR/../.github/kernel-baselines.json}"
+    [[ -f "$baseline" ]] || fail "host kernel baseline not found: $baseline"
+    validated="$(python3 - "$baseline" <<'PY'
+import json, sys
+baseline = json.load(open(sys.argv[1], encoding="utf-8"))
+print("\n".join(baseline["host"]["validated"]))
+PY
+)" || fail "could not read host.validated from $baseline"
+    while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        if [[ "$candidate" == "$host" ]]; then
+            log "host kernel $host is validated"
+            return 0
+        fi
+    done <<< "$validated"
+    if (( I_KNOW_UNCHECKED )); then
+        log "WARNING: host kernel $host is NOT in host.validated; baking an unchecked golden because --i-know-this-publishes-an-unchecked-golden was given"
+        return 0
+    fi
+    fail "host kernel '$host' is not in host.validated in $baseline (validated: $(echo "$validated" | tr '\n' ' ')); dispatch kernel-rebuild.yml to validate it (guest smoke test, lifecycle, golden bake) and add it to the list, or pass --i-know-this-publishes-an-unchecked-golden to bake anyway"
+}
+
 shell_quote() {
     local value="$1"
     value=${value//\'/\'\\\'\'}
@@ -1625,6 +1660,7 @@ main() {
     trap cleanup EXIT
     parse_args "$@"
     validate_preflight_options
+    verify_host_kernel_validated
     require_cmd python3; require_cmd jq; require_cmd sha256sum; require_cmd awk; require_cmd sleep; require_cmd tar
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agentenv-github-x86.XXXXXX")"
     acquire_lock; prepare_credentials; read_official_pin; verify_rootfs_manifest; verify_host_and_r2; new_alias
