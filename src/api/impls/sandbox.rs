@@ -2762,7 +2762,7 @@ impl Sandboxes<()> for ApiImpl {
         );
 
         Ok(
-            SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedSuccessfully(
+            SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotRecordCreated(
                 models::SnapshotInfo::from(pending),
             ),
         )

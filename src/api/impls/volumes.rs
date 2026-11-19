@@ -353,7 +353,7 @@ impl Volumes<()> for ApiImpl {
                 let model = compaction.into();
                 if conflict {
                     Ok(
-                        VolumesVolumeIdCompactPostResponse::Status412_AliasMovedDuringCompaction(
+                        VolumesVolumeIdCompactPostResponse::Status412_TheAliasMovedBetweenChainResolutionAndTheCompare(
                             model,
                         ),
                     )

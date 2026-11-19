@@ -40,17 +40,6 @@ pub enum StorageHealthGetResponse {
 pub trait Storage<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::ErrorHandler<E> {
     type Claims;
 
-    /// Storage health.
-    ///
-    /// StorageHealthGet - GET /storage/health
-    async fn storage_health_get(
-        &self,
-
-        method: &Method,
-        host: &Host,
-        cookies: &CookieJar,
-        claims: &Self::Claims,
-    ) -> Result<StorageHealthGetResponse, E>;
     /// Run storage garbage collection.
     ///
     /// StorageGcPost - POST /storage/gc
@@ -63,4 +52,16 @@ pub trait Storage<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::Error
         claims: &Self::Claims,
         body: &models::StorageGcRequest,
     ) -> Result<StorageGcPostResponse, E>;
+
+    /// Storage health.
+    ///
+    /// StorageHealthGet - GET /storage/health
+    async fn storage_health_get(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+    ) -> Result<StorageHealthGetResponse, E>;
 }

@@ -1947,13 +1947,17 @@ components:
         state:
           type: string
           enum: [promoted, conflict, pending]
+          description: Promotion state (`promoted`, `conflict`, or `pending`).
         alias:
           type: string
+          description: Alias the promotion targets.
         volumeId:
           type: string
+          description: Volume the alias names.
         currentTarget:
           type: string
           nullable: true
+          description: Current alias target reported with a conflict.
 
     StorageHealth:
       type: object
@@ -1983,7 +1987,7 @@ components:
           description: Whether an S3-compatible fallback store is configured.
         breakerOpenUntil:
           type: integer
-          format: int64
+          format: uint64
           nullable: true
           description: >
             Unix milliseconds until which the read breaker bypasses the

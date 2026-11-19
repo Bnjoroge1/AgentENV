@@ -53,10 +53,10 @@ pub enum VolumesVolumeIdCompactPostResponse {
     Status401_AuthenticationError(models::Error),
     /// Not found
     Status404_NotFound(models::Error),
-    /// Alias moved during compaction; retry
-    Status412_AliasMovedDuringCompaction(models::VolumeCompaction),
     /// Conflict
     Status409_Conflict(models::Error),
+    /// The alias moved between chain resolution and the compare-and-swap; the response reports the winning target. Retry later.
+    Status412_TheAliasMovedBetweenChainResolutionAndTheCompare(models::VolumeCompaction),
     /// Server error
     Status500_ServerError(models::Error),
 }
@@ -95,9 +95,9 @@ pub enum VolumesVolumeIdGetResponse {
 #[must_use]
 #[allow(clippy::large_enum_variant)]
 pub enum VolumesVolumeIdPromotePostResponse {
-    /// Alias promoted
+    /// Alias promoted.
     Status200_AliasPromoted(models::VolumePromoteResponse),
-    /// Promotion recorded for deferred publication
+    /// Promotion recorded for deferred publication.
     Status202_PromotionRecordedForDeferredPublication(models::VolumePromoteResponse),
     /// Bad request
     Status400_BadRequest(models::Error),
@@ -105,7 +105,7 @@ pub enum VolumesVolumeIdPromotePostResponse {
     Status401_AuthenticationError(models::Error),
     /// Not found
     Status404_NotFound(models::Error),
-    /// Alias target conflict
+    /// Alias target conflict.
     Status409_AliasTargetConflict(models::VolumePromoteResponse),
     /// Server error
     Status500_ServerError(models::Error),
@@ -143,9 +143,6 @@ pub trait Volumes<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::Error
         body: &models::NewVolume,
     ) -> Result<VolumesPostResponse, E>;
 
-    /// Delete team volume.
-    ///
-    /// VolumesVolumeIdDelete - DELETE /volumes/{volumeID}
     /// Compact a volume alias.
     ///
     /// VolumesVolumeIdCompactPost - POST /volumes/{volumeID}/compact
@@ -159,6 +156,10 @@ pub trait Volumes<E: std::fmt::Debug + Send + Sync + 'static = ()>: super::Error
         path_params: &models::VolumesVolumeIdCompactPostPathParams,
         body: &models::VolumeCompactRequest,
     ) -> Result<VolumesVolumeIdCompactPostResponse, E>;
+
+    /// Delete team volume.
+    ///
+    /// VolumesVolumeIdDelete - DELETE /volumes/{volumeID}
     async fn volumes_volume_id_delete(
         &self,
 

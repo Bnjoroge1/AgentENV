@@ -177,6 +177,14 @@ fn run_server(project_root: &std::path::Path) -> Result<()> {
     prepend_allow_attrs(&server_dir.join("src/lib.rs"))?;
     fix_registry_auth_discriminators(&server_dir.join("src/models.rs"))?;
 
+    // rustfmt is not always at its own fixed point on the first pass over
+    // freshly generated code: expressions that land exactly at `max_width`
+    // can format differently depending on whether the input already has
+    // the expression split across lines. Run it twice so the committed
+    // output always matches what a second `cargo fmt` run (e.g. in CI)
+    // would produce, keeping `make check-codegen-server` from flaking on
+    // an unrelated formatting non-convergence.
+    util::cmd("cargo", &["fmt", "-p", "agentenv_http_server"])?;
     util::cmd("cargo", &["fmt", "-p", "agentenv_http_server"])?;
     util::info("AENV server generated.");
     Ok(())

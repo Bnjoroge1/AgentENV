@@ -290,8 +290,8 @@ pub enum SandboxesSandboxIdResumePostResponse {
 #[must_use]
 #[allow(clippy::large_enum_variant)]
 pub enum SandboxesSandboxIdSnapshotsPostResponse {
-    /// Snapshot created successfully
-    Status201_SnapshotCreatedSuccessfully(models::SnapshotInfo),
+    /// Snapshot record created; publication runs in the background (status `publishing`). Poll GET /snapshots/{snapshotID} until `ready` or `failed`.
+    Status201_SnapshotRecordCreated(models::SnapshotInfo),
     /// Bad request
     Status400_BadRequest(models::Error),
     /// Authentication error

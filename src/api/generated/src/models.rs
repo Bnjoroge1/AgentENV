@@ -148,6 +148,16 @@ pub struct SandboxesSandboxIdDeletePathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdDeleteQueryParams {
+    /// Whether exclusive volume uppers are committed or discarded.
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "volumes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdForkPostPathParams {
     pub sandbox_id: String,
 }
@@ -490,6 +500,12 @@ pub struct VolumesVolumeIdDeletePathParams {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct VolumesVolumeIdGetPathParams {
+    pub volume_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumesVolumeIdPromotePostPathParams {
     pub volume_id: String,
 }
 
@@ -5335,7 +5351,7 @@ impl NewVolume {
             mode: None,
             from_volume: None,
             image: None,
-            gc_when_unaliased: None,
+            gc_when_unaliased: Some(false),
         }
     }
 }
@@ -10401,6 +10417,619 @@ impl std::str::FromStr for SnapshotStatus {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct StorageGcReport {
+    /// Managed-layer objects still referenced by live records or aliases.
+    #[serde(rename = "markedLayers")]
+    pub marked_layers: u64,
+
+    /// Managed-layer objects found unreferenced during this pass.
+    #[serde(rename = "unreferencedLayers")]
+    pub unreferenced_layers: u64,
+
+    /// Managed-layer objects deleted this pass; with `dryRun`, the count that would have been deleted.
+    #[serde(rename = "deletedLayers")]
+    pub deleted_layers: u64,
+
+    /// Volume records deleted this pass; with `dryRun`, the count that would have been deleted.
+    #[serde(rename = "deletedVolumes")]
+    pub deleted_volumes: u64,
+
+    /// Bytes of managed-layer objects freed this pass.
+    #[serde(rename = "bytesFreed")]
+    pub bytes_freed: u64,
+
+    /// Whether this run held the store-wide garbage-collection lease. `false` means another runner's lease is live and nothing was marked or deleted.
+    #[serde(rename = "leaseHeld")]
+    pub lease_held: bool,
+}
+
+impl StorageGcReport {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        marked_layers: u64,
+        unreferenced_layers: u64,
+        deleted_layers: u64,
+        deleted_volumes: u64,
+        bytes_freed: u64,
+        lease_held: bool,
+    ) -> StorageGcReport {
+        StorageGcReport {
+            marked_layers,
+            unreferenced_layers,
+            deleted_layers,
+            deleted_volumes,
+            bytes_freed,
+            lease_held,
+        }
+    }
+}
+
+/// Converts the StorageGcReport value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for StorageGcReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("markedLayers".to_string()),
+            Some(self.marked_layers.to_string()),
+            Some("unreferencedLayers".to_string()),
+            Some(self.unreferenced_layers.to_string()),
+            Some("deletedLayers".to_string()),
+            Some(self.deleted_layers.to_string()),
+            Some("deletedVolumes".to_string()),
+            Some(self.deleted_volumes.to_string()),
+            Some("bytesFreed".to_string()),
+            Some(self.bytes_freed.to_string()),
+            Some("leaseHeld".to_string()),
+            Some(self.lease_held.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a StorageGcReport value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for StorageGcReport {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub marked_layers: Vec<u64>,
+            pub unreferenced_layers: Vec<u64>,
+            pub deleted_layers: Vec<u64>,
+            pub deleted_volumes: Vec<u64>,
+            pub bytes_freed: Vec<u64>,
+            pub lease_held: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing StorageGcReport".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "markedLayers" => intermediate_rep.marked_layers.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "unreferencedLayers" => intermediate_rep.unreferenced_layers.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "deletedLayers" => intermediate_rep.deleted_layers.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "deletedVolumes" => intermediate_rep.deleted_volumes.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "bytesFreed" => intermediate_rep.bytes_freed.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "leaseHeld" => intermediate_rep.lease_held.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing StorageGcReport".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(StorageGcReport {
+            marked_layers: intermediate_rep
+                .marked_layers
+                .into_iter()
+                .next()
+                .ok_or_else(|| "markedLayers missing in StorageGcReport".to_string())?,
+            unreferenced_layers: intermediate_rep
+                .unreferenced_layers
+                .into_iter()
+                .next()
+                .ok_or_else(|| "unreferencedLayers missing in StorageGcReport".to_string())?,
+            deleted_layers: intermediate_rep
+                .deleted_layers
+                .into_iter()
+                .next()
+                .ok_or_else(|| "deletedLayers missing in StorageGcReport".to_string())?,
+            deleted_volumes: intermediate_rep
+                .deleted_volumes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "deletedVolumes missing in StorageGcReport".to_string())?,
+            bytes_freed: intermediate_rep
+                .bytes_freed
+                .into_iter()
+                .next()
+                .ok_or_else(|| "bytesFreed missing in StorageGcReport".to_string())?,
+            lease_held: intermediate_rep
+                .lease_held
+                .into_iter()
+                .next()
+                .ok_or_else(|| "leaseHeld missing in StorageGcReport".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<StorageGcReport> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<StorageGcReport>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<StorageGcReport>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for StorageGcReport - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<StorageGcReport> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <StorageGcReport as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into StorageGcReport - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct StorageGcRequest {
+    /// Seconds an object must have remained unreferenced before it may be deleted.
+    #[serde(rename = "graceSecs")]
+    pub grace_secs: u64,
+
+    /// Report what garbage collection would delete without deleting anything.
+    #[serde(rename = "dryRun")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+impl StorageGcRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(grace_secs: u64) -> StorageGcRequest {
+        StorageGcRequest {
+            grace_secs,
+            dry_run: Some(false),
+        }
+    }
+}
+
+/// Converts the StorageGcRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for StorageGcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("graceSecs".to_string()),
+            Some(self.grace_secs.to_string()),
+            self.dry_run
+                .as_ref()
+                .map(|dry_run| ["dryRun".to_string(), dry_run.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a StorageGcRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for StorageGcRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub grace_secs: Vec<u64>,
+            pub dry_run: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing StorageGcRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "graceSecs" => intermediate_rep.grace_secs.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "dryRun" => intermediate_rep.dry_run.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing StorageGcRequest".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(StorageGcRequest {
+            grace_secs: intermediate_rep
+                .grace_secs
+                .into_iter()
+                .next()
+                .ok_or_else(|| "graceSecs missing in StorageGcRequest".to_string())?,
+            dry_run: intermediate_rep.dry_run.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<StorageGcRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<StorageGcRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<StorageGcRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for StorageGcRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<StorageGcRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <StorageGcRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into StorageGcRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Point-in-time health of the repository object storage. Reported for the node-local primary store, the configured S3-compatible fallback, and the pending publication queue.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct StorageHealth {
+    /// Availability of the primary object store. `up` when the last primary operation succeeded, `degraded` when primary reads still succeed but a recent conditional write failed with an availability error, and `down` while the read breaker bypasses the primary. `null` when the backend has no remote object store.
+    /// Note: inline enums are not fully supported by openapi-generator
+    #[serde(rename = "primary")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary: Option<Nullable<String>>,
+
+    /// Whether an S3-compatible fallback store is configured.
+    #[serde(rename = "fallbackConfigured")]
+    pub fallback_configured: bool,
+
+    /// Unix milliseconds until which the read breaker bypasses the primary. `null` when the breaker is closed or half-open.
+    #[serde(rename = "breakerOpenUntil")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breaker_open_until: Option<Nullable<u64>>,
+
+    /// Most recent primary failure or conditional-write degradation.
+    #[serde(rename = "lastError")]
+    #[serde(deserialize_with = "deserialize_optional_nullable")]
+    #[serde(default = "default_optional_nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<Nullable<String>>,
+
+    /// Number of volume publications waiting to be flushed to the shared store.
+    #[serde(rename = "pendingPublishes")]
+    #[validate(range(min = 0u64))]
+    pub pending_publishes: u64,
+}
+
+impl StorageHealth {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(fallback_configured: bool, pending_publishes: u64) -> StorageHealth {
+        StorageHealth {
+            primary: None,
+            fallback_configured,
+            breaker_open_until: None,
+            last_error: None,
+            pending_publishes,
+        }
+    }
+}
+
+/// Converts the StorageHealth value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for StorageHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            self.primary.as_ref().map(|primary| {
+                [
+                    "primary".to_string(),
+                    primary
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            Some("fallbackConfigured".to_string()),
+            Some(self.fallback_configured.to_string()),
+            self.breaker_open_until.as_ref().map(|breaker_open_until| {
+                [
+                    "breakerOpenUntil".to_string(),
+                    breaker_open_until
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            self.last_error.as_ref().map(|last_error| {
+                [
+                    "lastError".to_string(),
+                    last_error
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+            Some("pendingPublishes".to_string()),
+            Some(self.pending_publishes.to_string()),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a StorageHealth value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for StorageHealth {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub primary: Vec<String>,
+            pub fallback_configured: Vec<bool>,
+            pub breaker_open_until: Vec<u64>,
+            pub last_error: Vec<String>,
+            pub pending_publishes: Vec<u64>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing StorageHealth".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    "primary" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in StorageHealth"
+                            .to_string(),
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "fallbackConfigured" => intermediate_rep.fallback_configured.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    "breakerOpenUntil" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in StorageHealth"
+                            .to_string(),
+                    ),
+                    "lastError" => return std::result::Result::Err(
+                        "Parsing a nullable type in this style is not supported in StorageHealth"
+                            .to_string(),
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "pendingPublishes" => intermediate_rep.pending_publishes.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing StorageHealth".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(StorageHealth {
+            primary: std::result::Result::Err(
+                "Nullable types not supported in StorageHealth".to_string(),
+            )?,
+            fallback_configured: intermediate_rep
+                .fallback_configured
+                .into_iter()
+                .next()
+                .ok_or_else(|| "fallbackConfigured missing in StorageHealth".to_string())?,
+            breaker_open_until: std::result::Result::Err(
+                "Nullable types not supported in StorageHealth".to_string(),
+            )?,
+            last_error: std::result::Result::Err(
+                "Nullable types not supported in StorageHealth".to_string(),
+            )?,
+            pending_publishes: intermediate_rep
+                .pending_publishes
+                .into_iter()
+                .next()
+                .ok_or_else(|| "pendingPublishes missing in StorageHealth".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<StorageHealth> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<StorageHealth>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<StorageHealth>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for StorageHealth - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<StorageHealth> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <StorageHealth as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into StorageHealth - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct Template {
     /// Identifier of the template
     #[serde(rename = "templateID")]
@@ -13069,6 +13698,7 @@ pub struct Volume {
     pub status: String,
 
     /// Whether the volume chain is durable in the shared store.
+    /// Note: inline enums are not fully supported by openapi-generator
     #[serde(rename = "publishState")]
     #[validate(custom(function = "check_xss_string"))]
     pub publish_state: String,
@@ -13106,67 +13736,6 @@ impl Volume {
             publish_state,
             parent_volume_id: None,
             layer_count,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct VolumeCompactRequest {
-    /// Name of the volume alias (head) whose target layer chain to compact.
-    #[serde(rename = "alias")]
-    #[validate(custom(function = "check_xss_string"))]
-    pub alias: String,
-}
-
-impl VolumeCompactRequest {
-    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
-    pub fn new(alias: String) -> VolumeCompactRequest {
-        VolumeCompactRequest { alias }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct VolumeCompaction {
-    /// Outcome of the compaction attempt (`swapped`, `conflict`, or `noop`).
-    #[serde(rename = "state")]
-    #[validate(custom(function = "check_xss_string"))]
-    pub state: String,
-
-    /// Number of backing layers on the alias target before compaction.
-    #[serde(rename = "depthBefore")]
-    pub depth_before: u64,
-
-    /// Total declared size of the target's layers before compaction.
-    #[serde(rename = "bytesBefore")]
-    pub bytes_before: u64,
-
-    /// Size of the merged layer after compaction (`0` unless the state is `swapped`).
-    #[serde(rename = "bytesAfter")]
-    pub bytes_after: u64,
-
-    /// Volume backing the alias after the attempt: the new volume ID on `swapped`, the winning target on `conflict`, or the unchanged target on `noop`.
-    #[serde(rename = "target")]
-    #[validate(custom(function = "check_xss_string"))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-}
-
-impl VolumeCompaction {
-    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
-    pub fn new(
-        state: String,
-        depth_before: u64,
-        bytes_before: u64,
-        bytes_after: u64,
-    ) -> VolumeCompaction {
-        VolumeCompaction {
-            state,
-            depth_before,
-            bytes_before,
-            bytes_after,
-            target: None,
         }
     }
 }
@@ -13274,10 +13843,12 @@ impl std::str::FromStr for Volume {
                     "publishState" => intermediate_rep.publish_state.push(
                         <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
-                    #[allow(clippy::redundant_clone)]
-                    "parentVolumeId" => intermediate_rep.parent_volume_id.push(
-                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
+                    "parentVolumeId" => {
+                        return std::result::Result::Err(
+                            "Parsing a nullable type in this style is not supported in Volume"
+                                .to_string(),
+                        );
+                    }
                     #[allow(clippy::redundant_clone)]
                     "layerCount" => intermediate_rep.layer_count.push(
                         <u32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
@@ -13382,16 +13953,365 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<Volume> {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct VolumePromoteRequest {
-    /// Alias to move onto the volume.
+pub struct VolumeCompactRequest {
+    /// Name of the volume alias (head) whose target layer chain to compact.
     #[serde(rename = "alias")]
     #[validate(custom(function = "check_xss_string"))]
-    #[validate(length(min = 1))]
+    pub alias: String,
+}
+
+impl VolumeCompactRequest {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(alias: String) -> VolumeCompactRequest {
+        VolumeCompactRequest { alias }
+    }
+}
+
+/// Converts the VolumeCompactRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for VolumeCompactRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> =
+            vec![Some("alias".to_string()), Some(self.alias.to_string())];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a VolumeCompactRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for VolumeCompactRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub alias: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing VolumeCompactRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "alias" => intermediate_rep.alias.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing VolumeCompactRequest".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(VolumeCompactRequest {
+            alias: intermediate_rep
+                .alias
+                .into_iter()
+                .next()
+                .ok_or_else(|| "alias missing in VolumeCompactRequest".to_string())?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<VolumeCompactRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<VolumeCompactRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<VolumeCompactRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for VolumeCompactRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<VolumeCompactRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <VolumeCompactRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into VolumeCompactRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumeCompaction {
+    /// Outcome of the compaction attempt (`swapped`, `conflict`, or `noop`).
+    #[serde(rename = "state")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub state: String,
+
+    /// Number of backing layers on the alias target before compaction.
+    #[serde(rename = "depthBefore")]
+    pub depth_before: u64,
+
+    /// Total declared size of the target's layers before compaction.
+    #[serde(rename = "bytesBefore")]
+    pub bytes_before: u64,
+
+    /// Size of the merged layer after compaction (`0` unless the state is `swapped`).
+    #[serde(rename = "bytesAfter")]
+    pub bytes_after: u64,
+
+    /// Volume backing the alias after the attempt: the new volume ID on `swapped`, the winning target on `conflict`, or the unchanged target on `noop`.
+    #[serde(rename = "target")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl VolumeCompaction {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        state: String,
+        depth_before: u64,
+        bytes_before: u64,
+        bytes_after: u64,
+    ) -> VolumeCompaction {
+        VolumeCompaction {
+            state,
+            depth_before,
+            bytes_before,
+            bytes_after,
+            target: None,
+        }
+    }
+}
+
+/// Converts the VolumeCompaction value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for VolumeCompaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("state".to_string()),
+            Some(self.state.to_string()),
+            Some("depthBefore".to_string()),
+            Some(self.depth_before.to_string()),
+            Some("bytesBefore".to_string()),
+            Some(self.bytes_before.to_string()),
+            Some("bytesAfter".to_string()),
+            Some(self.bytes_after.to_string()),
+            self.target
+                .as_ref()
+                .map(|target| ["target".to_string(), target.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a VolumeCompaction value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for VolumeCompaction {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub state: Vec<String>,
+            pub depth_before: Vec<u64>,
+            pub bytes_before: Vec<u64>,
+            pub bytes_after: Vec<u64>,
+            pub target: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing VolumeCompaction".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "state" => intermediate_rep.state.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "depthBefore" => intermediate_rep.depth_before.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "bytesBefore" => intermediate_rep.bytes_before.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "bytesAfter" => intermediate_rep.bytes_after.push(
+                        <u64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "target" => intermediate_rep.target.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing VolumeCompaction".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(VolumeCompaction {
+            state: intermediate_rep
+                .state
+                .into_iter()
+                .next()
+                .ok_or_else(|| "state missing in VolumeCompaction".to_string())?,
+            depth_before: intermediate_rep
+                .depth_before
+                .into_iter()
+                .next()
+                .ok_or_else(|| "depthBefore missing in VolumeCompaction".to_string())?,
+            bytes_before: intermediate_rep
+                .bytes_before
+                .into_iter()
+                .next()
+                .ok_or_else(|| "bytesBefore missing in VolumeCompaction".to_string())?,
+            bytes_after: intermediate_rep
+                .bytes_after
+                .into_iter()
+                .next()
+                .ok_or_else(|| "bytesAfter missing in VolumeCompaction".to_string())?,
+            target: intermediate_rep.target.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<VolumeCompaction> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<VolumeCompaction>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<VolumeCompaction>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for VolumeCompaction - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<VolumeCompaction> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <VolumeCompaction as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into VolumeCompaction - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct VolumePromoteRequest {
+    #[serde(rename = "alias")]
+    #[validate(
+            regex(path = *RE_VOLUMEPROMOTEREQUEST_ALIAS),
+          custom(function = "check_xss_string"),
+    )]
     pub alias: String,
 
     /// Current alias target, or null to require the alias absent.
     #[serde(rename = "expectedTarget")]
     pub expected_target: Nullable<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref RE_VOLUMEPROMOTEREQUEST_ALIAS: regex::Regex = regex::Regex::new("^[a-zA-Z0-9_-]+$").unwrap();
 }
 
 impl VolumePromoteRequest {
@@ -13404,21 +14324,149 @@ impl VolumePromoteRequest {
     }
 }
 
+/// Converts the VolumePromoteRequest value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for VolumePromoteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("alias".to_string()),
+            Some(self.alias.to_string()),
+            Some("expectedTarget".to_string()),
+            Some(
+                self.expected_target
+                    .as_ref()
+                    .map_or("null".to_string(), |x| x.to_string()),
+            ),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a VolumePromoteRequest value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for VolumePromoteRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub alias: Vec<String>,
+            pub expected_target: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing VolumePromoteRequest".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "alias" => intermediate_rep.alias.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    "expectedTarget" => return std::result::Result::Err("Parsing a nullable type in this style is not supported in VolumePromoteRequest".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing VolumePromoteRequest".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(VolumePromoteRequest {
+            alias: intermediate_rep
+                .alias
+                .into_iter()
+                .next()
+                .ok_or_else(|| "alias missing in VolumePromoteRequest".to_string())?,
+            expected_target: std::result::Result::Err(
+                "Nullable types not supported in VolumePromoteRequest".to_string(),
+            )?,
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<VolumePromoteRequest> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<VolumePromoteRequest>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<VolumePromoteRequest>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for VolumePromoteRequest - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<VolumePromoteRequest> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <VolumePromoteRequest as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into VolumePromoteRequest - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct VolumePromoteResponse {
     /// Promotion state (`promoted`, `conflict`, or `pending`).
+    /// Note: inline enums are not fully supported by openapi-generator
     #[serde(rename = "state")]
     #[validate(custom(function = "check_xss_string"))]
     pub state: String,
 
     /// Alias the promotion targets.
     #[serde(rename = "alias")]
+    #[validate(custom(function = "check_xss_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
 
     /// Volume the alias names.
     #[serde(rename = "volumeId")]
+    #[validate(custom(function = "check_xss_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_id: Option<String>,
 
@@ -13442,137 +14490,144 @@ impl VolumePromoteResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct VolumesVolumeIdPromotePostPathParams {
-    pub volume_id: String,
+/// Converts the VolumePromoteResponse value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for VolumePromoteResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("state".to_string()),
+            Some(self.state.to_string()),
+            self.alias
+                .as_ref()
+                .map(|alias| ["alias".to_string(), alias.to_string()].join(",")),
+            self.volume_id
+                .as_ref()
+                .map(|volume_id| ["volumeId".to_string(), volume_id.to_string()].join(",")),
+            self.current_target.as_ref().map(|current_target| {
+                [
+                    "currentTarget".to_string(),
+                    current_target
+                        .as_ref()
+                        .map_or("null".to_string(), |x| x.to_string()),
+                ]
+                .join(",")
+            }),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct SandboxesSandboxIdDeleteQueryParams {
-    /// Whether exclusive volume uppers are committed or discarded.
-    #[serde(rename = "volumes")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub volumes: Option<String>,
+/// Converts Query Parameters representation (style=form, explode=false) to a VolumePromoteResponse value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for VolumePromoteResponse {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub state: Vec<String>,
+            pub alias: Vec<String>,
+            pub volume_id: Vec<String>,
+            pub current_target: Vec<String>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing VolumePromoteResponse".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "state" => intermediate_rep.state.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "alias" => intermediate_rep.alias.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    #[allow(clippy::redundant_clone)]
+                    "volumeId" => intermediate_rep.volume_id.push(<String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?),
+                    "currentTarget" => return std::result::Result::Err("Parsing a nullable type in this style is not supported in VolumePromoteResponse".to_string()),
+                    _ => return std::result::Result::Err("Unexpected key while parsing VolumePromoteResponse".to_string())
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(VolumePromoteResponse {
+            state: intermediate_rep
+                .state
+                .into_iter()
+                .next()
+                .ok_or_else(|| "state missing in VolumePromoteResponse".to_string())?,
+            alias: intermediate_rep.alias.into_iter().next(),
+            volume_id: intermediate_rep.volume_id.into_iter().next(),
+            current_target: std::result::Result::Err(
+                "Nullable types not supported in VolumePromoteResponse".to_string(),
+            )?,
+        })
+    }
 }
 
-/// Point-in-time health of the repository object storage. Reported for the node-local primary store, the configured S3-compatible fallback, and the pending publication queue.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct StorageHealth {
-    /// Availability of the primary object store. `up` when the last primary operation succeeded, `degraded` when primary reads still succeed but a recent conditional write failed with an availability error, and `down` while the read breaker bypasses the primary. `null` when the backend has no remote object store.
-    #[serde(rename = "primary")]
-    #[serde(deserialize_with = "deserialize_optional_nullable")]
-    #[serde(default = "default_optional_nullable")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub primary: Option<Nullable<String>>,
+// Methods for converting between header::IntoHeaderValue<VolumePromoteResponse> and HeaderValue
 
-    /// Whether an S3-compatible fallback store is configured.
-    #[serde(rename = "fallbackConfigured")]
-    pub fallback_configured: bool,
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<VolumePromoteResponse>> for HeaderValue {
+    type Error = String;
 
-    /// Unix milliseconds until which the read breaker bypasses the primary. `null` when the breaker is closed or half-open.
-    #[serde(rename = "breakerOpenUntil")]
-    #[serde(deserialize_with = "deserialize_optional_nullable")]
-    #[serde(default = "default_optional_nullable")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub breaker_open_until: Option<Nullable<u64>>,
-
-    /// Most recent primary failure or conditional-write degradation.
-    #[serde(rename = "lastError")]
-    #[serde(deserialize_with = "deserialize_optional_nullable")]
-    #[serde(default = "default_optional_nullable")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<Nullable<String>>,
-
-    /// Number of volume publications waiting to be flushed to the shared store.
-    #[serde(rename = "pendingPublishes")]
-    #[validate(range(min = 0u64))]
-    pub pending_publishes: u64,
-}
-
-impl StorageHealth {
-    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
-    pub fn new(fallback_configured: bool, pending_publishes: u64) -> StorageHealth {
-        StorageHealth {
-            primary: None,
-            fallback_configured,
-            breaker_open_until: None,
-            last_error: None,
-            pending_publishes,
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<VolumePromoteResponse>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for VolumePromoteResponse - value: {hdr_value} is invalid {e}"#
+            )),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct StorageGcRequest {
-    /// Seconds an object must have remained unreferenced before it may be deleted.
-    #[serde(rename = "graceSecs")]
-    pub grace_secs: u64,
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<VolumePromoteResponse> {
+    type Error = String;
 
-    /// Report what garbage collection would delete without deleting anything.
-    #[serde(rename = "dryRun")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dry_run: Option<bool>,
-}
-
-impl StorageGcRequest {
-    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
-    pub fn new(grace_secs: u64) -> StorageGcRequest {
-        StorageGcRequest {
-            grace_secs,
-            dry_run: Some(false),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
-#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
-pub struct StorageGcReport {
-    /// Managed-layer objects still referenced by live records or aliases.
-    #[serde(rename = "markedLayers")]
-    pub marked_layers: u64,
-
-    /// Managed-layer objects found unreferenced during this pass.
-    #[serde(rename = "unreferencedLayers")]
-    pub unreferenced_layers: u64,
-
-    /// Managed-layer objects deleted this pass; with `dryRun`, the count that would have been deleted.
-    #[serde(rename = "deletedLayers")]
-    pub deleted_layers: u64,
-
-    /// Volume records deleted this pass; with `dryRun`, the count that would have been deleted.
-    #[serde(rename = "deletedVolumes")]
-    pub deleted_volumes: u64,
-
-    /// Bytes of managed-layer objects freed this pass.
-    #[serde(rename = "bytesFreed")]
-    pub bytes_freed: u64,
-
-    /// Whether this run held the store-wide garbage-collection lease. `false` means another runner's lease is live and nothing was marked or deleted.
-    #[serde(rename = "leaseHeld")]
-    pub lease_held: bool,
-}
-
-impl StorageGcReport {
-    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
-    pub fn new(
-        marked_layers: u64,
-        unreferenced_layers: u64,
-        deleted_layers: u64,
-        deleted_volumes: u64,
-        bytes_freed: u64,
-        lease_held: bool,
-    ) -> StorageGcReport {
-        StorageGcReport {
-            marked_layers,
-            unreferenced_layers,
-            deleted_layers,
-            deleted_volumes,
-            bytes_freed,
-            lease_held,
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <VolumePromoteResponse as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into VolumePromoteResponse - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
         }
     }
 }
