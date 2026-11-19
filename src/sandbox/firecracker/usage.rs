@@ -27,26 +27,34 @@ use super::usage_meter::{
     UsageMeterCheckpoint, UsageSnapshot, MAX_INTERVAL_MS, MIN_INTERVAL_MS,
 };
 use crate::cfg::ConfigManager;
-use crate::sandbox::SandboxUsage;
+use crate::sandbox::{HostMetricReading, HostMetricSource, SandboxUsage};
 use crate::types::SandboxId;
 
 const MIN_INTERVAL: Duration = Duration::from_millis(MIN_INTERVAL_MS);
 const MAX_INTERVAL: Duration = Duration::from_millis(MAX_INTERVAL_MS);
-
-pub(crate) struct SandboxUsageMeter {
-    state: Arc<Mutex<UsageMeter>>,
-    task: Option<JoinHandle<()>>,
-}
 
 /// Cloneable read handle on a sandbox's usage meter.
 ///
 /// It shares the meter's own mutex with the sampler (held only for one
 /// sample), never the sandbox lock: a sandbox busy pausing or snapshotting
 /// still answers a usage read. The registry in this module publishes one per
-/// running sandbox.
+/// running sandbox, and the metrics collector takes host readings through the
+/// same handle.
 #[derive(Clone)]
 pub(crate) struct HostMeterHandle {
     state: Arc<Mutex<UsageMeter>>,
+}
+
+impl HostMetricSource for HostMeterHandle {
+    fn take_host_reading(&self) -> Option<HostMetricReading> {
+        let mut meter = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        Some(meter.take_host_reading())
+    }
+}
+
+pub(crate) struct SandboxUsageMeter {
+    state: Arc<Mutex<UsageMeter>>,
+    task: Option<JoinHandle<()>>,
 }
 
 /// What a newly spawned meter continues its counters from.
@@ -251,7 +259,8 @@ impl SandboxUsageMeter {
         Duration::from_millis(metering.interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS))
     }
 
-    /// Read handle for the usage registry.
+    /// Read handle shared by the usage registry and the metrics collector.
+    /// It reads through the meter's own mutex, never the sandbox lock.
     pub(crate) fn host_handle(&self) -> HostMeterHandle {
         HostMeterHandle {
             state: Arc::clone(&self.state),

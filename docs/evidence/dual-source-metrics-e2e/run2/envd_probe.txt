@@ -1,0 +1,3 @@
+pid1=sh
+envd_pid=1047
+tool=pidof

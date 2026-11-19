@@ -51,7 +51,12 @@ pub use firecracker::{
 };
 pub use kernel::{kernel_is_default, DefaultKernel};
 pub use logs::SandboxLogEntry;
-pub use metrics::SandboxMetric;
+pub(crate) use metrics::{
+    metrics_source, register_metrics_source, GuestMemoryReading, GuestMemorySource,
+    HostMetricReading, HostMetricSource, MetricsSource, MetricsSourceRegistration,
+    MetricsSourceSample,
+};
+pub use metrics::{GuestMetric, SandboxMetric};
 pub use mock::{
     ChaosActionKind, ChaosActionSpec, ChaosPolicy, MockAction, MockBackendFactory, MockBehavior,
     MockOperation, MockSandboxBackend,

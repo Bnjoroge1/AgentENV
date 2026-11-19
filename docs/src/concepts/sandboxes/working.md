@@ -170,18 +170,33 @@ curl -H "X-API-Key: $AENV_API_KEY" \
 sandbox IDs. The response contains the latest available metric for each requested
 running sandbox. Sandboxes without an available metric are omitted.
 
-Each metric contains:
+Each metric is a dual-source sample. Host fields are measured by the node and
+are always present (`cpuCount` and `memTotal` are the configured shape). Guest
+fields are optional: they are absent, not zero, when that guest source cannot
+answer, and every sample still carries its host fields.
 
-| Field | Description |
-| --- | --- |
-| `timestampUnix` | Sample time as Unix seconds. |
-| `cpuCount` | Number of CPU cores. |
-| `cpuUsedPct` | CPU usage percentage. |
-| `memUsed` | Memory used in bytes. |
-| `memTotal` | Total memory in bytes. |
-| `memCache` | Cached memory in bytes. |
-| `diskUsed` | Disk space used in bytes. |
-| `diskTotal` | Total disk space in bytes. |
+| Field | Source | Description |
+| --- | --- | --- |
+| `timestampUnix` | host | Sample time as Unix seconds. |
+| `cpuCount` | config | Number of vCPUs the sandbox was configured with. |
+| `memTotal` | config | Guest memory the sandbox was configured with, in bytes. |
+| `hostCpuUsec` | host | Cumulative host CPU time of the VMM process, in microseconds. |
+| `hostCpuPct` | host | Average CPU percentage since the previous sample (omitted on the first sample of a generation). |
+| `hostMemResident` | host | Resident bytes of the VMM process, including pages shared with siblings. |
+| `hostMemPrivate` | host | Bytes only this sandbox holds. |
+| `hostMemResidentPeak` | host | Largest resident bytes since the previous metrics read; resets on read. |
+| `guestMemUsed` | balloon | Guest used memory, from balloon statistics. |
+| `guestMemUsedPeak` | balloon | Largest guest used memory since the previous metrics read; resets on read. |
+| `guestMemCache` | balloon | Guest page cache in bytes. |
+| `guestOomKills` | balloon | Cumulative guest OOM kills. |
+| `guestAllocStalls` | balloon | Cumulative guest allocation stalls. |
+| `guestCpuPct` | envd | CPU usage percentage reported by the guest. |
+| `guestDiskUsed` | envd | Guest filesystem used bytes. |
+| `guestDiskTotal` | envd | Guest filesystem total bytes. |
+
+Guest fields are estimates, not measurements, and metrics are never a billing
+source: billing reads `GET /sandboxes/{id}/usage` and only host-observed
+counters. See [Usage metering](../usage-metering.md#sandbox-metrics-are-dual-source-and-never-billing).
 
 See the [API Reference](../../api/index.md) for complete request, response, and
 error schemas.

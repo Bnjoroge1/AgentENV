@@ -8618,7 +8618,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxMetad
     }
 }
 
-/// Metric entry with timestamp and line
+/// One resource sample of a running sandbox. Host fields are measured by the node from the VMM process and are always present; a sample is never dropped because a guest source is unavailable. Guest fields are optional estimates reported by the guest and must not be used for billing. Metrics are never a billing source.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxMetric {
@@ -8630,33 +8630,74 @@ pub struct SandboxMetric {
     #[serde(rename = "timestampUnix")]
     pub timestamp_unix: i64,
 
-    /// Number of CPU cores
+    /// Number of vCPUs the sandbox was configured with
     #[serde(rename = "cpuCount")]
     pub cpu_count: i32,
 
-    /// CPU usage percentage
-    #[serde(rename = "cpuUsedPct")]
-    pub cpu_used_pct: f32,
-
-    /// Memory used in bytes
-    #[serde(rename = "memUsed")]
-    pub mem_used: i64,
-
-    /// Total memory in bytes
+    /// Guest memory the sandbox was configured with, in bytes
     #[serde(rename = "memTotal")]
     pub mem_total: i64,
 
-    /// Cached memory (page cache) in bytes
-    #[serde(rename = "memCache")]
-    pub mem_cache: i64,
+    /// Cumulative host CPU time consumed by the VMM process, in microseconds. Host-measured.
+    #[serde(rename = "hostCpuUsec")]
+    pub host_cpu_usec: i64,
 
-    /// Disk used in bytes
-    #[serde(rename = "diskUsed")]
-    pub disk_used: i64,
+    /// Average host CPU percentage over the window since the previous sample, across the configured vCPUs. Omitted on the first sample of a meter generation. Host-measured.
+    #[serde(rename = "hostCpuPct")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_cpu_pct: Option<f32>,
 
-    /// Total disk space in bytes
-    #[serde(rename = "diskTotal")]
-    pub disk_total: i64,
+    /// Resident bytes of the VMM process (VmRSS + VmSwap). Host-measured.
+    #[serde(rename = "hostMemResident")]
+    pub host_mem_resident: i64,
+
+    /// Bytes only this sandbox holds (anonymous, shared-memory, and swapped pages). Host-measured.
+    #[serde(rename = "hostMemPrivate")]
+    pub host_mem_private: i64,
+
+    /// Largest host resident bytes observed since the previous metrics read. Host-measured, resets on read.
+    #[serde(rename = "hostMemResidentPeak")]
+    pub host_mem_resident_peak: i64,
+
+    /// Guest used memory (total minus available) from balloon statistics. Guest-reported estimate; absent when balloon statistics are unavailable or stale.
+    #[serde(rename = "guestMemUsed")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_mem_used: Option<i64>,
+
+    /// Largest guest used memory observed since the previous metrics read. Guest-reported estimate; resets on read.
+    #[serde(rename = "guestMemUsedPeak")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_mem_used_peak: Option<i64>,
+
+    /// Guest page cache from balloon statistics (disk_caches). Guest-reported.
+    #[serde(rename = "guestMemCache")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_mem_cache: Option<i64>,
+
+    /// Cumulative guest OOM kills from balloon statistics. Guest-reported.
+    #[serde(rename = "guestOomKills")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_oom_kills: Option<i64>,
+
+    /// Cumulative guest allocation stalls from balloon statistics. Guest-reported.
+    #[serde(rename = "guestAllocStalls")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_alloc_stalls: Option<i64>,
+
+    /// Guest CPU usage percentage reported by envd. Guest-reported.
+    #[serde(rename = "guestCpuPct")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_cpu_pct: Option<f32>,
+
+    /// Guest filesystem used bytes reported by envd. Guest-reported.
+    #[serde(rename = "guestDiskUsed")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_disk_used: Option<i64>,
+
+    /// Guest filesystem total bytes reported by envd. Guest-reported.
+    #[serde(rename = "guestDiskTotal")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_disk_total: Option<i64>,
 }
 
 impl SandboxMetric {
@@ -8665,23 +8706,30 @@ impl SandboxMetric {
         timestamp: chrono::DateTime<chrono::Utc>,
         timestamp_unix: i64,
         cpu_count: i32,
-        cpu_used_pct: f32,
-        mem_used: i64,
         mem_total: i64,
-        mem_cache: i64,
-        disk_used: i64,
-        disk_total: i64,
+        host_cpu_usec: i64,
+        host_mem_resident: i64,
+        host_mem_private: i64,
+        host_mem_resident_peak: i64,
     ) -> SandboxMetric {
         SandboxMetric {
             timestamp,
             timestamp_unix,
             cpu_count,
-            cpu_used_pct,
-            mem_used,
             mem_total,
-            mem_cache,
-            disk_used,
-            disk_total,
+            host_cpu_usec,
+            host_cpu_pct: None,
+            host_mem_resident,
+            host_mem_private,
+            host_mem_resident_peak,
+            guest_mem_used: None,
+            guest_mem_used_peak: None,
+            guest_mem_cache: None,
+            guest_oom_kills: None,
+            guest_alloc_stalls: None,
+            guest_cpu_pct: None,
+            guest_disk_used: None,
+            guest_disk_total: None,
         }
     }
 }
@@ -8697,18 +8745,53 @@ impl std::fmt::Display for SandboxMetric {
             Some(self.timestamp_unix.to_string()),
             Some("cpuCount".to_string()),
             Some(self.cpu_count.to_string()),
-            Some("cpuUsedPct".to_string()),
-            Some(self.cpu_used_pct.to_string()),
-            Some("memUsed".to_string()),
-            Some(self.mem_used.to_string()),
             Some("memTotal".to_string()),
             Some(self.mem_total.to_string()),
-            Some("memCache".to_string()),
-            Some(self.mem_cache.to_string()),
-            Some("diskUsed".to_string()),
-            Some(self.disk_used.to_string()),
-            Some("diskTotal".to_string()),
-            Some(self.disk_total.to_string()),
+            Some("hostCpuUsec".to_string()),
+            Some(self.host_cpu_usec.to_string()),
+            self.host_cpu_pct
+                .as_ref()
+                .map(|host_cpu_pct| ["hostCpuPct".to_string(), host_cpu_pct.to_string()].join(",")),
+            Some("hostMemResident".to_string()),
+            Some(self.host_mem_resident.to_string()),
+            Some("hostMemPrivate".to_string()),
+            Some(self.host_mem_private.to_string()),
+            Some("hostMemResidentPeak".to_string()),
+            Some(self.host_mem_resident_peak.to_string()),
+            self.guest_mem_used.as_ref().map(|guest_mem_used| {
+                ["guestMemUsed".to_string(), guest_mem_used.to_string()].join(",")
+            }),
+            self.guest_mem_used_peak
+                .as_ref()
+                .map(|guest_mem_used_peak| {
+                    [
+                        "guestMemUsedPeak".to_string(),
+                        guest_mem_used_peak.to_string(),
+                    ]
+                    .join(",")
+                }),
+            self.guest_mem_cache.as_ref().map(|guest_mem_cache| {
+                ["guestMemCache".to_string(), guest_mem_cache.to_string()].join(",")
+            }),
+            self.guest_oom_kills.as_ref().map(|guest_oom_kills| {
+                ["guestOomKills".to_string(), guest_oom_kills.to_string()].join(",")
+            }),
+            self.guest_alloc_stalls.as_ref().map(|guest_alloc_stalls| {
+                [
+                    "guestAllocStalls".to_string(),
+                    guest_alloc_stalls.to_string(),
+                ]
+                .join(",")
+            }),
+            self.guest_cpu_pct.as_ref().map(|guest_cpu_pct| {
+                ["guestCpuPct".to_string(), guest_cpu_pct.to_string()].join(",")
+            }),
+            self.guest_disk_used.as_ref().map(|guest_disk_used| {
+                ["guestDiskUsed".to_string(), guest_disk_used.to_string()].join(",")
+            }),
+            self.guest_disk_total.as_ref().map(|guest_disk_total| {
+                ["guestDiskTotal".to_string(), guest_disk_total.to_string()].join(",")
+            }),
         ];
 
         write!(
@@ -8733,12 +8816,20 @@ impl std::str::FromStr for SandboxMetric {
             pub timestamp: Vec<chrono::DateTime<chrono::Utc>>,
             pub timestamp_unix: Vec<i64>,
             pub cpu_count: Vec<i32>,
-            pub cpu_used_pct: Vec<f32>,
-            pub mem_used: Vec<i64>,
             pub mem_total: Vec<i64>,
-            pub mem_cache: Vec<i64>,
-            pub disk_used: Vec<i64>,
-            pub disk_total: Vec<i64>,
+            pub host_cpu_usec: Vec<i64>,
+            pub host_cpu_pct: Vec<f32>,
+            pub host_mem_resident: Vec<i64>,
+            pub host_mem_private: Vec<i64>,
+            pub host_mem_resident_peak: Vec<i64>,
+            pub guest_mem_used: Vec<i64>,
+            pub guest_mem_used_peak: Vec<i64>,
+            pub guest_mem_cache: Vec<i64>,
+            pub guest_oom_kills: Vec<i64>,
+            pub guest_alloc_stalls: Vec<i64>,
+            pub guest_cpu_pct: Vec<f32>,
+            pub guest_disk_used: Vec<i64>,
+            pub guest_disk_total: Vec<i64>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -8774,27 +8865,59 @@ impl std::str::FromStr for SandboxMetric {
                         <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
-                    "cpuUsedPct" => intermediate_rep.cpu_used_pct.push(
-                        <f32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
-                    "memUsed" => intermediate_rep.mem_used.push(
-                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
-                    ),
-                    #[allow(clippy::redundant_clone)]
                     "memTotal" => intermediate_rep.mem_total.push(
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
-                    "memCache" => intermediate_rep.mem_cache.push(
+                    "hostCpuUsec" => intermediate_rep.host_cpu_usec.push(
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
-                    "diskUsed" => intermediate_rep.disk_used.push(
+                    "hostCpuPct" => intermediate_rep.host_cpu_pct.push(
+                        <f32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "hostMemResident" => intermediate_rep.host_mem_resident.push(
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
-                    "diskTotal" => intermediate_rep.disk_total.push(
+                    "hostMemPrivate" => intermediate_rep.host_mem_private.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "hostMemResidentPeak" => intermediate_rep.host_mem_resident_peak.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestMemUsed" => intermediate_rep.guest_mem_used.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestMemUsedPeak" => intermediate_rep.guest_mem_used_peak.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestMemCache" => intermediate_rep.guest_mem_cache.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestOomKills" => intermediate_rep.guest_oom_kills.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestAllocStalls" => intermediate_rep.guest_alloc_stalls.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestCpuPct" => intermediate_rep.guest_cpu_pct.push(
+                        <f32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestDiskUsed" => intermediate_rep.guest_disk_used.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestDiskTotal" => intermediate_rep.guest_disk_total.push(
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     _ => {
@@ -8826,36 +8949,40 @@ impl std::str::FromStr for SandboxMetric {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "cpuCount missing in SandboxMetric".to_string())?,
-            cpu_used_pct: intermediate_rep
-                .cpu_used_pct
-                .into_iter()
-                .next()
-                .ok_or_else(|| "cpuUsedPct missing in SandboxMetric".to_string())?,
-            mem_used: intermediate_rep
-                .mem_used
-                .into_iter()
-                .next()
-                .ok_or_else(|| "memUsed missing in SandboxMetric".to_string())?,
             mem_total: intermediate_rep
                 .mem_total
                 .into_iter()
                 .next()
                 .ok_or_else(|| "memTotal missing in SandboxMetric".to_string())?,
-            mem_cache: intermediate_rep
-                .mem_cache
+            host_cpu_usec: intermediate_rep
+                .host_cpu_usec
                 .into_iter()
                 .next()
-                .ok_or_else(|| "memCache missing in SandboxMetric".to_string())?,
-            disk_used: intermediate_rep
-                .disk_used
+                .ok_or_else(|| "hostCpuUsec missing in SandboxMetric".to_string())?,
+            host_cpu_pct: intermediate_rep.host_cpu_pct.into_iter().next(),
+            host_mem_resident: intermediate_rep
+                .host_mem_resident
                 .into_iter()
                 .next()
-                .ok_or_else(|| "diskUsed missing in SandboxMetric".to_string())?,
-            disk_total: intermediate_rep
-                .disk_total
+                .ok_or_else(|| "hostMemResident missing in SandboxMetric".to_string())?,
+            host_mem_private: intermediate_rep
+                .host_mem_private
                 .into_iter()
                 .next()
-                .ok_or_else(|| "diskTotal missing in SandboxMetric".to_string())?,
+                .ok_or_else(|| "hostMemPrivate missing in SandboxMetric".to_string())?,
+            host_mem_resident_peak: intermediate_rep
+                .host_mem_resident_peak
+                .into_iter()
+                .next()
+                .ok_or_else(|| "hostMemResidentPeak missing in SandboxMetric".to_string())?,
+            guest_mem_used: intermediate_rep.guest_mem_used.into_iter().next(),
+            guest_mem_used_peak: intermediate_rep.guest_mem_used_peak.into_iter().next(),
+            guest_mem_cache: intermediate_rep.guest_mem_cache.into_iter().next(),
+            guest_oom_kills: intermediate_rep.guest_oom_kills.into_iter().next(),
+            guest_alloc_stalls: intermediate_rep.guest_alloc_stalls.into_iter().next(),
+            guest_cpu_pct: intermediate_rep.guest_cpu_pct.into_iter().next(),
+            guest_disk_used: intermediate_rep.guest_disk_used.into_iter().next(),
+            guest_disk_total: intermediate_rep.guest_disk_total.into_iter().next(),
         })
     }
 }
@@ -10367,6 +10494,7 @@ pub struct SandboxUsageBatch {
     pub missing: Vec<String>,
 
     /// Why each id in `missing` has no reading. `not_found`: unknown or already-deleted sandbox. `not_running`: paused, pausing, killing, or otherwise not running (paused time is not billed). `unmetered`: running but no live meter (metering disabled, the meter failed to attach, or a capture has it frozen). `error`: an unexpected read failure, logged at warn on the node.
+    /// Note: inline enums are not fully supported by openapi-generator
     #[serde(rename = "missingReasons")]
     #[validate(custom(function = "check_xss_map_string"))]
     pub missing_reasons: std::collections::HashMap<String, String>,

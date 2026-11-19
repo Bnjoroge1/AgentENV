@@ -1,0 +1,10 @@
+{
+  "samples": 51,
+  "maxHostCpuPct": 51.421303,
+  "minHostCpuPct": 1.149989,
+  "maxGuestMemUsedPeak": 3462225920,
+  "maxGuestMemCache": 1086554112,
+  "maxGuestOomKills": 1,
+  "samplesWithoutGuestDisk": 0,
+  "samplesWithoutGuestMem": 2
+}

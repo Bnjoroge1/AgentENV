@@ -33,10 +33,10 @@ use crate::sandbox::mock::{
     MockAction, MockBackendFactory, MockBehavior, MockOperation, MockSandboxBackend, MockSnapshot,
 };
 use crate::sandbox::{
-    register_usage_source, BaseSandboxNetworkPolicy, MeterStart, PausedSandboxState,
-    RuntimeArtifactSet, SandboxLaunchConfig, SandboxLogEntry, SandboxMetric,
-    SandboxNetworkEgressPolicy, SandboxNetworkPolicy, SandboxRuntimeInfo, SandboxUsageMeter,
-    UsageReadSource,
+    register_usage_source, BaseSandboxNetworkPolicy, GuestMetric, HostMetricReading,
+    HostMetricSource, MeterStart, MetricsSource, PausedSandboxState, RuntimeArtifactSet,
+    SandboxLaunchConfig, SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy,
+    SandboxNetworkPolicy, SandboxRuntimeInfo, SandboxUsageMeter, UsageReadSource,
 };
 use crate::snapshot::RunnableSnapshot;
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
@@ -6815,17 +6815,56 @@ fn sandbox_metric_sample(timestamp: i64) -> SandboxMetric {
     SandboxMetric {
         timestamp: chrono::DateTime::from_timestamp(timestamp, 0).unwrap(),
         cpu_count: 2,
-        cpu_used_pct: 25.0,
-        mem_used: 4_000_000_000,
         mem_total: 8_000_000_000,
-        mem_cache: 3_000_000_000,
+        host_cpu_usec: 1_000_000,
+        host_cpu_pct: Some(25.0),
+        host_mem_resident: 4_000_000_000,
+        host_mem_private: 3_000_000_000,
+        host_mem_resident_peak: 4_500_000_000,
+        guest_mem_used: Some(2_000_000_000),
+        guest_mem_used_peak: Some(2_500_000_000),
+        guest_mem_cache: Some(500_000_000),
+        guest_oom_kills: Some(0),
+        guest_alloc_stalls: Some(0),
+        guest_cpu_pct: Some(25.0),
+        guest_disk_used: Some(9_000_000_000),
+        guest_disk_total: Some(20_000_000_000),
+    }
+}
+
+fn guest_metric_sample() -> GuestMetric {
+    GuestMetric {
+        cpu_used_pct: 25.0,
         disk_used: 9_000_000_000,
         disk_total: 20_000_000_000,
     }
 }
 
+/// Host source whose reading tests can change between collections.
+struct FakeHostSource {
+    reading: std::sync::Mutex<HostMetricReading>,
+}
+
+impl FakeHostSource {
+    fn new(reading: HostMetricReading) -> Arc<Self> {
+        Arc::new(Self {
+            reading: std::sync::Mutex::new(reading),
+        })
+    }
+
+    fn set(&self, reading: HostMetricReading) {
+        *self.reading.lock().unwrap() = reading;
+    }
+}
+
+impl HostMetricSource for FakeHostSource {
+    fn take_host_reading(&self) -> Option<HostMetricReading> {
+        Some(*self.reading.lock().unwrap())
+    }
+}
+
 type FakeEnvdMetrics =
-    Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<SandboxMetric>> + Send + Sync>;
+    Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<GuestMetric>> + Send + Sync>;
 type FakeEnvdLogs = Box<
     dyn Fn(
             chrono::DateTime<chrono::Utc>,
@@ -6843,7 +6882,7 @@ struct FakeEnvd {
 
 #[async_trait]
 impl crate::sandbox::EnvdApi for FakeEnvd {
-    async fn metrics(&self) -> anyhow::Result<SandboxMetric> {
+    async fn metrics(&self) -> anyhow::Result<GuestMetric> {
         match &self.metrics {
             Some(metrics) => metrics().await,
             None => anyhow::bail!("fake envd has no metrics"),
@@ -6867,7 +6906,7 @@ impl crate::sandbox::EnvdApi for FakeEnvd {
 }
 
 fn fake_envd_metrics(
-    metrics: impl Fn() -> BoxFuture<'static, anyhow::Result<SandboxMetric>> + Send + Sync + 'static,
+    metrics: impl Fn() -> BoxFuture<'static, anyhow::Result<GuestMetric>> + Send + Sync + 'static,
 ) -> Arc<dyn crate::sandbox::EnvdApi> {
     Arc::new(FakeEnvd {
         metrics: Some(Box::new(metrics)),
@@ -6893,6 +6932,9 @@ async fn add_metrics_runtime(
     orchestrator: &TestOrchestrator,
     id: SandboxId,
     behavior: Arc<MockBehavior>,
+) -> (
+    crate::sandbox::MetricsSourceRegistration,
+    Arc<FakeHostSource>,
 ) {
     orchestrator
         .store
@@ -6912,6 +6954,16 @@ async fn add_metrics_runtime(
         ProxyTarget::new(std::net::Ipv4Addr::LOCALHOST),
         1,
     );
+    let host = FakeHostSource::new(HostMetricReading {
+        cpu_usage_usec: 1_000_000,
+        resident_bytes: 1_000_000_000,
+        private_bytes: 800_000_000,
+        resident_peak_bytes: 1_200_000_000,
+    });
+    let source = MetricsSource::new(2, 4 * 1024 * 1024 * 1024);
+    source.set_host(Some(host.clone()));
+    let registration = crate::sandbox::register_metrics_source(id, source);
+    (registration, host)
 }
 
 #[tokio::test]
@@ -6964,7 +7016,8 @@ async fn managed_drive_owner_keep_set_reflects_live_and_paused_sandboxes() -> Re
 async fn sandbox_metrics_history_latest_pause_generation_and_retention() {
     let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
     let id = SandboxId::new();
-    add_metrics_runtime(&orchestrator, id, Arc::new(MockBehavior::new())).await;
+    let (_registration, _host) =
+        add_metrics_runtime(&orchestrator, id, Arc::new(MockBehavior::new())).await;
     let now = Instant::now();
     for timestamp in [10, 30, 20] {
         orchestrator.sandbox_metrics.lock().await.insert(
@@ -7065,11 +7118,11 @@ async fn sandbox_metrics_collects_without_holding_runtime_lock_and_discards_old_
             Box::pin(async move {
                 entered.notify_one();
                 release.notified().await;
-                Ok(sandbox_metric_sample(100))
+                Ok(guest_metric_sample())
             })
         }
     }));
-    add_metrics_runtime(&orchestrator, id, behavior.clone()).await;
+    let (_registration, host) = add_metrics_runtime(&orchestrator, id, behavior.clone()).await;
     let task = tokio::spawn({
         let orchestrator = orchestrator.clone();
         async move {
@@ -7098,19 +7151,40 @@ async fn sandbox_metrics_collects_without_holding_runtime_lock_and_discards_old_
         .is_empty());
 
     behavior.set_envd(fake_envd_metrics(|| {
-        Box::pin(async { Ok(sandbox_metric_sample(101)) })
+        Box::pin(async { Ok(guest_metric_sample()) })
     }));
+    host.set(HostMetricReading {
+        cpu_usage_usec: 2_000_000,
+        resident_bytes: 1_100_000_000,
+        private_bytes: 900_000_000,
+        resident_peak_bytes: 1_300_000_000,
+    });
     orchestrator.collect_sandbox_metrics(None).await;
+    let latest = orchestrator.latest_sandbox_metrics(&[id]).await.unwrap()[&id].clone();
+    assert_eq!(latest.host_cpu_usec, 2_000_000);
+    assert_eq!(latest.host_mem_resident, 1_100_000_000);
+    assert_eq!(latest.guest_cpu_pct, Some(25.0));
     assert_eq!(
-        orchestrator.latest_sandbox_metrics(&[id]).await.unwrap()[&id]
-            .timestamp
-            .timestamp(),
-        101
+        latest.host_cpu_pct, None,
+        "the first sample of a generation has no previous reading to difference"
+    );
+
+    host.set(HostMetricReading {
+        cpu_usage_usec: 3_000_000,
+        resident_bytes: 1_200_000_000,
+        private_bytes: 900_000_000,
+        resident_peak_bytes: 1_300_000_000,
+    });
+    orchestrator.collect_sandbox_metrics(None).await;
+    let latest = orchestrator.latest_sandbox_metrics(&[id]).await.unwrap()[&id].clone();
+    assert!(
+        latest.host_cpu_pct.is_some_and(|pct| pct > 0.0),
+        "the second reading differences the host CPU counter"
     );
 }
 
 #[tokio::test]
-async fn sandbox_metrics_failure_is_not_zero_and_paused_guests_are_not_polled() {
+async fn sandbox_metrics_keep_host_fields_when_envd_fails_and_paused_guests_are_not_polled() {
     let orchestrator = make_orchestrator_without_background(InMemoryMetadataStore::new());
     let id = SandboxId::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -7122,14 +7196,32 @@ async fn sandbox_metrics_failure_is_not_zero_and_paused_guests_are_not_polled() 
             Box::pin(async { anyhow::bail!("unreachable guest") })
         }
     }));
-    add_metrics_runtime(&orchestrator, id, behavior).await;
+    let (_registration, _host) = add_metrics_runtime(&orchestrator, id, behavior).await;
     orchestrator.collect_sandbox_metrics(None).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(orchestrator
+    let samples = orchestrator
         .sandbox_metrics_history(id, None, None)
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(
+        samples.len(),
+        1,
+        "an unreachable guest must not drop the host half of the sample"
+    );
+    let sample = &samples[0];
+    assert_eq!(sample.cpu_count, 2);
+    assert_eq!(sample.mem_total, 4 * 1024 * 1024 * 1024);
+    assert_eq!(sample.host_cpu_usec, 1_000_000);
+    assert_eq!(sample.host_mem_resident, 1_000_000_000);
+    assert_eq!(sample.host_mem_resident_peak, 1_200_000_000);
+    assert_eq!(sample.guest_cpu_pct, None);
+    assert_eq!(sample.guest_disk_used, None);
+    assert_eq!(sample.guest_disk_total, None);
+    assert_eq!(
+        sample.guest_mem_used, None,
+        "no balloon statistics means the guest-memory field is absent, not zero"
+    );
+    assert_eq!(sample.guest_mem_used_peak, None);
 
     let mut metadata = orchestrator.store.get(&id).await.unwrap().unwrap();
     metadata.state = SandboxState::Paused;
@@ -7229,7 +7321,7 @@ async fn sandbox_logs_filters_inherited_history_and_does_not_hold_runtime_lock()
             })
         }
     }));
-    add_metrics_runtime(&orchestrator, id, behavior).await;
+    let _registration = add_metrics_runtime(&orchestrator, id, behavior).await.0;
     let task = tokio::spawn({
         let orchestrator = orchestrator.clone();
         async move {

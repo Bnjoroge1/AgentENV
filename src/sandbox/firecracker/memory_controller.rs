@@ -18,11 +18,13 @@
 //!
 //! # Default OFF, two modes
 //!
-//! `memory_autoscaling.enabled = false` by default: when disabled, no
-//! controller is spawned and nothing ever PATCHes `/balloon`. When enabled,
-//! `mode = "observe"` computes every decision but never issues the PATCH —
-//! the production shadow mode operators run first to validate the
-//! controller's behavior before trusting it with `mode = "enforce"`.
+//! `memory_autoscaling.enabled = false` by default: the controller still runs
+//! a statistics-only loop so `memoryStatus` and the sandbox metrics endpoint
+//! stay populated, but it runs in `observe` semantics and never issues
+//! `PATCH /balloon`. When enabled, `mode = "observe"` computes every decision
+//! but never issues the PATCH — the production shadow mode operators run
+//! first to validate the controller's behavior before trusting it with
+//! `mode = "enforce"`.
 //!
 //! # Safety properties
 //!
@@ -71,6 +73,7 @@ use tracing::{debug, warn};
 use super::socket::UnixSocketClient;
 use crate::cfg::MemoryAutoscalingConfig;
 use crate::sandbox::backend::{MemoryControllerMode, SandboxMemoryPolicy, SandboxMemoryStatus};
+use crate::sandbox::{GuestMemoryReading, GuestMemorySource};
 use crate::types::SandboxId;
 
 /// Minimum divergence between the guest-reported `actual_mib` and the last
@@ -151,8 +154,13 @@ struct ControllerState {
     observed_target_mib: u32,
     /// Latest guest-reported stats, when the stats queue is live.
     stats: Option<BalloonStats>,
+    /// Guest used memory (`total_memory - available_memory`) from the latest
+    /// stats, and the largest value since the last metrics read.
+    used_peak_bytes: u64,
     /// Monotonic receive time of `stats`, for staleness checks.
     stats_received_at: Option<Instant>,
+    /// Statistics refresh interval; a sample older than twice this is stale.
+    stats_interval: Duration,
     /// `false` once we learn the VM's balloon has no stats queue (legacy
     /// snapshot baked before stats existed).
     stats_supported: bool,
@@ -185,13 +193,16 @@ impl MemoryController {
         uffd_backed: bool,
     ) -> Self {
         let now = Instant::now();
+        let stats_interval = Duration::from_secs(config.stats_interval_s.max(1));
         let state = Arc::new(Mutex::new(ControllerState {
             policy,
             mode,
             last_target_mib: None,
             observed_target_mib: 0,
             stats: None,
+            used_peak_bytes: 0,
             stats_received_at: None,
+            stats_interval,
             stats_supported: true,
             pressure: PressureTracker::default(),
             reclaim_limiter: ReclaimRateLimiter::new(now),
@@ -220,6 +231,13 @@ impl MemoryController {
     /// Operating mode this controller was started with.
     pub(crate) fn mode(&self) -> MemoryControllerMode {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).mode
+    }
+
+    /// Read handle for the metrics collector.
+    pub(crate) fn guest_memory_source(&self) -> Arc<dyn GuestMemorySource> {
+        Arc::new(BalloonStatsHandle {
+            state: Arc::clone(&self.state),
+        })
     }
 
     /// Update the policy and wake the controller so it reacts immediately.
@@ -294,6 +312,57 @@ impl Drop for MemoryController {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Cloneable read handle on the controller's latest balloon statistics,
+/// published to the metrics collector. Shares only the controller state mutex,
+/// never the sandbox/backend lock.
+pub(crate) struct BalloonStatsHandle {
+    state: Arc<Mutex<ControllerState>>,
+}
+
+impl GuestMemorySource for BalloonStatsHandle {
+    fn take_guest_memory_reading(&self) -> Option<GuestMemoryReading> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let received_at = state.stats_received_at?;
+        // A sample older than two intervals is stale: report no guest memory
+        // rather than a number the guest no longer stands behind.
+        if stats_are_stale(received_at.elapsed(), state.stats_interval) {
+            return None;
+        }
+        let (used_bytes, cache_bytes, oom_kills, alloc_stalls) = {
+            let stats = state.stats.as_ref()?;
+            (
+                guest_used_bytes(stats)?,
+                stats.disk_caches.unwrap_or(0).max(0) as u64,
+                stats.oom_kill.unwrap_or(0).max(0) as u64,
+                stats.alloc_stall.unwrap_or(0).max(0) as u64,
+            )
+        };
+        let used_peak_bytes = std::mem::take(&mut state.used_peak_bytes).max(used_bytes);
+        Some(GuestMemoryReading {
+            used_bytes,
+            used_peak_bytes,
+            cache_bytes,
+            oom_kills,
+            alloc_stalls,
+        })
+    }
+}
+
+/// Guest used memory from balloon statistics: total minus available. `None`
+/// when Firecracker did not report either side.
+fn guest_used_bytes(stats: &BalloonStats) -> Option<u64> {
+    let total = u64::try_from(stats.total_memory?).ok()?;
+    let available = u64::try_from(stats.available_memory?).ok()?;
+    Some(total.saturating_sub(available))
+}
+
+/// A statistics sample older than two polling intervals is stale: the guest
+/// may have changed since, so metrics report no guest-memory fields rather
+/// than a number the guest no longer stands behind.
+fn stats_are_stale(age: Duration, interval: Duration) -> bool {
+    age > interval * 2
 }
 
 /// Clamp a desired balloon size to the range the controller is allowed to
@@ -435,6 +504,9 @@ async fn run(
             {
                 Ok(stats) => {
                     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(used) = guest_used_bytes(&stats) {
+                        s.used_peak_bytes = s.used_peak_bytes.max(used);
+                    }
                     s.stats = Some(stats);
                     s.stats_received_at = Some(Instant::now());
                 }
@@ -608,5 +680,211 @@ mod tests {
             ..Default::default()
         };
         assert!(tracker.observe_and_check_growth(&grown));
+    }
+
+    #[test]
+    fn guest_used_bytes_is_total_minus_available() {
+        let stats = BalloonStats {
+            total_memory: Some(2 * 1024 * 1024 * 1024),
+            available_memory: Some(1024 * 1024 * 1024),
+            ..Default::default()
+        };
+        assert_eq!(guest_used_bytes(&stats), Some(1024 * 1024 * 1024));
+        let missing = BalloonStats::default();
+        assert_eq!(guest_used_bytes(&missing), None);
+    }
+
+    #[test]
+    fn stats_are_stale_beyond_two_intervals() {
+        let interval = Duration::from_secs(5);
+        assert!(!stats_are_stale(Duration::from_secs(10), interval));
+        assert!(stats_are_stale(Duration::from_secs(11), interval));
+    }
+
+    fn controller_state(
+        stats: Option<BalloonStats>,
+        received_at: Option<Instant>,
+        interval: Duration,
+        used_peak_bytes: u64,
+    ) -> Arc<Mutex<ControllerState>> {
+        Arc::new(Mutex::new(ControllerState {
+            policy: SandboxMemoryPolicy::Manual { usable_mib: 2048 },
+            mode: MemoryControllerMode::Observe,
+            last_target_mib: None,
+            observed_target_mib: 0,
+            stats,
+            used_peak_bytes,
+            stats_received_at: received_at,
+            stats_interval: interval,
+            stats_supported: true,
+            pressure: PressureTracker::default(),
+            reclaim_limiter: ReclaimRateLimiter::new(Instant::now()),
+            cooldown_ticks_remaining: 0,
+            last_error: None,
+        }))
+    }
+
+    #[test]
+    fn guest_memory_reading_drains_peak_and_copies_counters() {
+        let state = controller_state(
+            Some(BalloonStats {
+                total_memory: Some(2 * 1024 * 1024 * 1024),
+                available_memory: Some(1024 * 1024 * 1024),
+                disk_caches: Some(256 * 1024 * 1024),
+                oom_kill: Some(2),
+                alloc_stall: Some(1),
+                ..Default::default()
+            }),
+            Some(Instant::now()),
+            Duration::from_secs(5),
+            1_500_000_000,
+        );
+        let handle = BalloonStatsHandle { state };
+        let reading = handle
+            .take_guest_memory_reading()
+            .expect("fresh statistics");
+        assert_eq!(reading.used_bytes, 1024 * 1024 * 1024);
+        assert_eq!(reading.used_peak_bytes, 1_500_000_000);
+        assert_eq!(reading.cache_bytes, 256 * 1024 * 1024);
+        assert_eq!(reading.oom_kills, 2);
+        assert_eq!(reading.alloc_stalls, 1);
+
+        let drained = handle
+            .take_guest_memory_reading()
+            .expect("still fresh statistics");
+        assert_eq!(
+            drained.used_peak_bytes,
+            1024 * 1024 * 1024,
+            "the peak never reads below the current gauge"
+        );
+    }
+
+    #[test]
+    fn guest_memory_reading_is_absent_without_statistics() {
+        let handle = BalloonStatsHandle {
+            state: controller_state(None, None, Duration::from_secs(5), 0),
+        };
+        assert!(handle.take_guest_memory_reading().is_none());
+    }
+
+    /// With autoscaling disabled the controller is spawned in `observe`
+    /// semantics: it must poll statistics for `memoryStatus`/metrics but never
+    /// `PATCH /balloon`.
+    #[tokio::test]
+    async fn disabled_autoscaling_polls_stats_without_patching_the_balloon() {
+        use std::convert::Infallible;
+
+        use http_body_util::Full;
+        use hyper::body::{Bytes, Incoming};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Method, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tempfile::tempdir;
+        use tokio::net::UnixListener;
+
+        let temp = tempdir().expect("tempdir");
+        let socket_path = temp.path().join("firecracker.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind unix socket");
+        let requests: Arc<Mutex<Vec<(Method, String)>>> = Arc::default();
+        let stats_seen = Arc::new(Notify::new());
+
+        let server = tokio::spawn({
+            let requests = Arc::clone(&requests);
+            let stats_seen = Arc::clone(&stats_seen);
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let requests = Arc::clone(&requests);
+                    let stats_seen = Arc::clone(&stats_seen);
+                    tokio::spawn(async move {
+                        let _ = http1::Builder::new()
+                            .keep_alive(false)
+                            .serve_connection(
+                                TokioIo::new(stream),
+                                service_fn(move |req: Request<Incoming>| {
+                                    let requests = Arc::clone(&requests);
+                                    let stats_seen = Arc::clone(&stats_seen);
+                                    async move {
+                                        requests
+                                            .lock()
+                                            .unwrap()
+                                            .push((req.method().clone(), req.uri().path().to_string()));
+                                        let body = if req.method() == Method::GET {
+                                            stats_seen.notify_one();
+                                            Bytes::from_static(
+                                                br#"{"target_pages":0,"actual_pages":0,"target_mib":0,"actual_mib":0,"total_memory":2147483648,"available_memory":1073741824,"disk_caches":268435456,"oom_kill":3,"alloc_stall":1}"#,
+                                            )
+                                        } else {
+                                            Bytes::new()
+                                        };
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(
+                                                    hyper::header::CONTENT_TYPE,
+                                                    "application/json",
+                                                )
+                                                .body(Full::new(body))
+                                                .expect("build response"),
+                                        )
+                                    }
+                                }),
+                            )
+                            .await;
+                    });
+                }
+            }
+        });
+
+        let config = MemoryAutoscalingConfig {
+            enabled: false,
+            stats_interval_s: 1,
+            ..Default::default()
+        };
+        let controller = MemoryController::spawn(
+            SandboxId::new(),
+            UnixSocketClient::new(socket_path),
+            2048,
+            SandboxMemoryPolicy::Manual { usable_mib: 2048 },
+            config,
+            MemoryControllerMode::Observe,
+            false,
+        );
+        tokio::time::timeout(Duration::from_secs(2), stats_seen.notified())
+            .await
+            .expect("controller polls balloon statistics");
+
+        let reading = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(reading) = controller.guest_memory_source().take_guest_memory_reading()
+                {
+                    return reading;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("statistics became readable");
+        assert_eq!(reading.used_bytes, 1024 * 1024 * 1024);
+        assert_eq!(reading.oom_kills, 3);
+        assert_eq!(reading.alloc_stalls, 1);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let requests = requests.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path)| *method == Method::PATCH && path == "/balloon/statistics"),
+            "the statistics queue is enabled for metrics: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, path)| *method == Method::PATCH && path == "/balloon"),
+            "disabled autoscaling must never move the balloon: {requests:?}"
+        );
+
+        drop(controller);
+        server.abort();
     }
 }

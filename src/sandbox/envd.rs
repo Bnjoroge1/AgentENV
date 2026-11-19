@@ -12,7 +12,7 @@ use tracing::{debug, trace};
 
 use crate::logging::LogLevel;
 use crate::sandbox::logs::{LogDecoder, LogPage, MAX_LOG_BYTES};
-use crate::sandbox::{EnvdAccessToken, SandboxLogEntry, SandboxMetric};
+use crate::sandbox::{EnvdAccessToken, GuestMetric, SandboxLogEntry};
 use envd::filesystem::{FileType, FilesystemClient, ListDirRequest, StatRequest};
 use envd::http_client::apis::{
     configuration::{ApiKey, Configuration},
@@ -286,7 +286,7 @@ impl EnvdInstance {
 /// and its `EnvdInstance` implementation.
 #[async_trait]
 pub trait EnvdApi: Send + Sync {
-    async fn metrics(&self) -> Result<SandboxMetric>;
+    async fn metrics(&self) -> Result<GuestMetric>;
 
     #[allow(clippy::too_many_arguments)]
     async fn logs(
@@ -302,7 +302,7 @@ pub trait EnvdApi: Send + Sync {
 
 #[async_trait]
 impl EnvdApi for EnvdInstance {
-    async fn metrics(&self) -> Result<SandboxMetric> {
+    async fn metrics(&self) -> Result<GuestMetric> {
         self.ensure_live()?;
         let raw = default_api::metrics_get(&self.config).await?;
         raw.try_into()
@@ -473,7 +473,8 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let envd = EnvdInstance::new(format!("http://{address}"), Some(token));
         let sample = envd.metrics().await?;
-        assert_eq!(sample.mem_total, 8000000000);
+        assert_eq!(sample.cpu_used_pct, 25.0);
+        assert_eq!(sample.disk_used, 9000000000);
         assert_eq!(sample.disk_total, 20000000000);
         envd.invalidate();
         assert!(envd.metrics().await.is_err());

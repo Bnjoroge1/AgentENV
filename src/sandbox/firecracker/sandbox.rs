@@ -57,6 +57,7 @@ use crate::sandbox::ublk::{
     UblkDeviceManager,
 };
 use crate::sandbox::SandboxLaunchConfig;
+use crate::sandbox::{MetricsSource, MetricsSourceRegistration};
 use crate::snapshot::RunnableSnapshot;
 use crate::types::{
     ExtraDrive, ExtraDriveKind, RuntimeArtifactSet, SandboxId, ROOTFS_DRIVE_ID,
@@ -224,6 +225,12 @@ pub struct FirecrackerSandbox {
     /// Removes [`Self::usage_source`] from the registry when the sandbox
     /// handle is dropped.
     _usage_source_registration: UsageSourceRegistration,
+    /// Window source the metrics collector reads without this sandbox's lock.
+    /// The sandbox owner swaps the attached meter/controller handles as they
+    /// are (re)started; the registry keeps one clone.
+    metrics_source: MetricsSource,
+    /// Registry entry for `metrics_source`; dropped with the sandbox.
+    metrics_registration: Option<MetricsSourceRegistration>,
     /// vCPUs the VM was last known to run with (from the launch config or a
     /// resumed machine's `/machine-config`).
     vcpu_count: u32,
@@ -585,6 +592,7 @@ impl SandboxBackend for FirecrackerSandbox {
             &mut self.usage_meter,
             &mut self.usage_checkpoint,
             &self.usage_source,
+            &self.metrics_source,
         )
         .await
         {
@@ -1366,6 +1374,12 @@ impl FirecrackerSandbox {
         self.refresh_vm_shape().await;
         self.spawn_memory_controller();
         self.start_usage_meter();
+        if self.metrics_registration.is_none() {
+            self.metrics_registration = Some(crate::sandbox::register_metrics_source(
+                self.id,
+                self.metrics_source.clone(),
+            ));
+        }
         Ok(())
     }
 
@@ -1388,6 +1402,10 @@ impl FirecrackerSandbox {
         }
         self.usage_source
             .set_shape(self.vcpu_count, self.mem_size_mib);
+        self.metrics_source.set_shape(
+            i32::try_from(self.vcpu_count).unwrap_or(i32::MAX),
+            i64::from(self.mem_size_mib) * 1024 * 1024,
+        );
     }
 
     /// Spawn the balloon controller for a just-started VM.
@@ -1431,6 +1449,8 @@ impl FirecrackerSandbox {
         );
         self.usage_source
             .set_memory(Some(controller.status_handle(self.mem_size_mib)));
+        self.metrics_source
+            .set_guest_memory(Some(controller.guest_memory_source()));
         self.memory_controller = Some(controller);
     }
 
@@ -1476,7 +1496,11 @@ impl FirecrackerSandbox {
             Some(meter) => {
                 debug!(sandbox_id = %self.id, interval_ms = interval.as_millis() as u64, "usage meter started");
                 self.usage_checkpoint = None;
-                self.usage_source.set_meter(Some(meter.host_handle()));
+                let handle = meter.host_handle();
+                self.usage_source.set_meter(Some(handle.clone()));
+                let host: std::sync::Arc<dyn crate::sandbox::HostMetricSource> =
+                    std::sync::Arc::new(handle);
+                self.metrics_source.set_host(Some(host));
                 self.usage_meter = Some(meter);
             }
             None => {
@@ -1484,6 +1508,7 @@ impl FirecrackerSandbox {
                 warn!(sandbox_id = %self.id, "usage meter unavailable: /proc read failed");
             }
         }
+        self.metrics_source.set_host(None);
     }
 
     fn finalize_usage_for_terminate(&mut self) {
@@ -1492,6 +1517,7 @@ impl FirecrackerSandbox {
             self.usage_checkpoint = Some(meter.finalize_for_terminate());
         }
         self.usage_source.set_meter(None);
+        self.metrics_source.set_host(None);
     }
 
     fn freeze_meter_after_pause(
@@ -1499,12 +1525,14 @@ impl FirecrackerSandbox {
         usage_meter: &mut Option<SandboxUsageMeter>,
         usage_checkpoint: &mut Option<UsageMeterCheckpoint>,
         usage_source: &UsageReadSource,
+        metrics_source: &MetricsSource,
     ) {
         *usage_meter_expected = false;
         if let Some(mut meter) = usage_meter.take() {
             *usage_checkpoint = Some(meter.finalize_for_pause());
         }
         usage_source.set_meter(None);
+        metrics_source.set_host(None);
     }
 
     /// Run the capture pause in the billing-safe order: flush guest data while
@@ -1522,6 +1550,7 @@ impl FirecrackerSandbox {
         usage_meter: &mut Option<SandboxUsageMeter>,
         usage_checkpoint: &mut Option<UsageMeterCheckpoint>,
         usage_source: &UsageReadSource,
+        metrics_source: &MetricsSource,
     ) -> Result<()>
     where
         F: std::future::Future<Output = Result<()>>,
@@ -1534,15 +1563,17 @@ impl FirecrackerSandbox {
             usage_meter,
             usage_checkpoint,
             usage_source,
+            metrics_source,
         );
         Ok(())
     }
 
     /// Drop the balloon controller. No PATCH may race a pause or snapshot,
-    /// and the registry's status handle must not outlive the live controller.
+    /// and neither registry handle may outlive the live controller.
     fn stop_memory_controller(&mut self) {
         self.memory_controller = None;
         self.usage_source.set_memory(None);
+        self.metrics_source.set_guest_memory(None);
     }
 
     /// Hand the pause-time checkpoint to the paused-state record that is
@@ -1779,6 +1810,7 @@ impl FirecrackerSandbox {
             &mut self.usage_meter,
             &mut self.usage_checkpoint,
             &self.usage_source,
+            &self.metrics_source,
         )
         .await?;
 
@@ -2341,6 +2373,11 @@ impl FirecrackerSandbox {
             usage_meter_expected: false,
             usage_source,
             _usage_source_registration: usage_source_registration,
+            metrics_source: MetricsSource::new(
+                i32::try_from(vcpu_count).unwrap_or(i32::MAX),
+                i64::from(mem_size_mib) * 1024 * 1024,
+            ),
+            metrics_registration: None,
             vcpu_count,
             mem_size_mib,
         })
@@ -5132,6 +5169,7 @@ mod tests {
             &mut sandbox.usage_meter,
             &mut sandbox.usage_checkpoint,
             &sandbox.usage_source,
+            &sandbox.metrics_source,
         )
         .await?;
         let frozen = sandbox

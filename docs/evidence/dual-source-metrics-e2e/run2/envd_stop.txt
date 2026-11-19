@@ -1,0 +1,2 @@
+envd_pid=1047 state_after_stop=T
+mode=sigstop

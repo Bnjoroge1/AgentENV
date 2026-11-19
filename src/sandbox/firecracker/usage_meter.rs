@@ -39,6 +39,8 @@ use std::time::{Duration, Instant, SystemTime};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 
+use crate::sandbox::HostMetricReading;
+
 /// Firecracker metering schema version returned in `SandboxUsage.meterVersion`.
 pub(crate) const METER_VERSION: u32 = 1;
 
@@ -643,8 +645,13 @@ struct MemoryGauges {
     swap_bytes: u64,
     /// Max sampled `residentBytes`, kept monotonic across incarnations —
     /// unlike raw `VmHWM`, this starts at zero on registration so a reused
-    /// warm-pool process's pre-sandbox history never leaks into it.
+    /// warm-pool process's pre-sandbox history never leaks into it. Billing
+    /// only: metrics reads never drain it.
     peak_resident_bytes: u64,
+    /// Max sampled `residentBytes` since the last metrics read. Drained by
+    /// [`UsageMeter::take_host_reading`], never persisted, and never used by
+    /// the billing snapshot.
+    window_peak_resident_bytes: u64,
     high_water_bytes: u64,
 }
 
@@ -705,6 +712,7 @@ impl UsageMeter {
                 shmem_bytes: first_sample.shmem_bytes,
                 swap_bytes: first_sample.swap_bytes,
                 peak_resident_bytes: first_sample.resident_bytes,
+                window_peak_resident_bytes: first_sample.resident_bytes,
                 high_water_bytes: first_sample.high_water_bytes,
             },
             sampling: SamplingStats::default(),
@@ -772,6 +780,10 @@ impl UsageMeter {
         self.memory.swap_bytes = sample.swap_bytes;
         self.memory.peak_resident_bytes =
             self.memory.peak_resident_bytes.max(sample.resident_bytes);
+        self.memory.window_peak_resident_bytes = self
+            .memory
+            .window_peak_resident_bytes
+            .max(sample.resident_bytes);
         self.memory.high_water_bytes = self.memory.high_water_bytes.max(sample.high_water_bytes);
         self.sampled_at = Some(sample.wall_at);
     }
@@ -816,6 +828,7 @@ impl UsageMeter {
         self.memory.file_bytes = 0;
         self.memory.shmem_bytes = 0;
         self.memory.swap_bytes = 0;
+        self.memory.window_peak_resident_bytes = 0;
         self.current_pid = None;
         self.current_starttime_ticks = None;
         self.state = MeterLifecycleState::Paused;
@@ -841,6 +854,10 @@ impl UsageMeter {
         self.memory.peak_resident_bytes = self
             .memory
             .peak_resident_bytes
+            .max(first_sample.resident_bytes);
+        self.memory.window_peak_resident_bytes = self
+            .memory
+            .window_peak_resident_bytes
             .max(first_sample.resident_bytes);
         self.memory.high_water_bytes = self
             .memory
@@ -873,6 +890,7 @@ impl UsageMeter {
         self.memory.file_bytes = 0;
         self.memory.shmem_bytes = 0;
         self.memory.swap_bytes = 0;
+        self.memory.window_peak_resident_bytes = 0;
         self.current_pid = None;
         self.current_starttime_ticks = None;
         self.state = MeterLifecycleState::Terminated;
@@ -1025,6 +1043,25 @@ impl UsageMeter {
     /// running.
     pub fn mark_running_since(&mut self, at: Instant) {
         self.running_since = Some(at);
+    }
+
+    /// Host fields for one metrics sample: current gauges, cumulative CPU
+    /// usec, and the resident peak observed since the previous call (which
+    /// this call resets). The all-time `peakResidentBytes` in
+    /// [`Self::snapshot`] is billing state and is never touched here.
+    pub fn take_host_reading(&mut self) -> HostMetricReading {
+        let private_bytes = self
+            .memory
+            .anon_bytes
+            .saturating_add(self.memory.shmem_bytes)
+            .saturating_add(self.memory.swap_bytes);
+        HostMetricReading {
+            cpu_usage_usec: self.cpu.usage_usec(),
+            resident_bytes: self.memory.resident_bytes,
+            private_bytes,
+            resident_peak_bytes: std::mem::take(&mut self.memory.window_peak_resident_bytes)
+                .max(self.memory.resident_bytes),
+        }
     }
 
     pub fn snapshot(&self, now: Instant) -> UsageSnapshot {
@@ -2185,5 +2222,64 @@ mod tests {
         meter.resume_new_process(pid2, sample_at(&clock, 1, 0, 0, 0, 0));
         clock.advance(Duration::from_secs(3));
         assert_eq!(meter.snapshot(clock.instant()).running_ms, 8000);
+    }
+
+    #[test]
+    fn host_reading_window_peak_resets_without_touching_the_billing_peak() {
+        let clock = FakeClock::new();
+        let pid = Pid::from_raw(100);
+        let mut meter = UsageMeter::new(
+            Duration::from_secs(1),
+            pid,
+            sample_at(&clock, 1, 0, 0, 1_000_000, 400_000),
+        );
+        clock.advance(Duration::from_secs(1));
+        meter.observe(
+            sample_at(&clock, 1, 10_000, 5_000, 3_000_000, 900_000),
+            true,
+        );
+        clock.advance(Duration::from_secs(1));
+        meter.observe(
+            sample_at(&clock, 1, 20_000, 10_000, 1_500_000, 500_000),
+            true,
+        );
+
+        let reading = meter.take_host_reading();
+        assert_eq!(reading.resident_peak_bytes, 3_000_000);
+        assert_eq!(reading.resident_bytes, 1_500_000);
+        assert_eq!(reading.private_bytes, 500_000);
+        assert_eq!(reading.cpu_usage_usec, 30_000);
+
+        // The window peak is drained; the current gauge is still reported.
+        let drained = meter.take_host_reading();
+        assert_eq!(drained.resident_peak_bytes, 1_500_000);
+        assert_eq!(drained.resident_bytes, 1_500_000);
+
+        state_preserved_peak(&meter, 3_000_000);
+    }
+
+    #[test]
+    fn host_reading_window_peak_is_zero_while_paused() {
+        let clock = FakeClock::new();
+        let pid = Pid::from_raw(100);
+        let mut meter = UsageMeter::new(
+            Duration::from_secs(1),
+            pid,
+            sample_at(&clock, 1, 0, 0, 2_000_000, 1_000_000),
+        );
+        clock.advance(Duration::from_secs(1));
+        meter.finalize_for_pause(None, clock.instant());
+        let reading = meter.take_host_reading();
+        assert_eq!(reading.resident_bytes, 0);
+        assert_eq!(reading.resident_peak_bytes, 0);
+    }
+
+    fn state_preserved_peak(meter: &UsageMeter, expected: u64) {
+        // The all-time billing peak is a separate field, untouched by both
+        // `take_host_reading` calls above.
+        assert_eq!(
+            meter.snapshot(Instant::now()).memory.peak_resident_bytes,
+            expected
+        );
     }
 }

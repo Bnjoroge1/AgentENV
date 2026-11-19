@@ -1,0 +1,1161 @@
+{
+  "label": "cpu_idle_before",
+  "at": "2026-11-09T22:23:34Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:23:34.313416570Z",
+    "timestampUnix": 1794263014,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 0,
+    "hostMemResident": 61145088,
+    "hostMemPrivate": 57323520,
+    "hostMemResidentPeak": 61145088,
+    "guestCpuPct": 0.0,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_busy_1",
+  "at": "2026-11-09T22:23:34Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:23:34.313416570Z",
+    "timestampUnix": 1794263014,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 0,
+    "hostMemResident": 61145088,
+    "hostMemPrivate": 57323520,
+    "hostMemResidentPeak": 61145088,
+    "guestCpuPct": 0.0,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_busy_2",
+  "at": "2026-11-09T22:23:44Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:23:44.124525487Z",
+    "timestampUnix": 1794263024,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 10090000,
+    "hostCpuPct": 51.421303,
+    "hostMemResident": 280748032,
+    "hostMemPrivate": 276918272,
+    "hostMemResidentPeak": 280748032,
+    "guestMemUsed": 201367552,
+    "guestMemUsedPeak": 201367552,
+    "guestMemCache": 22446080,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 49.49,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_busy_3",
+  "at": "2026-11-09T22:23:54Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:23:54.126761075Z",
+    "timestampUnix": 1794263034,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 20250000,
+    "hostCpuPct": 50.788643,
+    "hostMemResident": 282128384,
+    "hostMemPrivate": 278298624,
+    "hostMemResidentPeak": 282128384,
+    "guestMemUsed": 201707520,
+    "guestMemUsedPeak": 201707520,
+    "guestMemCache": 21770240,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 50.33,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_busy_4",
+  "at": "2026-11-09T22:24:04Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:24:04.127438904Z",
+    "timestampUnix": 1794263044,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 30420000,
+    "hostCpuPct": 50.846554,
+    "hostMemResident": 279719936,
+    "hostMemPrivate": 275890176,
+    "hostMemResidentPeak": 282173440,
+    "guestMemUsed": 192929792,
+    "guestMemUsedPeak": 192929792,
+    "guestMemCache": 10907648,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 50.38,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_busy_5",
+  "at": "2026-11-09T22:24:14Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:24:14.125832993Z",
+    "timestampUnix": 1794263054,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 40610000,
+    "hostCpuPct": 50.958187,
+    "hostMemResident": 279457792,
+    "hostMemPrivate": 275628032,
+    "hostMemResidentPeak": 279719936,
+    "guestMemUsed": 195874816,
+    "guestMemUsedPeak": 195874816,
+    "guestMemCache": 10948608,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 50.5,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_busy_6",
+  "at": "2026-11-09T22:24:24Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:24:24.131416497Z",
+    "timestampUnix": 1794263064,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 50800000,
+    "hostCpuPct": 50.921566,
+    "hostMemResident": 280559616,
+    "hostMemPrivate": 276729856,
+    "hostMemResidentPeak": 280559616,
+    "guestMemUsed": 194359296,
+    "guestMemUsedPeak": 196276224,
+    "guestMemCache": 12812288,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 50.45,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_busy_7",
+  "at": "2026-11-09T22:24:34Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:24:34.125308640Z",
+    "timestampUnix": 1794263074,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 60970000,
+    "hostCpuPct": 50.881077,
+    "hostMemResident": 279785472,
+    "hostMemPrivate": 275955712,
+    "hostMemResidentPeak": 280571904,
+    "guestMemUsed": 191475712,
+    "guestMemUsedPeak": 192266240,
+    "guestMemCache": 7458816,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 50.48,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cpu_idle_after",
+  "at": "2026-11-09T22:25:04Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:04.130261168Z",
+    "timestampUnix": 1794263104,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 63000000,
+    "hostCpuPct": 1.7996061,
+    "hostMemResident": 281026560,
+    "hostMemPrivate": 277196800,
+    "hostMemResidentPeak": 281026560,
+    "guestMemUsed": 192163840,
+    "guestMemUsedPeak": 192798720,
+    "guestMemCache": 7897088,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.8,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_before",
+  "at": "2026-11-09T22:25:05Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:04.130261168Z",
+    "timestampUnix": 1794263104,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 63000000,
+    "hostCpuPct": 1.7996061,
+    "hostMemResident": 281026560,
+    "hostMemPrivate": 277196800,
+    "hostMemResidentPeak": 281026560,
+    "guestMemUsed": 192163840,
+    "guestMemUsedPeak": 192798720,
+    "guestMemCache": 7897088,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.8,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_1",
+  "at": "2026-11-09T22:25:05Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:04.130261168Z",
+    "timestampUnix": 1794263104,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 63000000,
+    "hostCpuPct": 1.7996061,
+    "hostMemResident": 281026560,
+    "hostMemPrivate": 277196800,
+    "hostMemResidentPeak": 281026560,
+    "guestMemUsed": 192163840,
+    "guestMemUsedPeak": 192798720,
+    "guestMemCache": 7897088,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.8,
+    "guestDiskUsed": 3589836800,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_2",
+  "at": "2026-11-09T22:25:15Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:14.128550414Z",
+    "timestampUnix": 1794263114,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 65030000,
+    "hostCpuPct": 10.151736,
+    "hostMemResident": 2439008256,
+    "hostMemPrivate": 2435178496,
+    "hostMemResidentPeak": 2441027584,
+    "guestMemUsed": 2381422592,
+    "guestMemUsedPeak": 2381422592,
+    "guestMemCache": 20733952,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 9.04,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_3",
+  "at": "2026-11-09T22:25:25Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:24.126677920Z",
+    "timestampUnix": 1794263124,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 65370000,
+    "hostCpuPct": 1.7003185,
+    "hostMemResident": 2436911104,
+    "hostMemPrivate": 2433081344,
+    "hostMemResidentPeak": 2439008256,
+    "guestMemUsed": 2366603264,
+    "guestMemUsedPeak": 2366930944,
+    "guestMemCache": 10604544,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.95,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_4",
+  "at": "2026-11-09T22:25:35Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:34.126177528Z",
+    "timestampUnix": 1794263134,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 65790000,
+    "hostCpuPct": 2.100105,
+    "hostMemResident": 2435403776,
+    "hostMemPrivate": 2431574016,
+    "hostMemResidentPeak": 2436911104,
+    "guestMemUsed": 2364682240,
+    "guestMemUsedPeak": 2364682240,
+    "guestMemCache": 6995968,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 1.05,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_5",
+  "at": "2026-11-09T22:25:45Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:44.131536773Z",
+    "timestampUnix": 1794263144,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 66250000,
+    "hostCpuPct": 2.298768,
+    "hostMemResident": 2435534848,
+    "hostMemPrivate": 2431705088,
+    "hostMemResidentPeak": 2435534848,
+    "guestMemUsed": 2360586240,
+    "guestMemUsedPeak": 2361999360,
+    "guestMemCache": 4378624,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 1.3,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_6",
+  "at": "2026-11-09T22:25:55Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:25:54.125280215Z",
+    "timestampUnix": 1794263154,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 66700000,
+    "hostCpuPct": 2.2514083,
+    "hostMemResident": 311414784,
+    "hostMemPrivate": 307585024,
+    "hostMemResidentPeak": 1825284096,
+    "guestMemUsed": 222232576,
+    "guestMemUsedPeak": 224419840,
+    "guestMemCache": 3330048,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.7,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_7",
+  "at": "2026-11-09T22:26:05Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:26:04.125375274Z",
+    "timestampUnix": 1794263164,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 66930000,
+    "hostCpuPct": 1.149989,
+    "hostMemResident": 311513088,
+    "hostMemPrivate": 307683328,
+    "hostMemResidentPeak": 311513088,
+    "guestMemUsed": 222134272,
+    "guestMemUsedPeak": 222134272,
+    "guestMemCache": 5275648,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.4,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_window_8",
+  "at": "2026-11-09T22:26:15Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:26:14.125919619Z",
+    "timestampUnix": 1794263174,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 67200000,
+    "hostCpuPct": 1.3499266,
+    "hostMemResident": 311873536,
+    "hostMemPrivate": 308043776,
+    "hostMemResidentPeak": 311873536,
+    "guestMemUsed": 220839936,
+    "guestMemUsedPeak": 220839936,
+    "guestMemCache": 6758400,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.45,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_after_1",
+  "at": "2026-11-09T22:26:25Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:26:24.126485593Z",
+    "timestampUnix": 1794263184,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 67470000,
+    "hostCpuPct": 1.3499236,
+    "hostMemResident": 311349248,
+    "hostMemPrivate": 307519488,
+    "hostMemResidentPeak": 311873536,
+    "guestMemUsed": 214654976,
+    "guestMemUsedPeak": 220168192,
+    "guestMemCache": 2527232,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.55,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_after_2",
+  "at": "2026-11-09T22:26:35Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:26:34.124649434Z",
+    "timestampUnix": 1794263194,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 67750000,
+    "hostCpuPct": 1.4002571,
+    "hostMemResident": 308957184,
+    "hostMemPrivate": 305192960,
+    "hostMemResidentPeak": 311382016,
+    "guestMemUsed": 214962176,
+    "guestMemUsedPeak": 220848128,
+    "guestMemCache": 8777728,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.55,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "mem_after_3",
+  "at": "2026-11-09T22:26:45Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:26:44.130372641Z",
+    "timestampUnix": 1794263204,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 68020000,
+    "hostCpuPct": 1.3492279,
+    "hostMemResident": 306335744,
+    "hostMemPrivate": 302571520,
+    "hostMemResidentPeak": 308957184,
+    "guestMemUsed": 215801856,
+    "guestMemUsedPeak": 217120768,
+    "guestMemCache": 10792960,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.7,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_before",
+  "at": "2026-11-09T22:26:55Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:26:54.131390063Z",
+    "timestampUnix": 1794263214,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 68360000,
+    "hostCpuPct": 1.6998271,
+    "hostMemResident": 306073600,
+    "hostMemPrivate": 302309376,
+    "hostMemResidentPeak": 306073600,
+    "guestMemUsed": 215687168,
+    "guestMemUsedPeak": 216068096,
+    "guestMemCache": 10670080,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.7,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_1",
+  "at": "2026-11-09T22:26:55Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:26:54.131390063Z",
+    "timestampUnix": 1794263214,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 68360000,
+    "hostCpuPct": 1.6998271,
+    "hostMemResident": 306073600,
+    "hostMemPrivate": 302309376,
+    "hostMemResidentPeak": 306073600,
+    "guestMemUsed": 215687168,
+    "guestMemUsedPeak": 216068096,
+    "guestMemCache": 10670080,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.7,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_2",
+  "at": "2026-11-09T22:27:05Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:27:04.128433162Z",
+    "timestampUnix": 1794263224,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 70180000,
+    "hostCpuPct": 9.102692,
+    "hostMemResident": 756228096,
+    "hostMemPrivate": 752463872,
+    "hostMemResidentPeak": 1961566208,
+    "guestMemUsed": 332996608,
+    "guestMemUsedPeak": 332996608,
+    "guestMemCache": 1086554112,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 6.87,
+    "guestDiskUsed": 5200486400,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_3",
+  "at": "2026-11-09T22:27:16Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:27:14.132537955Z",
+    "timestampUnix": 1794263234,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 70540000,
+    "hostCpuPct": 1.7992615,
+    "hostMemResident": 339853312,
+    "hostMemPrivate": 336089088,
+    "hostMemResidentPeak": 758497280,
+    "guestMemUsed": 232144896,
+    "guestMemUsedPeak": 233381888,
+    "guestMemCache": 8286208,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.75,
+    "guestDiskUsed": 5200486400,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_4",
+  "at": "2026-11-09T22:27:26Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:27:24.130651942Z",
+    "timestampUnix": 1794263244,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 70920000,
+    "hostCpuPct": 1.9003584,
+    "hostMemResident": 339886080,
+    "hostMemPrivate": 336121856,
+    "hostMemResidentPeak": 339886080,
+    "guestMemUsed": 231702528,
+    "guestMemUsedPeak": 231702528,
+    "guestMemCache": 9285632,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.85,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_5",
+  "at": "2026-11-09T22:27:36Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:27:34.124673020Z",
+    "timestampUnix": 1794263254,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 71280000,
+    "hostCpuPct": 1.8010769,
+    "hostMemResident": 339361792,
+    "hostMemPrivate": 335597568,
+    "hostMemResidentPeak": 339886080,
+    "guestMemUsed": 229724160,
+    "guestMemUsedPeak": 231968768,
+    "guestMemCache": 10489856,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.6,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_6",
+  "at": "2026-11-09T22:27:46Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:27:44.129019981Z",
+    "timestampUnix": 1794263264,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 71590000,
+    "hostCpuPct": 1.5493265,
+    "hostMemResident": 339361792,
+    "hostMemPrivate": 335597568,
+    "hostMemResidentPeak": 339361792,
+    "guestMemUsed": 229724160,
+    "guestMemUsedPeak": 232017920,
+    "guestMemCache": 10760192,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.85,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_7",
+  "at": "2026-11-09T22:27:56Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:27:54.128079043Z",
+    "timestampUnix": 1794263274,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 71960000,
+    "hostCpuPct": 1.8501742,
+    "hostMemResident": 335429632,
+    "hostMemPrivate": 331665408,
+    "hostMemResidentPeak": 339361792,
+    "guestMemUsed": 224780288,
+    "guestMemUsedPeak": 229679104,
+    "guestMemCache": 5451776,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.8,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_8",
+  "at": "2026-11-09T22:28:06Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:28:04.127076752Z",
+    "timestampUnix": 1794263284,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 72350000,
+    "hostCpuPct": 1.9501954,
+    "hostMemResident": 335462400,
+    "hostMemPrivate": 331698176,
+    "hostMemResidentPeak": 335462400,
+    "guestMemUsed": 224399360,
+    "guestMemUsedPeak": 225853440,
+    "guestMemCache": 9363456,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.8,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "cache_window_9",
+  "at": "2026-11-09T22:28:16Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:28:14.139458658Z",
+    "timestampUnix": 1794263294,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 72730000,
+    "hostCpuPct": 1.8976504,
+    "hostMemResident": 335462400,
+    "hostMemPrivate": 331698176,
+    "hostMemResidentPeak": 335462400,
+    "guestMemUsed": 223309824,
+    "guestMemUsedPeak": 227180544,
+    "guestMemCache": 2764800,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.8,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_before",
+  "at": "2026-11-09T22:28:26Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:28:24.124966884Z",
+    "timestampUnix": 1794263304,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 73030000,
+    "hostCpuPct": 1.5021769,
+    "hostMemResident": 335462400,
+    "hostMemPrivate": 331698176,
+    "hostMemResidentPeak": 335462400,
+    "guestMemUsed": 226148352,
+    "guestMemUsedPeak": 227246080,
+    "guestMemCache": 9940992,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.7,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_stopped_1",
+  "at": "2026-11-09T22:28:31Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:28:24.124966884Z",
+    "timestampUnix": 1794263304,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 73030000,
+    "hostCpuPct": 1.5021769,
+    "hostMemResident": 335462400,
+    "hostMemPrivate": 331698176,
+    "hostMemResidentPeak": 335462400,
+    "guestMemUsed": 226148352,
+    "guestMemUsedPeak": 227246080,
+    "guestMemCache": 9940992,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.7,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_stopped_2",
+  "at": "2026-11-09T22:28:39Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:28:34.125729373Z",
+    "timestampUnix": 1794263314,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 73290000,
+    "hostCpuPct": 1.2999009,
+    "hostMemResident": 331005952,
+    "hostMemPrivate": 327241728,
+    "hostMemResidentPeak": 335462400,
+    "guestMemUsed": 228544512,
+    "guestMemUsedPeak": 228544512,
+    "guestMemCache": 11816960,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.5,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_stopped_3",
+  "at": "2026-11-09T22:28:47Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:28:44.126475187Z",
+    "timestampUnix": 1794263324,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 73550000,
+    "hostCpuPct": 1.299903,
+    "hostMemResident": 331005952,
+    "hostMemPrivate": 327241728,
+    "hostMemResidentPeak": 331005952,
+    "guestMemUsed": 226791424,
+    "guestMemUsedPeak": 226791424,
+    "guestMemCache": 5304320,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.55,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_stopped_4",
+  "at": "2026-11-09T22:28:55Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:28:54.124555331Z",
+    "timestampUnix": 1794263334,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 73840000,
+    "hostCpuPct": 1.4502784,
+    "hostMemResident": 330592256,
+    "hostMemPrivate": 326828032,
+    "hostMemResidentPeak": 331005952,
+    "guestMemUsed": 226217984,
+    "guestMemUsedPeak": 226664448,
+    "guestMemCache": 9547776,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.55,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_restored_1",
+  "at": "2026-11-09T22:29:23Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:14.129066188Z",
+    "timestampUnix": 1794263354,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 74500000,
+    "hostCpuPct": 1.5498375,
+    "hostMemResident": 330350592,
+    "hostMemPrivate": 326586368,
+    "hostMemResidentPeak": 330350592,
+    "guestMemUsed": 222089216,
+    "guestMemUsedPeak": 224825344,
+    "guestMemCache": 5402624,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.55,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_restored_2",
+  "at": "2026-11-09T22:29:32Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:24.127728797Z",
+    "timestampUnix": 1794263364,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 74890000,
+    "hostCpuPct": 1.9502608,
+    "hostMemResident": 330350592,
+    "hostMemPrivate": 326586368,
+    "hostMemResidentPeak": 330350592,
+    "guestMemUsed": 227852288,
+    "guestMemUsedPeak": 228278272,
+    "guestMemCache": 4476928,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.85,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "envd_restored_3",
+  "at": "2026-11-09T22:29:40Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:34.125410079Z",
+    "timestampUnix": 1794263374,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 75180000,
+    "hostCpuPct": 1.4503362,
+    "hostMemResident": 330350592,
+    "hostMemPrivate": 326586368,
+    "hostMemResidentPeak": 330350592,
+    "guestMemUsed": 225210368,
+    "guestMemUsedPeak": 230150144,
+    "guestMemCache": 5337088,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.65,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "billing_mid_1",
+  "at": "2026-11-09T22:29:48Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:44.128369192Z",
+    "timestampUnix": 1794263384,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 75560000,
+    "hostCpuPct": 1.899438,
+    "hostMemResident": 330354688,
+    "hostMemPrivate": 326590464,
+    "hostMemResidentPeak": 330354688,
+    "guestMemUsed": 231100416,
+    "guestMemUsedPeak": 231100416,
+    "guestMemCache": 10797056,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.9,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "billing_mid_2",
+  "at": "2026-11-09T22:29:48Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:44.128369192Z",
+    "timestampUnix": 1794263384,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 75560000,
+    "hostCpuPct": 1.899438,
+    "hostMemResident": 330354688,
+    "hostMemPrivate": 326590464,
+    "hostMemResidentPeak": 330354688,
+    "guestMemUsed": 231100416,
+    "guestMemUsedPeak": 231100416,
+    "guestMemCache": 10797056,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.9,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "billing_mid_3",
+  "at": "2026-11-09T22:29:48Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:44.128369192Z",
+    "timestampUnix": 1794263384,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 75560000,
+    "hostCpuPct": 1.899438,
+    "hostMemResident": 330354688,
+    "hostMemPrivate": 326590464,
+    "hostMemResidentPeak": 330354688,
+    "guestMemUsed": 231100416,
+    "guestMemUsedPeak": 231100416,
+    "guestMemCache": 10797056,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.9,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_before",
+  "at": "2026-11-09T22:29:48Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:44.128369192Z",
+    "timestampUnix": 1794263384,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 75560000,
+    "hostCpuPct": 1.899438,
+    "hostMemResident": 330354688,
+    "hostMemPrivate": 326590464,
+    "hostMemResidentPeak": 330354688,
+    "guestMemUsed": 231100416,
+    "guestMemUsedPeak": 231100416,
+    "guestMemCache": 10797056,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.9,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_1",
+  "at": "2026-11-09T22:29:48Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:44.128369192Z",
+    "timestampUnix": 1794263384,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 75560000,
+    "hostCpuPct": 1.899438,
+    "hostMemResident": 330354688,
+    "hostMemPrivate": 326590464,
+    "hostMemResidentPeak": 330354688,
+    "guestMemUsed": 231100416,
+    "guestMemUsedPeak": 231100416,
+    "guestMemCache": 10797056,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 0.9,
+    "guestDiskUsed": 3589869568,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_2",
+  "at": "2026-11-09T22:29:56Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:29:54.133910863Z",
+    "timestampUnix": 1794263394,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 76780000,
+    "hostCpuPct": 6.0966215,
+    "hostMemResident": 1392308224,
+    "hostMemPrivate": 1388544000,
+    "hostMemResidentPeak": 1392308224,
+    "guestMemUsed": 773992448,
+    "guestMemUsedPeak": 773992448,
+    "guestMemCache": 16371712,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 5.16,
+    "guestDiskUsed": 3589873664,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_3",
+  "at": "2026-11-09T22:30:04Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:30:04.130336924Z",
+    "timestampUnix": 1794263404,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 78480000,
+    "hostCpuPct": 8.503039,
+    "hostMemResident": 3013091328,
+    "hostMemPrivate": 3009327104,
+    "hostMemResidentPeak": 3013091328,
+    "guestMemUsed": 2221543424,
+    "guestMemUsedPeak": 2221543424,
+    "guestMemCache": 8884224,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 7.67,
+    "guestDiskUsed": 3589873664,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_4",
+  "at": "2026-11-09T22:30:12Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:30:04.130336924Z",
+    "timestampUnix": 1794263404,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 78480000,
+    "hostCpuPct": 8.503039,
+    "hostMemResident": 3013091328,
+    "hostMemPrivate": 3009327104,
+    "hostMemResidentPeak": 3013091328,
+    "guestMemUsed": 2221543424,
+    "guestMemUsedPeak": 2221543424,
+    "guestMemCache": 8884224,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 7.67,
+    "guestDiskUsed": 3589873664,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_5",
+  "at": "2026-11-09T22:30:20Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:30:14.126632758Z",
+    "timestampUnix": 1794263414,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 79830000,
+    "hostCpuPct": 6.7525015,
+    "hostMemResident": 4229771264,
+    "hostMemPrivate": 4226007040,
+    "hostMemResidentPeak": 4229771264,
+    "guestMemUsed": 3462225920,
+    "guestMemUsedPeak": 3462225920,
+    "guestMemCache": 13856768,
+    "guestOomKills": 0,
+    "guestAllocStalls": 0,
+    "guestCpuPct": 5.97,
+    "guestDiskUsed": 3589873664,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_6",
+  "at": "2026-11-09T22:30:28Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:30:24.130847722Z",
+    "timestampUnix": 1794263424,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 80400000,
+    "hostCpuPct": 2.8487992,
+    "hostMemResident": 1296371712,
+    "hostMemPrivate": 1292607488,
+    "hostMemResidentPeak": 4229771264,
+    "guestMemUsed": 218546176,
+    "guestMemUsedPeak": 218546176,
+    "guestMemCache": 9359360,
+    "guestOomKills": 1,
+    "guestAllocStalls": 19,
+    "guestCpuPct": 0.9,
+    "guestDiskUsed": 3589873664,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_7",
+  "at": "2026-11-09T22:30:36Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:30:34.128722438Z",
+    "timestampUnix": 1794263434,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 80820000,
+    "hostCpuPct": 2.1004465,
+    "hostMemResident": 317263872,
+    "hostMemPrivate": 313499648,
+    "hostMemResidentPeak": 1296371712,
+    "guestMemUsed": 220078080,
+    "guestMemUsedPeak": 220078080,
+    "guestMemCache": 8343552,
+    "guestOomKills": 1,
+    "guestAllocStalls": 19,
+    "guestCpuPct": 0.85,
+    "guestDiskUsed": 3589873664,
+    "guestDiskTotal": 67628847104
+  }
+}
+{
+  "label": "oom_window_8",
+  "at": "2026-11-09T22:30:44Z",
+  "sample": {
+    "timestamp": "2026-11-09T22:30:44.125049422Z",
+    "timestampUnix": 1794263444,
+    "cpuCount": 2,
+    "memTotal": 4294967296,
+    "hostCpuUsec": 81120000,
+    "hostCpuPct": 1.5005511,
+    "hostMemResident": 317263872,
+    "hostMemPrivate": 313499648,
+    "hostMemResidentPeak": 317263872,
+    "guestMemUsed": 219369472,
+    "guestMemUsedPeak": 228323328,
+    "guestMemCache": 5234688,
+    "guestOomKills": 1,
+    "guestAllocStalls": 19,
+    "guestCpuPct": 0.75,
+    "guestDiskUsed": 3589873664,
+    "guestDiskTotal": 67628847104
+  }
+}

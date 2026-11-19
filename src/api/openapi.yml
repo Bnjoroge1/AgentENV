@@ -753,17 +753,21 @@ components:
           type: boolean
 
     SandboxMetric:
-      description: Metric entry with timestamp and line
+      description: >-
+        One resource sample of a running sandbox. Host fields are measured by
+        the node from the VMM process and are always present; a sample is never
+        dropped because a guest source is unavailable. Guest fields are
+        optional estimates reported by the guest and must not be used for
+        billing. Metrics are never a billing source.
       required:
         - timestamp
         - timestampUnix
         - cpuCount
-        - cpuUsedPct
-        - memUsed
         - memTotal
-        - memCache
-        - diskUsed
-        - diskTotal
+        - hostCpuUsec
+        - hostMemResident
+        - hostMemPrivate
+        - hostMemResidentPeak
       properties:
         timestamp:
           type: string
@@ -777,31 +781,83 @@ components:
         cpuCount:
           type: integer
           format: int32
-          description: Number of CPU cores
-        cpuUsedPct:
-          type: number
-          format: float
-          description: CPU usage percentage
-        memUsed:
-          type: integer
-          format: int64
-          description: Memory used in bytes
+          description: Number of vCPUs the sandbox was configured with
         memTotal:
           type: integer
           format: int64
-          description: Total memory in bytes
-        memCache:
+          description: Guest memory the sandbox was configured with, in bytes
+        hostCpuUsec:
           type: integer
           format: int64
-          description: Cached memory (page cache) in bytes
-        diskUsed:
+          description: >-
+            Cumulative host CPU time consumed by the VMM process, in
+            microseconds. Host-measured.
+        hostCpuPct:
+          type: number
+          format: float
+          description: >-
+            Average host CPU percentage over the window since the previous
+            sample, across the configured vCPUs. Omitted on the first sample of
+            a meter generation. Host-measured.
+        hostMemResident:
           type: integer
           format: int64
-          description: Disk used in bytes
-        diskTotal:
+          description: >-
+            Resident bytes of the VMM process (VmRSS + VmSwap). Host-measured.
+        hostMemPrivate:
           type: integer
           format: int64
-          description: Total disk space in bytes
+          description: >-
+            Bytes only this sandbox holds (anonymous, shared-memory, and
+            swapped pages). Host-measured.
+        hostMemResidentPeak:
+          type: integer
+          format: int64
+          description: >-
+            Largest host resident bytes observed since the previous metrics
+            read. Host-measured, resets on read.
+        guestMemUsed:
+          type: integer
+          format: int64
+          description: >-
+            Guest used memory (total minus available) from balloon statistics.
+            Guest-reported estimate; absent when balloon statistics are
+            unavailable or stale.
+        guestMemUsedPeak:
+          type: integer
+          format: int64
+          description: >-
+            Largest guest used memory observed since the previous metrics read.
+            Guest-reported estimate; resets on read.
+        guestMemCache:
+          type: integer
+          format: int64
+          description: >-
+            Guest page cache from balloon statistics (disk_caches). Guest-reported.
+        guestOomKills:
+          type: integer
+          format: int64
+          description: >-
+            Cumulative guest OOM kills from balloon statistics. Guest-reported.
+        guestAllocStalls:
+          type: integer
+          format: int64
+          description: >-
+            Cumulative guest allocation stalls from balloon statistics.
+            Guest-reported.
+        guestCpuPct:
+          type: number
+          format: float
+          description: >-
+            Guest CPU usage percentage reported by envd. Guest-reported.
+        guestDiskUsed:
+          type: integer
+          format: int64
+          description: Guest filesystem used bytes reported by envd. Guest-reported.
+        guestDiskTotal:
+          type: integer
+          format: int64
+          description: Guest filesystem total bytes reported by envd. Guest-reported.
 
     SandboxVolumeMount:
       type: object

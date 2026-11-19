@@ -1,0 +1,23 @@
+samples: 51
+PASS  1 CPU busy hostCpuPct peak=51.4 (expected ~50, 25..75)
+PASS  1 guestCpuPct peak=50.5 close to host peak=51.4 (delta<=25)
+PASS  1 idle hostCpuPct max=1.8 (<10)
+PASS  2 guestMemUsedPeak max=2.22 GiB (>=2 GiB)
+PASS  2 hostMemResidentPeak max=2.27 GiB (>=2 GiB)
+PASS  2 guestMemUsed after free min=0.20 GiB (<1 GiB)
+PASS  2 hostMemResident during hold max=2.27 GiB (>=2 GiB)
+INFO  2 hostMemResident after free max=0.29 GiB (free page reporting; peak preserved in hostMemResidentPeak)
+PASS  win hostMemResidentPeak resets between metrics reads
+PASS  win guestMemUsedPeak resets between metrics reads
+PASS  3 guestMemCache max=1.01 GiB (>=1 GiB)
+PASS  3 guestMemUsed stays low during cache fill max=0.31 GiB (<2 GiB)
+PASS  4 host fields present in all 4 envd-stopped samples
+PASS  4 guestDisk fields absent in all 4 envd-stopped samples (4/4)
+PASS  4 guestDisk fields return after resume (3/3)
+PASS  4 balloon fields present while envd stopped (4/4)
+PASS  5 guestOomKills 0 -> 1 (incremented)
+PASS  6 cpu.usageUsec monotonic 75720000 -> 75730000
+PASS  6 peakResidentBytes not reset 2441027584 -> 2441027584
+PASS  6 meterGeneration unchanged (1)
+
+19/19 assertions passed

@@ -65,6 +65,44 @@ Counters are **cumulative** and monotonic inside one `meterGeneration`, so a
 consumer bills a period as `reading(end) − reading(start)`. A lost or
 duplicated API call can therefore never inflate or deflate usage.
 
+## Sandbox metrics are dual-source, and never billing
+
+`GET /sandboxes/{sandboxID}/metrics` (and the batch
+`GET /sandboxes/metrics?sandbox_ids=...`) returns samples built from up to
+three sources. A sample is never dropped because a guest source is missing:
+the host half always exists for a running sandbox.
+
+| Field group | Source | Present |
+|---|---|---|
+| `hostCpuUsec`, `hostMemResident`, `hostMemPrivate`, `hostMemResidentPeak`, `hostCpuPct` | The same 1 Hz `/proc` meter that feeds `/usage` | Always, while the sandbox runs |
+| `guestMemUsed`, `guestMemUsedPeak`, `guestMemCache`, `guestOomKills`, `guestAllocStalls` | Firecracker balloon statistics (`total_memory - available_memory`, `disk_caches`, counters) | Only when the statistics queue is live and its last sample is younger than `2 * stats_interval_s` |
+| `guestCpuPct`, `guestDiskUsed`, `guestDiskTotal` | envd inside the guest | Only when envd answers within the 200 ms metrics timeout |
+
+`cpuCount` and `memTotal` are the configured vCPU count and guest memory.
+
+`hostCpuPct` is the average over the window since the previous sample:
+`ΔcpuUsec / Δwall / cpuCount * 100`, so one fully busy vCPU on a 2-vCPU
+sandbox reads about 50%. The first sample of a meter generation omits it,
+because there is no previous reading to difference against.
+
+`hostMemResidentPeak` and `guestMemUsedPeak` are **window** peaks: the largest
+value observed since the previous metrics read (1 s resolution for the host
+peak, `stats_interval_s` for the guest peak), drained by that read. The
+all-time `peakResidentBytes` of `/usage` is a separate billing field and is
+never reset by a metrics read. The two memory sources answer different
+questions: guest page cache and free pages explain why the guest thinks it
+uses little memory, while `hostMemResident` shows the host pages the VMM still
+retains; a guest that frees 2 GiB can report low `guestMemUsed` while
+`hostMemResident` stays high until the guest returns the pages.
+
+Metrics never move the balloon: the controller's statistics-only loop runs
+even when `[memory_autoscaling] enabled = false`, but it only `PATCH`es
+`/balloon` in `enforce` mode. Nothing in the metrics path is a billing input:
+billing reads only `/usage`, whose counters are host-observed and
+guest-untrusted by construction. Host fields come from the same sampler that
+feeds `/usage`; a node that disables `[usage_metering]` has no host fields to
+report, so it emits no metrics samples either.
+
 ## Lifecycle rules
 
 - The meter starts when the sandbox starts and takes its CPU baseline at that

@@ -3845,17 +3845,25 @@ impl From<crate::sandbox::SandboxUsage> for models::SandboxUsage {
 
 impl From<crate::sandbox::SandboxMetric> for models::SandboxMetric {
     fn from(sample: crate::sandbox::SandboxMetric) -> Self {
-        Self::new(
-            sample.timestamp,
-            sample.timestamp.timestamp(),
-            sample.cpu_count,
-            sample.cpu_used_pct,
-            sample.mem_used,
-            sample.mem_total,
-            sample.mem_cache,
-            sample.disk_used,
-            sample.disk_total,
-        )
+        Self {
+            timestamp: sample.timestamp,
+            timestamp_unix: sample.timestamp.timestamp(),
+            cpu_count: sample.cpu_count,
+            mem_total: sample.mem_total,
+            host_cpu_usec: sample.host_cpu_usec,
+            host_cpu_pct: sample.host_cpu_pct,
+            host_mem_resident: sample.host_mem_resident,
+            host_mem_private: sample.host_mem_private,
+            host_mem_resident_peak: sample.host_mem_resident_peak,
+            guest_mem_used: sample.guest_mem_used,
+            guest_mem_used_peak: sample.guest_mem_used_peak,
+            guest_mem_cache: sample.guest_mem_cache,
+            guest_oom_kills: sample.guest_oom_kills,
+            guest_alloc_stalls: sample.guest_alloc_stalls,
+            guest_cpu_pct: sample.guest_cpu_pct,
+            guest_disk_used: sample.guest_disk_used,
+            guest_disk_total: sample.guest_disk_total,
+        }
     }
 }
 
