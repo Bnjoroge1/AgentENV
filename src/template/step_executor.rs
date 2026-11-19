@@ -28,6 +28,9 @@ impl TemplateStepExecutor {
         logger: &super::logs::BuildLogger,
     ) -> Result<CommandContext> {
         let mut context = initial_context;
+        // Build arguments reach RUN steps only. They are never exported into
+        // the context, which the template keeps, so their values are not stored.
+        let mut build_args: HashMap<String, String> = HashMap::new();
 
         debug!("executing template build steps");
         // On failure, reason.step must carry the 1-based step number, the way
@@ -44,6 +47,9 @@ impl TemplateStepExecutor {
             match &step.kind {
                 TemplateBuildStepKind::Env { key, value } => {
                     context = context.with_env_var(key.clone(), value.clone());
+                }
+                TemplateBuildStepKind::Arg { key, value } => {
+                    build_args.insert(key.clone(), value.clone());
                 }
                 TemplateBuildStepKind::Workdir { path } => {
                     let resolved = resolve_workdir(&context.workdir, &path.to_string_lossy());
@@ -73,15 +79,11 @@ impl TemplateStepExecutor {
                     context = context.with_labels(labels);
                 }
                 TemplateBuildStepKind::Run { cmd } => {
-                    self.run_step(
-                        sandbox,
-                        &context.workdir,
-                        &context.env_vars,
-                        cmd,
-                        step_no,
-                        logger,
-                    )
-                    .await?;
+                    // ENV values win over build arguments of the same name, as in Docker.
+                    let mut envs = build_args.clone();
+                    envs.extend(context.env_vars.clone());
+                    self.run_step(sandbox, &context.workdir, &envs, cmd, step_no, logger)
+                        .await?;
                 }
             }
         }
@@ -183,6 +185,7 @@ fn resolve_workdir(current: &str, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use anyhow::{anyhow, Result};
@@ -307,6 +310,73 @@ mod tests {
             )
             .await
             .expect("steps should execute without error")
+    }
+
+    /// Records the environment each command runs with.
+    #[derive(Default)]
+    struct EnvRecordingSandbox {
+        envs: Mutex<Vec<HashMap<String, String>>>,
+    }
+
+    #[async_trait(?Send)]
+    impl SandboxExecutor for EnvRecordingSandbox {
+        fn executor(&self) -> Result<Executor> {
+            Err(anyhow!("not used"))
+        }
+        async fn run_command_with_opts(
+            &self,
+            _cmd: &str,
+            _args: &[&str],
+            opts: &ProcessOpts,
+        ) -> Result<ProcessOutput> {
+            self.envs
+                .lock()
+                .expect("envs mutex should not be poisoned")
+                .push(opts.envs.clone());
+            Ok(ProcessOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            })
+        }
+        async fn start_process(
+            &self,
+            _cmd: &str,
+            _args: &[&str],
+            _opts: &ProcessOpts,
+        ) -> Result<ProcessHandle> {
+            Err(anyhow!("not used"))
+        }
+    }
+
+    #[tokio::test]
+    async fn build_arguments_reach_run_steps_but_not_the_template_context() {
+        let sandbox = EnvRecordingSandbox::default();
+        let steps = vec![
+            TemplateBuildStep::env("MODE", "release"),
+            TemplateBuildStep::arg("TOKEN", "hunter2"),
+            TemplateBuildStep::run("use-token"),
+        ];
+
+        let context = TemplateStepExecutor::new()
+            .execute(
+                &sandbox,
+                &steps,
+                CommandContext::default(),
+                &Default::default(),
+            )
+            .await
+            .expect("steps should execute");
+
+        let envs = sandbox.envs.lock().unwrap().clone();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].get("TOKEN").map(String::as_str), Some("hunter2"));
+        assert_eq!(envs[0].get("MODE").map(String::as_str), Some("release"));
+        assert!(!context.env_vars.contains_key("TOKEN"));
+        assert_eq!(
+            context.env_vars.get("MODE").map(String::as_str),
+            Some("release")
+        );
     }
 
     #[tokio::test]

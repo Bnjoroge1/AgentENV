@@ -1,13 +1,14 @@
 use crate::client::{
-    templates::{build_status, Template},
+    templates::{build_status, RebuildRefused, Template},
     Client,
 };
 use crate::output::{self, Format};
 use crate::progress::{format_elapsed, BuildProgress};
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Args as ClapArgs, Subcommand};
 use std::{
+    collections::BTreeMap,
     thread,
     time::{Duration, Instant},
 };
@@ -40,6 +41,22 @@ enum Sub {
         #[arg(add = crate::commands::completion::add_pending_template_candidates())]
         template: String,
     },
+    /// Rebuild a template under the node's current guest kernel. Its name moves
+    /// to the new build once that build is ready.
+    Rebuild {
+        /// Template name or ID; leave it out with --all
+        #[arg(add = crate::commands::completion::add_any_template_candidates())]
+        template: Option<String>,
+        /// Value for a build argument the template uses, as NAME=VALUE; repeatable
+        #[arg(long = "build-arg", value_name = "NAME=VALUE", conflicts_with = "all")]
+        build_args: Vec<String>,
+        /// Rebuild every template, oldest first
+        #[arg(long, conflicts_with = "template")]
+        all: bool,
+        /// With --all, rebuild only templates built under a kernel other than the node's default
+        #[arg(long = "stale-kernel", requires = "all")]
+        stale_kernel: bool,
+    },
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -48,6 +65,12 @@ pub fn run(args: Args) -> Result<()> {
         Sub::List { output } => list(&client, output::resolve(output)),
         Sub::Delete { template } => delete(&client, &template),
         Sub::Watch { template } => watch(&client, &template),
+        Sub::Rebuild {
+            template,
+            build_args,
+            all,
+            stale_kernel,
+        } => rebuild(&client, template, &build_args, all, stale_kernel),
     }
 }
 
@@ -309,6 +332,121 @@ fn format_build_failure_reason(reason: crate::client::templates::BuildStatusReas
     }
 }
 
+/// Parses repeated `NAME=VALUE` build arguments. The values go to the server
+/// with the rebuild request and are not stored there.
+fn parse_build_args(args: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut parsed = BTreeMap::new();
+    for arg in args {
+        let (name, value) = arg
+            .split_once('=')
+            .with_context(|| format!("build argument '{arg}' must be NAME=VALUE"))?;
+        ensure!(!name.is_empty(), "build argument '{arg}' has no name");
+        parsed.insert(name.to_string(), value.to_string());
+    }
+    Ok(parsed)
+}
+
+fn rebuild(
+    client: &Client,
+    template: Option<String>,
+    build_args: &[String],
+    all: bool,
+    stale_kernel: bool,
+) -> Result<()> {
+    if all {
+        return rebuild_all(client, stale_kernel);
+    }
+    let Some(template) = template else {
+        bail!("name or ID of a template is required, or pass --all");
+    };
+    let build_args = parse_build_args(build_args)?;
+    rebuild_one(client, &template, &build_args, &template)
+}
+
+/// Rebuilds every template, or with `stale_only` only those built under another
+/// kernel than the node's default. Each rebuild finishes before the next one
+/// starts. Templates the server refuses are skipped; the run fails if any
+/// rebuild fails.
+fn rebuild_all(client: &Client, stale_only: bool) -> Result<()> {
+    let queue = rebuild_queue(client.list_templates()?, stale_only);
+    if queue.is_empty() {
+        println!("No templates to rebuild.");
+        return Ok(());
+    }
+    let (mut rebuilt, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+    for (index, template) in queue.iter().enumerate() {
+        let name = display_name(template);
+        println!(
+            "[{}/{}] {name} ({})",
+            index + 1,
+            queue.len(),
+            template.template_id
+        );
+        match rebuild_one(client, &template.template_id, &BTreeMap::new(), &name) {
+            Ok(()) => rebuilt += 1,
+            Err(error) if error.downcast_ref::<RebuildRefused>().is_some() => {
+                skipped += 1;
+                println!("  skipped: {error}");
+            }
+            Err(error) => {
+                failed += 1;
+                println!("  failed: {error:#}");
+            }
+        }
+    }
+    println!("{rebuilt} rebuilt, {skipped} skipped, {failed} failed.");
+    if failed > 0 {
+        bail!("{failed} template(s) failed to rebuild");
+    }
+    Ok(())
+}
+
+/// Starts one rebuild and waits for its build to finish.
+fn rebuild_one(
+    client: &Client,
+    template: &str,
+    build_args: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<()> {
+    let started = client.rebuild_template(template, build_args)?;
+    let progress = BuildProgress::with_steps(true, 6)?;
+    wait_for_build(
+        client,
+        &started.template_id,
+        &started.build_id,
+        name,
+        None,
+        &progress,
+        None,
+    )
+}
+
+/// The templates `--all` rebuilds, oldest first. A base template is always
+/// created before the templates built on it, so each base is rebuilt before the
+/// templates that depend on it.
+fn rebuild_queue(templates: Vec<Template>, stale_only: bool) -> Vec<Template> {
+    let mut queue: Vec<Template> = templates
+        .into_iter()
+        .filter(|template| !stale_only || template.kernel_is_default == Some(false))
+        .collect();
+    queue.sort_by_key(|template| {
+        template
+            .created_at
+            .as_deref()
+            .and_then(|created| DateTime::parse_from_rfc3339(created).ok())
+    });
+    queue
+}
+
+fn display_name(template: &Template) -> String {
+    template
+        .names
+        .first()
+        .or(template.aliases.first())
+        .cloned()
+        .unwrap_or_else(|| template.template_id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +470,49 @@ mod tests {
         assert_eq!(kernel_label(&current), "6.18.0-preloop3");
         assert_eq!(kernel_label(&stale), "6.1.175 (stale)");
         assert_eq!(kernel_label(&unknown), "unknown");
+    }
+
+    fn template_ids(templates: &[Template]) -> Vec<&str> {
+        templates.iter().map(|t| t.template_id.as_str()).collect()
+    }
+
+    #[test]
+    fn stale_filter_keeps_only_templates_built_under_another_kernel() {
+        let stale = template(serde_json::json!({
+            "templateID": "stale", "buildID": "stale", "kernelIsDefault": false,
+        }));
+        let current = template(serde_json::json!({
+            "templateID": "current", "buildID": "current", "kernelIsDefault": true,
+        }));
+        let unknown = template(serde_json::json!({"templateID": "unknown", "buildID": "unknown"}));
+
+        let queue = rebuild_queue(vec![current, unknown, stale], true);
+
+        assert_eq!(template_ids(&queue), ["stale"]);
+    }
+
+    #[test]
+    fn rebuild_queue_orders_by_instant_not_by_text() {
+        // As text, "...01.500Z" sorts before "...01Z", but it is the later instant.
+        let base = template(serde_json::json!({
+            "templateID": "base", "buildID": "base", "createdAt": "2026-11-01T00:00:01Z",
+        }));
+        let child = template(serde_json::json!({
+            "templateID": "child", "buildID": "child", "createdAt": "2026-11-01T00:00:01.500Z",
+        }));
+
+        let queue = rebuild_queue(vec![child, base], false);
+
+        assert_eq!(template_ids(&queue), ["base", "child"]);
+    }
+
+    #[test]
+    fn build_args_split_on_the_first_equals_sign() {
+        let parsed = parse_build_args(&["TOKEN=a=b".to_string(), "EMPTY=".to_string()]).unwrap();
+
+        assert_eq!(parsed.get("TOKEN").map(String::as_str), Some("a=b"));
+        assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+        assert!(parse_build_args(&["NOVALUE".to_string()]).is_err());
+        assert!(parse_build_args(&["=value".to_string()]).is_err());
     }
 }

@@ -1550,6 +1550,18 @@ components:
           description: Ready check command to execute in the template after the build
           type: string
 
+    TemplateRebuildRequest:
+      type: object
+      properties:
+        buildArgs:
+          type: object
+          description: >
+            Values for the build arguments the template was built with, by name.
+            Every name the template uses must be supplied. Values are used for
+            this rebuild only and are never stored.
+          additionalProperties:
+            type: string
+
     LogLevel:
       type: string
       description: State of the sandbox
@@ -3438,6 +3450,51 @@ paths:
           description: The template was deleted successfully
         "401":
           $ref: "#/components/responses/401"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /templates/{templateID}/rebuild:
+    post:
+      summary: Rebuild template
+      description: >
+        Replay the template's recorded build under the node's current default
+        guest kernel. The replacement takes the template name once it is ready,
+        and the build it replaces is superseded: it stays readable by ID and
+        leaves template listings. Refused with 409 when the template has no
+        recorded build recipe, when it was built from a Dockerfile (the build
+        context exists only on the client that ran it), when a build argument
+        has no value in the request, or when its base template is still on a
+        stale kernel.
+      tags: [templates]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/templateID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TemplateRebuildRequest"
+      responses:
+        "202":
+          description: The rebuild was requested successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateRequestResponseV3"
+        "400":
+          $ref: "#/components/responses/400"
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
         "409":
           $ref: "#/components/responses/409"
         "500":

@@ -279,7 +279,7 @@ impl TemplateBuilder {
             base,
             cpu_config_json: self.current_cpu_config(),
             virtualization_mode: ConfigManager::global_config().virtualization_mode,
-            build_source: spec.build_source_ref().cloned(),
+            build_source: spec.recorded_build_source(),
         })
     }
 
@@ -354,7 +354,7 @@ impl TemplateBuilder {
             },
             cpu_config_json: self.current_cpu_config(),
             virtualization_mode: base_mode,
-            build_source: spec.build_source_ref().cloned(),
+            build_source: spec.recorded_build_source(),
         })
     }
 

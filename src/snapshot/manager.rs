@@ -14,8 +14,9 @@ use super::types::SNAPSHOT_ARTIFACT_LAYOUT;
 use crate::p2p::P2pTransport;
 use crate::repository::Repository;
 use crate::snapshot::{
-    ManagedLayer, OverlaybdLayerRef, RunnableSnapshot, SandboxSnapshotManifest, SnapshotId,
-    SnapshotListFilter, SnapshotPublicationStatus, SnapshotPublishMetadata, SnapshotRecord,
+    ManagedLayer, OverlaybdLayerRef, RunnableSnapshot, SandboxSnapshotManifest, SnapshotAlias,
+    SnapshotId, SnapshotListFilter, SnapshotPublicationStatus, SnapshotPublishMetadata,
+    SnapshotRecord,
 };
 
 /// Concurrency limit for publishing snapshot artifacts to P2P after commit.
@@ -515,6 +516,19 @@ impl SnapshotManager {
         reason: crate::snapshot::TemplateBuildErrorReason,
     ) -> crate::repository::RepositoryResult<()> {
         self.repository.mark_build_error(id, reason).await
+    }
+
+    /// Moves template `alias` from build `old` to its replacement `new` and
+    /// supersedes `old`; see [`SnapshotCatalog::replace_template_alias`].
+    pub async fn replace_template_alias(
+        &self,
+        alias: &SnapshotAlias,
+        old: &SnapshotId,
+        new: &SnapshotId,
+    ) -> crate::repository::RepositoryResult<()> {
+        self.repository
+            .replace_template_alias(alias, old, new)
+            .await
     }
 }
 

@@ -9,6 +9,7 @@ mod snapshots;
 mod storage;
 mod template;
 mod template_helpers;
+mod template_rebuild;
 mod volumes;
 
 use std::sync::Arc;

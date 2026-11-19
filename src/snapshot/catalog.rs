@@ -47,6 +47,9 @@ pub struct SnapshotListFilter {
     ///
     /// Sandbox records never match this field.
     pub template_statuses: Option<Vec<TemplateBuildStatus>>,
+    /// Hides template records that a rebuild superseded. Readers that must see
+    /// every snapshot, such as garbage collection and sandboxes, leave it unset.
+    pub hide_superseded: bool,
 }
 
 impl SnapshotListFilter {
@@ -142,6 +145,17 @@ pub trait SnapshotCatalog {
     /// name cannot be taken by another writer while the capture publishes.
     /// Rejects a record that is already committed or is neither shape.
     async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord>;
+
+    /// Moves template `alias` from the build `old` to its replacement `new`,
+    /// then marks `old` as superseded by `new`. Fails when the name no longer
+    /// belongs to `old` or `new` is not a finished build, and then changes
+    /// nothing.
+    async fn replace_template_alias(
+        &self,
+        alias: &SnapshotAlias,
+        old: &SnapshotId,
+        new: &SnapshotId,
+    ) -> RepositoryResult<()>;
 }
 
 #[async_trait]
@@ -199,6 +213,15 @@ impl<R: Repository + ?Sized> SnapshotCatalog for R {
             }
         }
         Ok(record)
+    }
+
+    async fn replace_template_alias(
+        &self,
+        alias: &SnapshotAlias,
+        old: &SnapshotId,
+        new: &SnapshotId,
+    ) -> RepositoryResult<()> {
+        swap_template_alias(self, alias, old, new).await
     }
 
     async fn publish(
@@ -549,6 +572,7 @@ fn new_committed_record(
         committed: Some(committed),
         publication: None,
         deleting: false,
+        superseded_by: None,
     }
 }
 
@@ -692,6 +716,156 @@ where
         )
         .await?;
     Ok(())
+}
+
+/// Moves `alias` from the build `old` to its replacement `new`, then
+/// supersedes `old`. The alias document is the commit point: once it names
+/// `new`, the name resolves to the replacement. The replacement then takes the
+/// name on its record, and `old` drops it. Both follow-up writes are
+/// idempotent, so calling again with the same pair finishes an interrupted
+/// swap. If the replacement cannot take the name, the alias goes back to `old`.
+async fn swap_template_alias<R>(
+    repository: &R,
+    alias: &SnapshotAlias,
+    old: &SnapshotId,
+    new: &SnapshotId,
+) -> RepositoryResult<()>
+where
+    R: Repository + ?Sized,
+{
+    if old == new {
+        return Err(RepositoryError::InvalidRequest {
+            reason: format!("template build '{new}' cannot supersede itself"),
+        });
+    }
+    let replacement = read_record(repository, new).await?;
+    if !replacement.is_some_and(|record| record.committed.is_some() && !record.deleting) {
+        return Err(RepositoryError::InvalidRequest {
+            reason: format!("replacement build '{new}' is not finished"),
+        });
+    }
+    let owner = repository
+        .get_document(DocumentKey::SnapshotAlias(alias.clone()))
+        .await?;
+    match owner
+        .as_deref()
+        .map(|bytes| decode_alias(alias, bytes))
+        .transpose()?
+    {
+        // An earlier call already moved the name.
+        Some(current) if &current == new => {}
+        Some(current) if &current == old => {
+            if !compare_and_swap_alias(repository, alias, old, new).await? {
+                return Err(alias_moved(alias, old));
+            }
+        }
+        Some(current) => return Err(alias_conflict(alias, current, new)),
+        None => return Err(alias_moved(alias, old)),
+    }
+    if let Err(error) = set_record_alias(repository, new, alias).await {
+        if let Err(rollback) = compare_and_swap_alias(repository, alias, new, old).await {
+            warn!(alias = %alias, snapshot_id = %new, error = %rollback, "failed to return alias to the previous build");
+        }
+        return Err(error);
+    }
+    if let Err(error) = supersede_record(repository, alias, old, new).await {
+        // The name already moved, so the swap stands. A retry marks `old`.
+        warn!(alias = %alias, snapshot_id = %old, error = %error, "template name moved, but the previous build was not marked superseded");
+    }
+    Ok(())
+}
+
+fn alias_moved(alias: &SnapshotAlias, old: &SnapshotId) -> RepositoryError {
+    RepositoryError::InvalidRequest {
+        reason: format!("alias '{alias}' no longer names build '{old}'"),
+    }
+}
+
+/// Points `alias` at `to` if it currently points at `from`. Returns whether it did.
+async fn compare_and_swap_alias<R>(
+    repository: &R,
+    alias: &SnapshotAlias,
+    from: &SnapshotId,
+    to: &SnapshotId,
+) -> RepositoryResult<bool>
+where
+    R: Repository + ?Sized,
+{
+    let expected = encode_alias(from)?;
+    let expected_now = expected.clone();
+    let claimed = encode_alias(to)?;
+    let previous = repository
+        .update_document(
+            DocumentKey::SnapshotAlias(alias.clone()),
+            Box::new(move |current| {
+                Ok(if current == Some(expected.as_slice()) {
+                    DocumentChange::Put(claimed.clone())
+                } else {
+                    DocumentChange::Keep
+                })
+            }),
+        )
+        .await?;
+    Ok(previous.as_deref() == Some(expected_now.as_slice()))
+}
+
+/// Gives the replacement build the name on its own record.
+async fn set_record_alias<R>(
+    repository: &R,
+    id: &SnapshotId,
+    alias: &SnapshotAlias,
+) -> RepositoryResult<()>
+where
+    R: Repository + ?Sized,
+{
+    let now = now_unix_ms();
+    let alias = alias.clone();
+    update_record(repository, id, move |id, record| {
+        let mut record = record.filter(|record| !record.deleting).ok_or_else(|| {
+            RepositoryError::SnapshotNotFound {
+                lookup: id.to_string(),
+            }
+        })?;
+        if record.alias.as_ref() == Some(&alias) {
+            return Ok((None, ()));
+        }
+        record.alias = Some(alias.clone());
+        record.updated_at_unix_ms = now;
+        Ok((Some(record), ()))
+    })
+    .await
+    .map(|((), _)| ())
+}
+
+/// Marks `old` as superseded by `new`, dropping the name it handed to `new`.
+async fn supersede_record<R>(
+    repository: &R,
+    alias: &SnapshotAlias,
+    old: &SnapshotId,
+    new: &SnapshotId,
+) -> RepositoryResult<()>
+where
+    R: Repository + ?Sized,
+{
+    let now = now_unix_ms();
+    let alias = alias.clone();
+    let new = new.clone();
+    update_record(repository, old, move |_, record| {
+        let Some(mut record) = record.filter(|record| !record.deleting) else {
+            return Ok((None, ()));
+        };
+        if record.superseded_by.as_ref() == Some(&new) {
+            return Ok((None, ()));
+        }
+        record.superseded_by = Some(new.clone());
+        if record.alias.as_ref() == Some(&alias) {
+            record.alias = None;
+        }
+        record.updated_at_unix_ms = now;
+        Ok((Some(record), ()))
+    })
+    .await
+    .map(|((), _)| ())
 }
 
 /// The snapshot that owns `alias`, including one being deleted, removing the
@@ -840,6 +1014,10 @@ fn matches_filter(record: &SnapshotRecord, filter: &SnapshotListFilter) -> bool 
         if !statuses.contains(&build.status) {
             return false;
         };
+    }
+
+    if filter.hide_superseded && record.superseded_by.is_some() {
+        return false;
     }
 
     true
@@ -1382,5 +1560,139 @@ mod tests {
         std::fs::remove_file(snapshot_dir.join(id.to_string())).unwrap();
         repository.delete(&id.to_string()).await.unwrap();
         assert!(read_record(repository, &id).await.unwrap().is_none());
+    }
+
+    /// A committed template build, named or unnamed.
+    async fn template_build(repository: &dyn Repository, alias: Option<&str>) -> SnapshotId {
+        committed(repository, alias, SnapshotPublishSource::Template)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replace_template_alias_moves_the_name_and_supersedes_the_old_build() {
+        let tempdir = TempDir::new().unwrap();
+        let repository = repository(tempdir.path());
+        let repository = repository.as_ref();
+        let alias = SnapshotAlias::parse("app").unwrap();
+        let old = template_build(repository, Some("app")).await;
+        let new = template_build(repository, None).await;
+
+        repository
+            .replace_template_alias(&alias, &old, &new)
+            .await
+            .unwrap();
+        // A retry after the swap finished changes nothing and still succeeds.
+        repository
+            .replace_template_alias(&alias, &old, &new)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repository.resolve_alias("app").await.unwrap(),
+            Some(new.clone())
+        );
+        let old_record = repository.get(&old.to_string()).await.unwrap().unwrap();
+        assert_eq!(old_record.superseded_by, Some(new.clone()));
+        assert_eq!(old_record.alias, None);
+        let new_record = repository.get(&new.to_string()).await.unwrap().unwrap();
+        assert_eq!(new_record.alias, Some(alias));
+        assert_eq!(new_record.superseded_by, None);
+
+        let visible = SnapshotListFilter {
+            hide_superseded: true,
+            ..SnapshotListFilter::templates()
+        };
+        assert_eq!(listed(repository, visible).await, vec![new.clone()]);
+        assert_eq!(
+            listed(repository, SnapshotListFilter::templates())
+                .await
+                .len(),
+            2
+        );
+        // The superseded build stays readable by ID.
+        assert!(repository.get(&old.to_string()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn replace_template_alias_refuses_a_name_that_moved_to_another_build() {
+        let tempdir = TempDir::new().unwrap();
+        let repository = repository(tempdir.path());
+        let repository = repository.as_ref();
+        let alias = SnapshotAlias::parse("app").unwrap();
+        let old = template_build(repository, Some("app")).await;
+        let first = template_build(repository, None).await;
+        let second = template_build(repository, None).await;
+        repository
+            .replace_template_alias(&alias, &old, &first)
+            .await
+            .unwrap();
+
+        let error = repository
+            .replace_template_alias(&alias, &old, &second)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            RepositoryError::AliasConflict { ref existing, .. } if *existing == first
+        ));
+        assert_eq!(
+            repository.resolve_alias("app").await.unwrap(),
+            Some(first.clone())
+        );
+        let second_record = repository.get(&second.to_string()).await.unwrap().unwrap();
+        assert_eq!(second_record.alias, None);
+    }
+
+    #[tokio::test]
+    async fn replace_template_alias_refuses_an_unfinished_replacement_and_keeps_the_name() {
+        let tempdir = TempDir::new().unwrap();
+        let repository = repository(tempdir.path());
+        let repository = repository.as_ref();
+        let alias = SnapshotAlias::parse("app").unwrap();
+        let old = template_build(repository, Some("app")).await;
+        let waiting = SnapshotId::generate();
+        repository
+            .create(SnapshotRecord::template_waiting(
+                waiting.clone(),
+                None,
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+
+        for replacement in [waiting, SnapshotId::generate()] {
+            let error = repository
+                .replace_template_alias(&alias, &old, &replacement)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, RepositoryError::InvalidRequest { .. }));
+        }
+
+        assert_eq!(
+            repository.resolve_alias("app").await.unwrap(),
+            Some(old.clone())
+        );
+        let old_record = repository.get(&old.to_string()).await.unwrap().unwrap();
+        assert_eq!(old_record.superseded_by, None);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_superseded_build_leaves_its_replacement_named() {
+        let tempdir = TempDir::new().unwrap();
+        let repository = repository(tempdir.path());
+        let repository = repository.as_ref();
+        let alias = SnapshotAlias::parse("app").unwrap();
+        let old = template_build(repository, Some("app")).await;
+        let new = template_build(repository, None).await;
+        repository
+            .replace_template_alias(&alias, &old, &new)
+            .await
+            .unwrap();
+
+        repository.delete(&old.to_string()).await.unwrap();
+
+        assert_eq!(repository.resolve_alias("app").await.unwrap(), Some(new));
     }
 }

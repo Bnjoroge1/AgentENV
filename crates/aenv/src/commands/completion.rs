@@ -885,7 +885,7 @@ mod tests {
         let template = cmd
             .find_subcommand("template")
             .expect("`template` command exists");
-        for sub in ["watch", "delete"] {
+        for sub in ["watch", "delete", "rebuild"] {
             let arg = template
                 .find_subcommand(sub)
                 .unwrap_or_else(|| panic!("`template {sub}` exists"))

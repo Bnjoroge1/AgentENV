@@ -98,7 +98,7 @@ fn pipeline_error_is_internal(err: &TemplatePipelineError) -> bool {
     pipeline_build_error(err).code >= 500
 }
 
-fn handle_v2_pipeline_error(
+pub(super) fn handle_v2_pipeline_error(
     build_id: &SnapshotId,
     base_template: Option<&SnapshotAlias>,
     err: &TemplatePipelineError,
@@ -130,7 +130,7 @@ fn handle_v2_pipeline_error(
 }
 
 #[tracing::instrument(skip(api, registry_auth))]
-async fn resolve_template_rootfs_image(
+pub(super) async fn resolve_template_rootfs_image(
     api: &ApiImpl,
     requested_image: Option<&str>,
     registry_auth: Option<&crate::image::oci_image::RegistryAuth>,
@@ -149,6 +149,15 @@ async fn resolve_template_rootfs_image(
                 format!("{err:#}"),
             )
         })
+}
+
+/// The filter behind the template listings. Superseded builds stay readable by
+/// ID, but a rebuilt template is listed once, under its current build.
+pub(super) fn listed_templates() -> SnapshotListFilter {
+    SnapshotListFilter {
+        hide_superseded: true,
+        ..SnapshotListFilter::templates()
+    }
 }
 
 impl From<TemplateBuildStatus> for models::TemplateBuildStatus {
@@ -591,11 +600,7 @@ impl Templates<()> for ApiImpl {
         _claims: &Self::Claims,
         _query_params: &models::TemplatesGetQueryParams,
     ) -> Result<TemplatesGetResponse, ()> {
-        let records = match self
-            .snapshot_manager
-            .list(SnapshotListFilter::templates())
-            .await
-        {
+        let records = match self.snapshot_manager.list(listed_templates()).await {
             Ok(records) => records,
             Err(err) => {
                 return Ok(TemplatesGetResponse::Status500_ServerError(
@@ -636,11 +641,7 @@ impl Templates<()> for ApiImpl {
             None => PaginationCursor::new_descending(SystemTime::now(), SnapshotId::max()),
         };
 
-        let records = match self
-            .snapshot_manager
-            .list(SnapshotListFilter::templates())
-            .await
-        {
+        let records = match self.snapshot_manager.list(listed_templates()).await {
             Ok(records) => records,
             Err(err) => {
                 return Ok(V2TemplatesGetResponse::Status500_ServerError(
@@ -841,6 +842,36 @@ impl Templates<()> for ApiImpl {
                 Self::snapshot_manager_error(&err),
             )),
         }
+    }
+
+    async fn templates_template_id_rebuild_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        path_params: &models::TemplatesTemplateIdRebuildPostPathParams,
+        body: &models::TemplateRebuildRequest,
+    ) -> Result<TemplatesTemplateIdRebuildPostResponse, ()> {
+        let build_args = body.build_args.clone().unwrap_or_default();
+        Ok(
+            match self
+                .rebuild_template(&path_params.template_id, build_args)
+                .await
+            {
+                Ok(response) => {
+                    TemplatesTemplateIdRebuildPostResponse::Status202_TheRebuildWasRequestedSuccessfully(
+                        response,
+                    )
+                }
+                Err(err) => match err.code {
+                    400 => TemplatesTemplateIdRebuildPostResponse::Status400_BadRequest(err),
+                    404 => TemplatesTemplateIdRebuildPostResponse::Status404_NotFound(err),
+                    409 => TemplatesTemplateIdRebuildPostResponse::Status409_Conflict(err),
+                    _ => TemplatesTemplateIdRebuildPostResponse::Status500_ServerError(err),
+                },
+            },
+        )
     }
 
     async fn templates_template_id_get(
@@ -1130,6 +1161,7 @@ impl Templates<()> for ApiImpl {
                                 .with_build_source(TemplateBuildSource::Image {
                                     image_ref: resolved_rootfs.image_ref.clone(),
                                     image_digest: resolved_rootfs.image_digest.clone(),
+                                    recipe: None,
                                 });
                             match api
                                 .template_builder
@@ -1199,6 +1231,7 @@ impl Templates<()> for ApiImpl {
                             );
                             let spec = spec.with_build_source(TemplateBuildSource::Template {
                                 template_id: base_runnable.record().id.clone(),
+                                recipe: None,
                             });
                             match api
                                 .template_builder

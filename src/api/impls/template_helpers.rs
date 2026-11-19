@@ -214,13 +214,14 @@ impl From<&TemplateBuildSource> for models::TemplateBuildSourceInfo {
             TemplateBuildSource::Image {
                 image_ref,
                 image_digest,
+                ..
             } => {
                 let mut info = Self::new("image".to_string());
                 info.image_ref = Some(image_ref.clone());
                 info.image_digest = image_digest.clone();
                 info
             }
-            TemplateBuildSource::Template { template_id } => {
+            TemplateBuildSource::Template { template_id, .. } => {
                 let mut info = Self::new("template".to_string());
                 info.base_template_id = Some(template_id.to_string());
                 info
@@ -279,7 +280,11 @@ fn apply_e2b_template_step(
                         format!("{} template step requires a non-empty key", step.r_type),
                     ));
                 }
-                spec = spec.env(key.to_string(), pair[1].clone());
+                spec = if step.r_type.eq_ignore_ascii_case("ARG") {
+                    spec.arg(key.to_string(), pair[1].clone())
+                } else {
+                    spec.env(key.to_string(), pair[1].clone())
+                };
             }
         }
         "WORKDIR" => {
@@ -506,6 +511,7 @@ mod tests {
         committed.build_source = Some(TemplateBuildSource::Image {
             image_ref: "docker.io/library/ubuntu:24.04".to_string(),
             image_digest: Some(format!("sha256:{}", "b".repeat(64))),
+            recipe: None,
         });
         committed
     }

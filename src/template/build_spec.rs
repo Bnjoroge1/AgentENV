@@ -1,9 +1,13 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use super::{TemplateBuildError, TemplateBuildResult};
-use crate::snapshot::{CommandContext, SnapshotAlias, TemplateBuildSource};
+use crate::snapshot::{
+    CommandContext, RecordedBuildStep, RecordedBuildStepKind, SnapshotAlias, TemplateBuildRecipe,
+    TemplateBuildSource,
+};
 use crate::types::{ImageConfigs, SandboxResources};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,13 +35,36 @@ pub(crate) struct TemplateBuildStep {
 
 #[derive(Clone, Debug)]
 pub(crate) enum TemplateBuildStepKind {
-    Run { cmd: String },
-    Env { key: String, value: String },
-    Workdir { path: PathBuf },
-    User { value: String },
-    ExposedPort { port: String },
-    Volume { path: String },
-    Label { key: String, value: String },
+    Run {
+        cmd: String,
+    },
+    Env {
+        key: String,
+        value: String,
+    },
+    /// A build argument. Visible to RUN steps while the build runs, but never
+    /// exported into the template's runtime environment, so its value is not
+    /// persisted with the template.
+    Arg {
+        key: String,
+        value: String,
+    },
+    Workdir {
+        path: PathBuf,
+    },
+    User {
+        value: String,
+    },
+    ExposedPort {
+        port: String,
+    },
+    Volume {
+        path: String,
+    },
+    Label {
+        key: String,
+        value: String,
+    },
 }
 
 impl TemplateBuildStep {
@@ -52,6 +79,16 @@ impl TemplateBuildStep {
         Self {
             source_step: None,
             kind: TemplateBuildStepKind::Env {
+                key: key.into(),
+                value: value.into(),
+            },
+        }
+    }
+
+    pub(crate) fn arg(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            source_step: None,
+            kind: TemplateBuildStepKind::Arg {
                 key: key.into(),
                 value: value.into(),
             },
@@ -309,18 +346,141 @@ impl TemplateBuildSpec {
         self
     }
 
-    pub(crate) fn build_source_ref(&self) -> Option<&TemplateBuildSource> {
-        self.build_source.as_ref()
-    }
-
     pub(crate) fn overrides_startup(&self) -> bool {
         self.start_cmd.is_some() || self.ready_cmd.is_some()
     }
+
+    /// Appends a build-argument step. See [`TemplateBuildStepKind::Arg`].
+    pub fn arg(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.steps.push(TemplateBuildStep::arg(key, value));
+        self
+    }
+
+    /// The build source to publish with this build: the identity given to
+    /// `with_build_source`, plus the recipe the steps describe.
+    pub(crate) fn recorded_build_source(&self) -> Option<TemplateBuildSource> {
+        let recipe = TemplateBuildRecipe {
+            steps: self.steps.iter().map(RecordedBuildStep::from).collect(),
+            start_cmd: self.start_cmd.clone(),
+            ready_cmd: self.ready_cmd.clone(),
+            build_args: build_arg_names(&self.steps),
+        };
+        self.build_source
+            .clone()
+            .map(|source| source.with_recipe(recipe))
+    }
+
+    /// Replays a recorded recipe. Every build argument needs its value again,
+    /// because recipes never hold values.
+    pub(crate) fn with_recorded_recipe(
+        mut self,
+        recipe: &TemplateBuildRecipe,
+        build_args: &HashMap<String, String>,
+    ) -> TemplateBuildResult<Self> {
+        for recorded in &recipe.steps {
+            let kind = match &recorded.step {
+                RecordedBuildStepKind::Run { cmd } => {
+                    TemplateBuildStepKind::Run { cmd: cmd.clone() }
+                }
+                RecordedBuildStepKind::Env { key, value } => TemplateBuildStepKind::Env {
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+                RecordedBuildStepKind::Arg { name } => {
+                    let value = build_args.get(name).ok_or_else(|| {
+                        TemplateBuildError::invalid_input(format!(
+                            "build argument {name} needs a value to rebuild this template"
+                        ))
+                    })?;
+                    TemplateBuildStepKind::Arg {
+                        key: name.clone(),
+                        value: value.clone(),
+                    }
+                }
+                RecordedBuildStepKind::Workdir { path } => TemplateBuildStepKind::Workdir {
+                    path: PathBuf::from(path),
+                },
+                RecordedBuildStepKind::User { value } => TemplateBuildStepKind::User {
+                    value: value.clone(),
+                },
+                RecordedBuildStepKind::ExposedPort { port } => {
+                    TemplateBuildStepKind::ExposedPort { port: port.clone() }
+                }
+                RecordedBuildStepKind::Volume { path } => {
+                    TemplateBuildStepKind::Volume { path: path.clone() }
+                }
+                RecordedBuildStepKind::Label { key, value } => TemplateBuildStepKind::Label {
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+            };
+            self.steps.push(TemplateBuildStep {
+                kind,
+                source_step: recorded.source_step,
+            });
+        }
+        self.start_cmd = recipe.start_cmd.clone();
+        self.ready_cmd = recipe.ready_cmd.clone();
+        Ok(self)
+    }
+}
+
+impl From<&TemplateBuildStep> for RecordedBuildStep {
+    fn from(step: &TemplateBuildStep) -> Self {
+        let kind = match &step.kind {
+            TemplateBuildStepKind::Run { cmd } => RecordedBuildStepKind::Run { cmd: cmd.clone() },
+            TemplateBuildStepKind::Env { key, value } => RecordedBuildStepKind::Env {
+                key: key.clone(),
+                value: value.clone(),
+            },
+            // Only the name is recorded: the value can be a secret, and a
+            // rebuild is given it again.
+            TemplateBuildStepKind::Arg { key, .. } => {
+                RecordedBuildStepKind::Arg { name: key.clone() }
+            }
+            TemplateBuildStepKind::Workdir { path } => RecordedBuildStepKind::Workdir {
+                path: path.to_string_lossy().into_owned(),
+            },
+            TemplateBuildStepKind::User { value } => RecordedBuildStepKind::User {
+                value: value.clone(),
+            },
+            TemplateBuildStepKind::ExposedPort { port } => {
+                RecordedBuildStepKind::ExposedPort { port: port.clone() }
+            }
+            TemplateBuildStepKind::Volume { path } => {
+                RecordedBuildStepKind::Volume { path: path.clone() }
+            }
+            TemplateBuildStepKind::Label { key, value } => RecordedBuildStepKind::Label {
+                key: key.clone(),
+                value: value.clone(),
+            },
+        };
+        Self {
+            step: kind,
+            source_step: step.source_step,
+        }
+    }
+}
+
+/// Names of the build arguments the steps use, in first-use order, or `None`
+/// when no step is a build argument.
+fn build_arg_names(steps: &[TemplateBuildStep]) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    for step in steps {
+        if let TemplateBuildStepKind::Arg { key, .. } = &step.kind {
+            if !names.contains(key) {
+                names.push(key.clone());
+            }
+        }
+    }
+    (!names.is_empty()).then_some(names)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TemplateBuildSpec;
+    use std::collections::HashMap;
+
+    use super::*;
 
     #[test]
     fn getters_preserve_build_description() {
@@ -357,5 +517,90 @@ mod tests {
         assert_eq!(config.start_cmd_ref(), None);
         assert_eq!(config.ready_cmd_ref(), None);
         assert!(!config.overrides_startup());
+    }
+
+    #[test]
+    fn recorded_source_names_build_arguments_and_never_their_values() {
+        let spec = TemplateBuildSpec::new()
+            .with_build_source(TemplateBuildSource::Image {
+                image_ref: "registry.example/base:v1".to_string(),
+                image_digest: None,
+                recipe: None,
+            })
+            .arg("TOKEN", "hunter2")
+            .env("MODE", "release")
+            .arg("TOKEN", "hunter2")
+            .run("make install")
+            .start_cmd("serve");
+
+        let source = spec.recorded_build_source().expect("build source");
+        let json = serde_json::to_string(&source).unwrap();
+        let recipe = source.recipe().expect("recipe");
+
+        assert!(
+            !json.contains("hunter2"),
+            "build argument value persisted: {json}"
+        );
+        assert_eq!(recipe.build_args, Some(vec!["TOKEN".to_string()]));
+        assert_eq!(recipe.steps.len(), 4);
+        assert_eq!(recipe.start_cmd.as_deref(), Some("serve"));
+    }
+
+    #[test]
+    fn recorded_recipe_replays_with_supplied_build_argument_values() {
+        let identity = TemplateBuildSource::Template {
+            template_id: crate::types::SnapshotId::generate(),
+            recipe: None,
+        };
+        let original = TemplateBuildSpec::new()
+            .with_build_source(identity.clone())
+            .arg("TOKEN", "hunter2")
+            .run("echo $TOKEN")
+            .workdir("/srv")
+            .exposed_port("8080");
+        let recipe = original
+            .recorded_build_source()
+            .expect("build source")
+            .recipe()
+            .expect("recipe")
+            .clone();
+        let supplied = HashMap::from([("TOKEN".to_string(), "rotated".to_string())]);
+
+        let replayed = TemplateBuildSpec::new()
+            .with_build_source(identity)
+            .with_recorded_recipe(&recipe, &supplied)
+            .expect("replay");
+
+        assert!(matches!(
+            &replayed.steps()[0].kind,
+            TemplateBuildStepKind::Arg { value, .. } if value == "rotated"
+        ));
+        assert_eq!(
+            replayed.recorded_build_source().unwrap().recipe(),
+            Some(&recipe)
+        );
+    }
+
+    #[test]
+    fn replaying_a_recipe_needs_a_value_for_every_build_argument() {
+        let recipe = TemplateBuildRecipe {
+            steps: vec![RecordedBuildStep {
+                step: RecordedBuildStepKind::Arg {
+                    name: "TOKEN".to_string(),
+                },
+                source_step: None,
+            }],
+            build_args: Some(vec!["TOKEN".to_string()]),
+            ..TemplateBuildRecipe::default()
+        };
+
+        let error = TemplateBuildSpec::new()
+            .with_recorded_recipe(&recipe, &HashMap::new())
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, TemplateBuildError::InvalidInput { reason } if reason.contains("TOKEN")),
+            "{error:?}"
+        );
     }
 }

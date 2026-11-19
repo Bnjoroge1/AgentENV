@@ -1,7 +1,7 @@
 # Templates
 
 `aenv templates` is an alias for `aenv template`, including its `list`,
-`watch`, and `delete` subcommands.
+`watch`, `rebuild`, and `delete` subcommands.
 
 ## `aenv pull <image>`
 
@@ -78,3 +78,23 @@ Delete a template by name or ID. Alias: `aenv template rm`.
 aenv template delete my-ubuntu
 aenv template delete <template-id>
 ```
+
+## `aenv template rebuild`
+
+Rebuild a template under the node's current default guest kernel. The rebuild replays the template's recorded build, and the template's name moves to the new build once that build is ready. The command waits for each build to finish. See [Moving templates to a new kernel](../../deployment/guest-kernel-upgrade.md#moving-templates-to-a-new-kernel) for when a rebuild is refused.
+
+```bash
+aenv template rebuild my-app
+aenv template rebuild my-app --build-arg TOKEN=value
+aenv template rebuild --all
+aenv template rebuild --all --stale-kernel
+```
+
+| Flag | Description |
+|------|-------------|
+| `<template>` | Template name or ID. Leave it out with `--all`. |
+| `--build-arg NAME=VALUE` | Value for a build argument the template uses; repeatable. Used for this rebuild only and not stored. The value is visible in local process listings. Conflicts with `--all`. |
+| `--all` | Rebuild every template, oldest first, so a base template is rebuilt before the templates built on it. |
+| `--stale-kernel` | With `--all`, rebuild only templates whose KERNEL column shows `(stale)`. |
+
+With `--all`, each template is reported as `rebuilt`, `skipped` (the server refused the rebuild, and the reason is printed), or `failed`. The command exits `1` if any rebuild failed. Skipped templates do not fail the run.

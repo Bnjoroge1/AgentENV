@@ -148,6 +148,12 @@ digests — and is absent for legacy templates and for sandbox snapshots whose
 lineage has no recorded template build. Dockerfile build arguments are never
 recorded.
 
+Image and template builds also record a `recipe`, which is what a rebuild replays. It holds the ordered `steps` (`run`, `env`, `arg`, `workdir`, `user`, `exposed_port`, `volume`, `label`), `start_cmd`, `ready_cmd`, and `build_args`. An `arg` step records only the name of its build argument. `build_args` lists those names in first-use order and is present only when the build used build arguments. No build-argument value is written to a record: a rebuild takes the values from its request and does not persist them. `env` values are recorded, as they already are in the committed `context`. A record without a `recipe` was built before recipes were kept and cannot be rebuilt.
+
+A template record also carries `superseded_by`, set when a rebuild replaces the build under the same name. The replacement takes the alias, the superseded record drops its alias, and template listings hide it. It stays readable by ID.
+
+Build-argument values are visible to `run` steps while the template builds. They are not exported into the committed `context`, so sandboxes launched from the template do not see them. Templates built before this change exported them, and their `context.env_vars` still holds them.
+
 Repository records are the logical source of truth for committed snapshots. Build-time and runtime `image.json` files should not become committed truth unless they contain data that cannot be derived from committed metadata.
 
 ## Snapshot Runtime Resolution

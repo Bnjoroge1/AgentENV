@@ -344,6 +344,7 @@ mod tests {
         );
         committed.build_source = Some(crate::snapshot::TemplateBuildSource::Template {
             template_id: SnapshotId::generate(),
+            recipe: None,
         });
         let record = SnapshotRecord::mock_ready(committed);
 

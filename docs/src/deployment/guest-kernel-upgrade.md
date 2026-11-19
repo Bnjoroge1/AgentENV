@@ -323,6 +323,32 @@ To roll back, write the old ID back the same way. Keep both snapshots until the 
 
 `aenv template delete <id-or-alias>` removes the snapshot's catalog record, its alias if the alias still points to it, and `artifacts/{id}/`. It leaves `managed-layers/` in place because those objects are shared by digest. The code defers that cleanup to a separate GC, and this repository has no OSS GC. Each rebake therefore adds storage that outlives the snapshot that created it. Before removing any `managed-layers/` object by hand, check that no remaining record under `catalog/records/` names its digest. [INFERENCE: check a sample record first.]
 
+## Moving templates to a new kernel
+
+A template keeps the kernel its build ran under. A restore resumes that kernel from the memory snapshot, and only a cold boot loads the node's `[kernel]` image, so switching the kernel leaves every existing template on the old kernel until it is rebuilt. `aenv template rebuild` replays a template's recorded build under the node's current default kernel.
+
+Run these steps after the new kernel is installed, `[kernel]` points at it, and the server has restarted ([Install the new kernel next to the old one](#install-the-new-kernel-next-to-the-old-one)):
+
+1. List the templates still on the old kernel. `aenv template list` marks them `(stale)` in the KERNEL column, and `aenv template list --output json` reports them with `kernelIsDefault: false`.
+2. Rebuild them with `aenv template rebuild --all --stale-kernel`. Each stale template is rebuilt in turn, oldest first. The command waits for each build and prints one line per template: `rebuilt`, `skipped` (the server refused it, with the reason), or `failed`. It exits non-zero if any rebuild failed.
+3. Resolve the skipped templates with the table below.
+4. Confirm that `aenv template list` shows no `(stale)` rows. A rebuilt template keeps its name.
+
+A rebuild replays the recorded base and recipe: the base image pinned to its recorded digest, or the newest build of the base template, then the recorded steps and startup commands, under the node's current default kernel. The replacement is published unnamed and takes the template name in one step after it is ready, so a failed rebuild leaves the name on the build it replaces. The failed replacement shows status `error`. The build it replaces is marked superseded: it stays readable by ID, so sandboxes that still use it keep working, and template listings hide it.
+
+| Refusal (HTTP 409 unless noted) | Cause | Action |
+|---|---|---|
+| `built before build sources were recorded` or `built before its build steps were recorded` | The template predates recipe recording, so there are no steps to replay. | Create the template again from its original request, then delete the old one. It stays on its old kernel until then. |
+| `built from a Dockerfile` | The build context exists only on the machine that ran `aenv build`, so the server cannot replay it. | Run `aenv build` again under a new name, then move the name. |
+| `needs build arguments` | The template uses `ARG` steps. Their values are not stored. | Run `aenv template rebuild <name> --build-arg NAME=VALUE` for each name listed. |
+| `base template ... was built under an older guest kernel` | A build on top of a stale base keeps that base's kernel. | Rebuild the base first. `--all` does this in order. |
+| `was superseded by build` or `now names another build` | The template was already rebuilt. | Rebuild the build named in the message. |
+| `does not use build arguments` (HTTP 400) | A `--build-arg` name is not one the template uses. | Remove the extra argument. |
+
+Build arguments: an `ARG` step's value is visible to `RUN` steps while the template builds, but it is not exported into the template's runtime environment, and it is not stored. Templates built before this change exported `ARG` values, and they keep them. A rebuilt template does not. Set any value that sandboxes must read with an `ENV` step before rebuilding.
+
+Removing the old kernel: `<deps_path>/kernel/<old-version>/vmlinux.bin` is needed for cold boots and for rollback. Remove it only after `aenv template list` shows no `(stale)` template, you no longer need to roll back, and nothing cold-boots from it. Restores do not read the image: a snapshot resumes the kernel saved in its memory ([Why a cold boot is required](#why-a-cold-boot-is-required)). Superseded builds are hidden from listings and keep their kernel until you delete them by ID with `aenv template delete <id>`.
+
 ## Operator caveat for preloop
 
 The deployed Preloop provider (`preloopdev/preloop`) is observed to run `aenv snapshot create <golden-sandbox> --name <golden>-snap-<8 hex>` once, on the first fork, and to reuse that name on later forks. The cache is keyed on the golden record, not on the kernel, so a kernel change is not picked up. The source file previously cited here (`crates/preloop-vm/src/agentenv.rs`) is not present on Preloop's default branch as of this change, so the behaviour and the field name (`fork_snapshot` in `agentenv-machines.json`) are unverified against the current source; confirm them in the deployed build before relying on the procedure.

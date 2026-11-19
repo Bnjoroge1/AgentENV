@@ -7,7 +7,9 @@ mod version;
 
 pub use crate::types::{ExternalLayer, ManagedLayer, OverlaybdLayerRef, SnapshotAlias, SnapshotId};
 pub use artifacts::SNAPSHOT_ARTIFACT_LAYOUT;
-pub use build_source::TemplateBuildSource;
+pub use build_source::{
+    RecordedBuildStep, RecordedBuildStepKind, TemplateBuildRecipe, TemplateBuildSource,
+};
 pub use drive::{CommittedAttachedDrive, ResolvedAttachedDrive};
 pub use manifest::{SandboxSnapshotManifest, FIRECRACKER_BACKEND};
 pub(crate) use snapshot::{rootfs_snapshot_image_tag, RuntimeArtifactLease};

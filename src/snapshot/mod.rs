@@ -32,4 +32,5 @@ pub use types::{
     SnapshotSource, SnapshotSourceKind, SnapshotVolume, StartupCommand, TemplateBuildErrorReason,
     TemplateBuildInfo, TemplateBuildSource, TemplateBuildStatus, SNAPSHOT_ARTIFACT_LAYOUT,
 };
+pub use types::{RecordedBuildStep, RecordedBuildStepKind, TemplateBuildRecipe};
 pub use types::{SandboxSnapshotManifest, FIRECRACKER_BACKEND};

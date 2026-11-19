@@ -1,6 +1,25 @@
-use super::{handle_status, Client};
+use super::{handle_status, parse_api_error, Client};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The server refused a rebuild (HTTP 409): the template cannot be rebuilt as it stands.
+#[derive(Debug)]
+pub struct RebuildRefused(pub String);
+
+impl std::fmt::Display for RebuildRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RebuildRefused {}
+
+#[derive(Debug, Serialize)]
+pub struct RebuildTemplateRequest {
+    #[serde(rename = "buildArgs")]
+    pub build_args: BTreeMap<String, String>,
+}
 
 /// Build-status values from the API's `TemplateBuildStatus` contract.
 ///
@@ -192,6 +211,30 @@ impl Client {
                 .send_json(req),
         )?;
         Ok(())
+    }
+
+    /// Starts a rebuild of a template under the node's current guest kernel.
+    /// A refusal comes back as [`RebuildRefused`].
+    pub fn rebuild_template(
+        &self,
+        template: &str,
+        build_args: &BTreeMap<String, String>,
+    ) -> Result<TemplateV3Response> {
+        let request = RebuildTemplateRequest {
+            build_args: build_args.clone(),
+        };
+        let response = match self
+            .post(&format!("/templates/{template}/rebuild"))
+            .send_json(&request)
+        {
+            Err(ureq::Error::Status(409, response)) => {
+                let body = response.into_string().unwrap_or_default();
+                let reason = parse_api_error(&body).unwrap_or_else(|| body.trim().to_string());
+                return Err(RebuildRefused(reason).into());
+            }
+            other => handle_status(other)?,
+        };
+        Ok(response.into_json()?)
     }
 
     pub fn template_build_status(

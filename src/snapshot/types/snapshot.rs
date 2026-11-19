@@ -464,6 +464,10 @@ pub struct SnapshotRecord {
     /// Set when a delete starts, so nothing is attached to the snapshot after.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting: bool,
+    /// Set on a template build that a rebuild replaced under the same name.
+    /// Such a record stays readable by ID and is hidden from template listings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<SnapshotId>,
 }
 
 impl SnapshotRecord {
@@ -486,6 +490,7 @@ impl SnapshotRecord {
             committed: None,
             publication: None,
             deleting: false,
+            superseded_by: None,
         }
     }
 
@@ -522,6 +527,7 @@ impl SnapshotRecord {
                 now_unix_ms,
             )),
             deleting: false,
+            superseded_by: None,
         }
     }
 
@@ -624,6 +630,7 @@ impl SnapshotRecord {
             committed: Some(committed),
             publication: None,
             deleting: false,
+            superseded_by: None,
         }
     }
 }

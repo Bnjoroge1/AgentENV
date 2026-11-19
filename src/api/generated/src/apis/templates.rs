@@ -141,6 +141,24 @@ pub enum TemplatesTemplateIdGetResponse {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
 #[allow(clippy::large_enum_variant)]
+pub enum TemplatesTemplateIdRebuildPostResponse {
+    /// The rebuild was requested successfully
+    Status202_TheRebuildWasRequestedSuccessfully(models::TemplateRequestResponseV3),
+    /// Bad request
+    Status400_BadRequest(models::Error),
+    /// Authentication error
+    Status401_AuthenticationError(models::Error),
+    /// Not found
+    Status404_NotFound(models::Error),
+    /// Conflict
+    Status409_Conflict(models::Error),
+    /// Server error
+    Status500_ServerError(models::Error),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum V2TemplatesGetResponse {
     /// Successfully returned all templates
     Status200_SuccessfullyReturnedAllTemplates {
@@ -302,6 +320,20 @@ pub trait Templates<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         path_params: &models::TemplatesTemplateIdGetPathParams,
         query_params: &models::TemplatesTemplateIdGetQueryParams,
     ) -> Result<TemplatesTemplateIdGetResponse, E>;
+
+    /// Rebuild template.
+    ///
+    /// TemplatesTemplateIdRebuildPost - POST /templates/{templateID}/rebuild
+    async fn templates_template_id_rebuild_post(
+        &self,
+
+        method: &Method,
+        host: &Host,
+        cookies: &CookieJar,
+        claims: &Self::Claims,
+        path_params: &models::TemplatesTemplateIdRebuildPostPathParams,
+        body: &models::TemplateRebuildRequest,
+    ) -> Result<TemplatesTemplateIdRebuildPostResponse, E>;
 
     /// List templates (v2).
     ///
