@@ -3,7 +3,8 @@
 # GitHub-runner parity features. Every option in FRAGMENT (default
 # configs/preloop-x86_64-6.18.fragment) must be in the booted kernel's
 # /proc/config.gz, and the new features must work. Needs /dev/kvm access, a
-# static busybox, gzip, and mkfs.{minix,vfat,exfat,btrfs}. Exits non-zero when
+# static busybox, gzip, mkfs.{minix,vfat,exfat,btrfs}, and a C compiler that can
+# link statically (CC overrides gcc) for kernel/bpfprobe.c. Exits non-zero when
 # any required check fails.
 #
 # Usage: kernel/smoke-test.sh <vmlinux.bin> <firecracker binary>
@@ -12,14 +13,29 @@ set -euo pipefail
 KERNEL=$(realpath "$1")
 FIRECRACKER=$(realpath "$2")
 BUSYBOX=${BUSYBOX:-$(command -v busybox)}
+CC=${CC:-gcc}
 HERE=$(cd "$(dirname "$0")" && pwd)
 FRAGMENT=${FRAGMENT:-$HERE/configs/preloop-x86_64-6.18.fragment}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
+# The guest has no libc, so the probe is linked statically. Fail here with a
+# fixable message rather than inside the guest with a missing binary.
+if ! printf 'int main(void) { return 0; }\n' |
+	"$CC" -static -x c -o "$WORK/static-check" - > "$WORK/static-check.log" 2>&1; then
+	cat "$WORK/static-check.log" >&2
+	echo "kernel/smoke-test.sh needs a C compiler with a static libc: '$CC -static' failed. Install libc6-dev (or musl-tools and CC=musl-gcc)." >&2
+	exit 1
+fi
+if ! "$CC" -static -O2 -Wall -o "$WORK/bpfprobe" "$HERE/bpfprobe.c"; then
+	echo "failed to build $HERE/bpfprobe.c with '$CC -static'" >&2
+	exit 1
+fi
+
 root=$WORK/root
 mkdir -p "$root"/{bin,proc,sys,dev,tmp,img,mnt,etc}
 cp "$BUSYBOX" "$root/bin/busybox"
+cp "$WORK/bpfprobe" "$root/bin/bpfprobe"
 for applet in sh mount umount uname cat echo mkdir grep sysctl unshare su id reboot zcat; do
 	ln -s busybox "$root/bin/$applet"
 done
@@ -53,7 +69,12 @@ cat > "$root/init" <<EOF
 mount -t proc proc /proc; mount -t sysfs sysfs /sys
 mount -t devtmpfs dev /dev; mount -t tmpfs tmp /tmp
 mount -t securityfs securityfs /sys/kernel/security
+mount -t tracefs tracefs /sys/kernel/tracing
+mount -t bpf bpf /sys/fs/bpf
 check() { if eval "\$2" > /tmp/out 2>&1; then echo "SMOKE PASS \$1"; else echo "SMOKE FAIL \$1: \$(cat /tmp/out)"; fi; }
+# bpfprobe prints one line per capability; keep each line visible in the CI log
+# under the check it belongs to instead of collapsing them into one message.
+check_probe() { if /bin/bpfprobe "\$2" > /tmp/out 2>&1; then echo "SMOKE PASS \$1"; else echo "SMOKE FAIL \$1"; while IFS= read -r line; do echo "SMOKE DETAIL \$1: \$line"; done < /tmp/out; fi; }
 echo "SMOKE INFO release=\$(uname -r) lsm=\$(cat /sys/kernel/security/lsm)"
 check userns_knob_default_0 'test "\$(cat $knob)" = 0'
 check userns_knob_accepts_1 'echo 1 > $knob && test "\$(cat $knob)" = 1'
@@ -74,6 +95,14 @@ done
 # exposes the config, so check the options rather than an unrelated proc file.
 check sock_diag_built 'test "\$(zcat /proc/config.gz | grep -cxE "CONFIG_(UNIX|PACKET|NETLINK)_DIAG=y")" = 3'
 check fragment_options_built 'fragment-check'
+# preloop-instrument loads kprobe/tracepoint/raw_tracepoint programs. BPF_EVENTS
+# registers those program types, and it is unreachable without FTRACE; tracefs
+# and the sched tracepoints need TRACING/TRACEPOINTS/EVENT_TRACING. Each check
+# is separate so a failure names the layer that regressed.
+check_probe ebpf_maps maps
+check_probe ebpf_prog_types prog-types
+check_probe ebpf_raw_tp_attach raw-tp
+check_probe ebpf_sched_fork_tracepoint tracepoint
 check pfkey_registered 'test -e /proc/net/pfkey'
 check tcp_cong_dctcp_listed 'grep -qw dctcp /proc/sys/net/ipv4/tcp_available_congestion_control'
 check sctp_proc_dir 'test -d /proc/net/sctp'
