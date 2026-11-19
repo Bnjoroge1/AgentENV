@@ -238,8 +238,9 @@ sandbox unchanged. Listings and the `?metadata=key=value` filter reflect the
 new values immediately.
 
 Durability depends on the sandbox state. For a paused sandbox, the merged
-metadata is written to its persisted record and synced before the `204`
-returns, so it survives a server restart. A running sandbox has no persisted
+metadata is written to its persisted record before the `204` returns. The write
+is WAL-only, not fsynced: it survives a server process restart, but a power loss
+can drop a merge acknowledged just before it. A running sandbox has no persisted
 record until it pauses. Its merged metadata is persisted by that pause,
 including the pause that server shutdown performs for running sandboxes, so it
 survives a graceful restart. A running sandbox that is lost in a crash was not

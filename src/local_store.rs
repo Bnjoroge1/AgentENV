@@ -175,6 +175,21 @@ impl LocalKvStore {
         .context("join RocksDB batch task")?
     }
 
+    /// Fsync any pending write-ahead log entries.
+    ///
+    /// Writes made with [`LocalStoreDurability::Wal`] survive a process crash
+    /// but not power loss; call this at the points where a record must outlive
+    /// the machine. Cheap when nothing is pending.
+    pub async fn flush_wal(&self) -> anyhow::Result<()> {
+        if self.durability == LocalStoreDurability::Memory {
+            return Ok(());
+        }
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.flush_wal(true).context("flush RocksDB WAL"))
+            .await
+            .context("join RocksDB WAL flush task")?
+    }
+
     /// Iterate over all entries in key order and accumulate a result.
     ///
     /// The callback runs on a blocking thread and must remain synchronous. Use

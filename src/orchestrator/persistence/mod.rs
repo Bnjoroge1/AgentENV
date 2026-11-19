@@ -146,8 +146,8 @@ pub trait SandboxPersister: Send + Sync {
     ///
     /// Only a paused sandbox has a record to rewrite: a running sandbox is not
     /// restored after a restart, so it has nothing durable to update and this
-    /// is a no-op for it. The write uses the persister's configured
-    /// durability, exactly like [`Self::persist_paused`].
+    /// is a no-op for it. The write uses the persister's configured durability
+    /// and is not fsynced separately, unlike [`Self::persist_paused`].
     ///
     /// Default is a no-op.
     async fn update_metadata(&self, _metadata: &SandboxMetadata) -> PersistenceResult<()> {

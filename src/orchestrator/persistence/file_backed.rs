@@ -110,7 +110,15 @@ impl FileBackedSandboxPersister {
         Self {
             root,
             virtualization_mode,
-            durability: LocalStoreDurability::Sync,
+            // Lifecycle records tolerate weaker durability than a power loss:
+            // a lost delete or resuming marker leaves a stale record that
+            // `load_all` validates and discards, and sandbox metadata is
+            // rebuilt from runtime state. The one write that must outlive the
+            // machine — a paused sandbox's record — is fsynced explicitly in
+            // `persist_paused`. `Sync` here cost an fsync on every kill:
+            // measured at ~2.7k deletes/s versus ~36k creates/s on the same
+            // node (docs/src/internals/load-testing.md §8).
+            durability: LocalStoreDurability::Wal,
             db: OnceCell::new(),
             create_lock: tokio::sync::Mutex::new(()),
             record_writes: tokio::sync::Mutex::new(()),
@@ -242,9 +250,9 @@ impl FileBackedSandboxPersister {
             })
     }
 
-    /// Writes through the store's configured durability, which is `Sync` for
-    /// production persisters, so the journal entry is on disk before a caller
-    /// can start VM work.
+    /// Writes through the store's configured durability. The file-backed
+    /// persister is WAL-only, so the journal entry survives a process crash
+    /// before a caller can start VM work, but a power loss can drop it.
     async fn put_create_record(&self, record: &CreateRecord) -> PersistenceResult<()> {
         let bytes = serde_json::to_vec(record).map_err(|source| {
             SandboxPersistenceError::InvalidRecord {
@@ -452,10 +460,21 @@ impl SandboxPersister for FileBackedSandboxPersister {
             artifact_root: artifact_root.to_path_buf(),
             state,
         };
-        let result = {
-            let _writes = self.record_writes.lock().await;
-            self.put_record(&record).await
-        };
+        let result: PersistenceResult<()> = async {
+            {
+                let _writes = self.record_writes.lock().await;
+                self.put_record(&record).await?;
+            }
+            // A paused sandbox is durable state: fsync the record before
+            // acknowledging, even though routine writes are WAL-only. The fsync
+            // runs outside `record_writes` so it does not stall lifecycle writes.
+            self.db()
+                .await?
+                .flush_wal()
+                .await
+                .map_err(|source| SandboxPersistenceError::store("flush paused record", source))
+        }
+        .await;
         if result.is_err() {
             let _ = Self::remove_artifact_root(artifact_root).await;
         }
@@ -761,6 +780,23 @@ mod tests {
             .expect("paused state should be restored")
             .downcast_ref::<MockSnapshot>()
             .is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paused_record_survives_reopen_with_default_durability() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = FileBackedSandboxPersister::new_for_test(temp.path().to_path_buf());
+        let snapshot_root = temp.path().join("artifacts");
+        let (sandbox_id, _paused_state) = persist_test_record(&persister, &snapshot_root).await?;
+        assert!(snapshot_root.exists());
+        drop(persister);
+
+        let reopened = FileBackedSandboxPersister::new_for_test(temp.path().to_path_buf());
+        let loaded = reopened.load_all(&MockBackendFactory::new()).await?;
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, sandbox_id);
         Ok(())
     }
 
