@@ -1,0 +1,24 @@
+# Known gaps for AgentENV's guest kernel, relative to the module tree a
+# GitHub-hosted `ubuntu-24.04` runner carries for its own kernel. The
+# supported guest release is .github/kernel-baselines.json guest.expected_uname
+# (6.18.0-preloop3 as of this writing; never hard-code it here or elsewhere).
+#
+# Starts empty: this is a fresh port (PR #871 salvage) for a different guest
+# kernel line than preloop's vendored 6.1.175-preloop/-preloop2 known-gaps,
+# which this port does not carry over -- a 6.1-series gap (a module rename,
+# a feature missing from that series) is not evidence about 6.18. Populate
+# this file for real with:
+#
+#   sudo python3 kernel/kernel-parity-check.py --write-known-gaps
+#
+# run on a GitHub-hosted ubuntu-24.04 runner (kernel-parity.yml does this
+# automatically against the freshly built guest kernel). Review every line
+# before committing: each entry must be a legitimate exception, not a build
+# fragment gap that kernel/configs should close instead. Delete a line when
+# the feature lands; a recorded gap that becomes present fails the check as
+# stale, by design.
+#
+# The live-boot check (Part C-equivalent evidence, a real preloop-x86-
+# github24-parity-618-* sandbox on cpane, 2026-11-19) found all 17 functional
+# probes and all of the probes' own required modules present with no gaps;
+# this file intentionally does not pre-record any probe gap.

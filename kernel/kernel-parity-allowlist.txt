@@ -1,0 +1,200 @@
+# Path allowlist for the guest-kernel parity check
+# (kernel/kernel-parity-check.py), ported from preloop's
+# tools/guest-kernels/kernel-parity-allowlist.txt (PR #871).
+#
+# The check compares the kernel modules a GitHub-hosted `ubuntu-24.04`
+# runner's own kernel provides (its `*-azure` module tree) against the
+# modules AgentENV's guest kernel provides (.github/kernel-baselines.json
+# guest.expected_uname).  This file narrows the runner image's tree to the
+# subtrees that are visible to workflows; the checker never maintains a
+# module list by hand.
+#
+# Format: one `<glob>  <reason>` per line.  Globs match module paths relative
+# to the module tree root, without the leading `kernel/` and with `.ko.zst` /
+# `.ko.xz` normalized to `.ko`.  In a glob, `*` does not cross `/` and `**`
+# does.  Full-line `#` comments and blank lines are ignored.  A line starting
+# with `!` negates: matching paths are removed from the reference set, which
+# keeps a wide subtree pattern from dragging in a dependency that is not
+# workflow-visible.
+#
+# Inclusion rule: a subtree is listed when the GitHub runner image itself
+# exercises it (its CLI tools can reach it) or when a mainstream CI workload
+# needs it.  Hardware drivers are deliberately absent: GPU, NIC hardware,
+# hypervisor/platform (hyper-v/azure), sound, USB, infiniband, iSCSI/FCoE,
+# NVMe, ATA/SCSI LLDDs, cpufreq, etc. are not workflow-visible inside the
+# guest.
+#
+# The `crypto needed by those` rule is implemented as the dependency closure
+# of the entries below, materialized offline from the image's `modules.dep`,
+# plus the user-selectable algorithm family a workflow can reach through the
+# included features (disk encryption, SMB, HTTPS/AF_ALG, compression).
+# Exotic ciphers with no workflow user (serpent, twofish, cast5/6, camellia,
+# aria, sm4, sm3, wp512, rmd160, streebog, fcrypt, michael_mic, adiantum,
+# ...) are excluded.
+
+# --- netfilter / nftables / iptables / ipset ---------------------------------
+net/netfilter/nf_tables.ko        nftables core (nft CLI used by docker/k8s)
+net/netfilter/nft_*.ko            nftables expressions reachable from the nft CLI
+net/netfilter/nfnetlink*.ko       netfilter netlink transport used by nft/ipset/ct
+net/netfilter/nf_conntrack.ko     connection tracking (docker/k8s NAT and policy)
+net/netfilter/nf_conntrack_netlink.ko  ctnetlink events for conntrack tooling
+net/netfilter/nf_nat.ko           NAT core (docker publishing, k8s masquerade)
+net/netfilter/nf_log_syslog.ko    kernel log target for dropped packets
+net/netfilter/nf_conncount.ko     per-connection counting (nftables ct count)
+net/netfilter/nf_flow_table*.ko   software flow offload (nftables flowtables)
+net/netfilter/nf_synproxy_core.ko SYNPROXY support (nft synproxy)
+net/netfilter/nf_dup_netdev.ko    duplicate-to-netdev (nftables dup to device)
+net/netfilter/x_tables.ko         iptables compatibility core
+net/netfilter/xt_*.ko             iptables match/target modules (docker/k8s use many)
+net/netfilter/ipset/*             ipset sets (ipset CLI, kube-proxy ipset mode)
+net/netfilter/nf_conntrack_broadcast.ko  dependency of the NAT helpers below
+net/netfilter/nf_conntrack_h323.ko       dependency of nf_nat_h323
+net/netfilter/nf_conntrack_pptp.ko       dependency of nf_nat_pptp
+net/netfilter/nf_conntrack_snmp.ko       dependency of nf_nat_snmp_basic
+net/ipv4/netfilter/**             ip_tables tables/NAT/helpers for IPv4
+net/ipv6/netfilter/**             ip6tables tables/NAT/helpers for IPv6
+net/bridge/**                     bridge + br_netfilter + ebtables (docker/kind/k3s)
+
+# --- overlay/virtual links used by containers and CI network tests -----------
+net/8021q/8021q.ko                VLAN tagged interfaces (docker/network CI)
+net/802/garp.ko                   GARP dependency of 8021q
+net/802/mrp.ko                    MRP dependency of 8021q
+net/802/stp.ko                    STP dependency of bridge
+net/llc/llc.ko                    LLC dependency of bridge
+net/vmw_vsock/vsock.ko            AF_VSOCK core (Deno, Docker Desktop, test runners)
+net/vmw_vsock/vsock_diag.ko       vsock socket diagnostics
+net/vmw_vsock/vsock_loopback.ko   vsock loopback transport (host-local vsock)
+net/vmw_vsock/vmw_vsock_virtio_transport.ko        virtio vsock transport
+net/vmw_vsock/vmw_vsock_virtio_transport_common.ko shared virtio vsock code
+net/packet/af_packet.ko           AF_PACKET sockets (tcpdump/libpcap)
+net/psample/psample.ko            sampled-packet metadata, dependency of act_sample
+net/tls/tls.ko                    kTLS, dependency of the bonding driver
+
+# --- IPv4/IPv6 tunnels --------------------------------------------------------
+net/ipv4/ip_tunnel.ko             shared IP tunnel code (vxlan/gre/ipip)
+net/ipv4/udp_tunnel.ko            UDP tunnel sockets (vxlan/geneve)
+net/ipv4/tunnel4.ko               tunnel4 dispatch for GRE/IPIP/SIT
+net/ipv4/gre.ko                   GRE demux
+net/ipv4/ip_gre.ko                GRE tunnels (`ip link add type gre`)
+net/ipv4/ipip.ko                  IP-in-IP tunnels (`ip link add type ipip`)
+net/ipv4/sit.ko                   IPv6-in-IPv4 tunnels (`ip link add type sit`)
+net/ipv4/ip_vti.ko                VTI tunnels (`ip link add type vti`)
+net/ipv4/fou.ko                   Foo-over-UDP encapsulation
+net/ipv6/ip6_udp_tunnel.ko        IPv6 UDP tunnel sockets (vxlan6/geneve6)
+net/ipv6/ip6_tunnel.ko            IPv6-in-IPv6 tunnels
+net/ipv6/tunnel6.ko               tunnel6 dispatch
+net/ipv6/ip6_gre.ko               GRE over IPv6
+net/ipv6/ip6_vti.ko               IPv6 VTI tunnels
+net/ipv6/fou6.ko                  Foo-over-UDP6 encapsulation
+net/ipv6/xfrm6_tunnel.ko          dependency of the IPv6 tunnel stack
+net/ipv4/tcp_bbr.ko               BBR congestion control (commonly selected in CI)
+
+# --- tc qdiscs / classifiers / actions ---------------------------------------
+net/sched/**                      qdiscs, classifiers and actions reachable via tc
+
+# --- drivers/net virtual links ------------------------------------------------
+drivers/net/vxlan/**              VXLAN overlays
+drivers/net/geneve.ko             Geneve overlays
+drivers/net/wireguard/**          WireGuard VPN (userspace `wg` installable)
+drivers/net/tun.ko                TUN/TAP devices (VPNs, QEMU)
+drivers/net/tap.ko                tap devices (QEMU/vhost-net)
+drivers/net/veth.ko               veth pairs (containers, netns tests)
+drivers/net/macvlan.ko            macvlan interfaces (container L2)
+drivers/net/macvtap.ko            macvtap devices (QEMU on macvlan)
+drivers/net/ipvlan/**             ipvlan interfaces (container L3)
+drivers/net/dummy.ko              dummy interfaces (network test fixtures)
+drivers/net/bonding/**            bonding links (netlink/ifenslave tests)
+drivers/net/team/**               team links (`ip link add type team`)
+drivers/net/ifb.ko                intermediate functional block (tc mirroring)
+drivers/net/nlmon.ko              netlink monitor devices (packet debugging)
+drivers/net/netdevsim.ko          netdev sim driver (eBPF/selftest CI)
+
+# --- block devices used by workflows ------------------------------------------
+drivers/block/loop.ko             loop devices (`losetup`, `mount -o loop`)
+drivers/block/nbd.ko              network block devices (nbd-client)
+drivers/block/zram/**             compressed RAM disks (zramctl, swap)
+
+# --- virtualization -----------------------------------------------------------
+arch/x86/kvm/**                   KVM (nested virt, `/dev/kvm` in the guest)
+arch/arm64/kvm/**                 KVM on arm64 equivalents
+virt/**                           virt/lib helpers (irqbypass)
+drivers/vhost/**                  vhost backends (vhost-net, vhost-vsock, QEMU)
+drivers/vdpa/vdpa.ko              vDPA core, dependency of vhost_vdpa
+drivers/target/target_core_mod.ko SCSI target core, dependency of vhost_scsi
+
+# --- filesystems --------------------------------------------------------------
+fs/overlayfs/**                   overlayfs (docker storage driver)
+fs/fuse/**                        FUSE (fusermount3, fuse-overlayfs, ntfs-3g)
+fs/btrfs/**                       btrfs (mkfs.btrfs, btrfs CLI on the image)
+fs/xfs/**                         XFS (mkfs.xfs on the image)
+fs/squashfs/**                    SquashFS (mksquashfs/unsquashfs on the image)
+fs/isofs/**                       ISO9660 (mounting ISO images in CI)
+fs/smb/client/**                  SMB/CIFS client (mount.cifs on the image)
+fs/smb/common/**                  shared SMB crypto helpers
+fs/binfmt_misc.ko                 binfmt_misc (multi-arch docker/qemu-action)
+fs/binfmt_script.ko               script interpreters for binfmt
+fs/netfs/netfs.ko                 netfs helper library dependency of CIFS
+fs/nls/nls_ucs2_utils.ko          UCS-2 name handling dependency of CIFS
+
+# --- kernel keyrings / security ----------------------------------------------
+security/keys/**                  kernel keyring types (docker/encrypted keys)
+
+# --- device-mapper / md / raid -----------------------------------------------
+drivers/md/**                     dm-*, md/raid and dependencies (disk CI, containers)
+
+# --- exclusions ---------------------------------------------------------------
+!drivers/md/md-cluster.ko         needs the dlm/configfs cluster stack; not CI-exercisable
+!net/netfilter/xt_ipvs.ko         pulls the IPVS load balancer; not exercised by image tooling
+
+# --- kernel libraries ----------------------------------------------------------
+lib/**                            kernel helper libraries and decompressors
+
+# --- crypto: dependency closure plus user-selectable algorithms ---------------
+arch/x86/crypto/curve25519-x86_64.ko   x86 Curve25519, dependency of WireGuard
+crypto/xor.ko                     XOR routines, dependency of RAID6/btrfs
+crypto/async_tx/**                async DMA helpers, dependencies of RAID6
+crypto/aes_generic.ko             AES (disk encryption, TLS, SMB)
+crypto/aesni-intel.ko             AES-NI (same users, accelerated)
+crypto/ghash-clmulni-intel.ko     GHASH acceleration (AES-GCM)
+crypto/gcm.ko                     AES-GCM (TLS, SMB, WireGuard tooling)
+crypto/ccm.ko                     AES-CCM (SMB)
+crypto/cbc.ko                     AES-CBC (disk encryption, kerberos)
+crypto/ecb.ko                     AES-ECB (wrap modes, SMB)
+crypto/ctr.ko                     AES-CTR
+crypto/xts.ko                     AES-XTS (disk encryption)
+crypto/essiv.ko                   ESSIV IV generator (disk encryption)
+crypto/cts.ko                     CTS mode
+crypto/lrw.ko                     LRW mode (legacy disk encryption)
+crypto/chacha20poly1305.ko        ChaCha20-Poly1305 (WireGuard, TLS)
+crypto/chacha.ko                  ChaCha20 (WireGuard)
+crypto/curve25519-generic.ko      Curve25519 (WireGuard)
+crypto/poly1305-generic.ko        Poly1305 (WireGuard)
+crypto/nhpoly1305.ko              HPoly1305 (disk encryption)
+crypto/sha1.ko                    SHA-1
+crypto/sha256.ko                  SHA-256
+crypto/sha512.ko                  SHA-512
+crypto/md5.ko                     MD5
+crypto/md4.ko                     MD4 (NTLM/SMB)
+crypto/cmac.ko                    CMAC (SMB signing)
+crypto/hmac.ko                    HMAC
+crypto/authenc.ko                 authenc template (IPsec-era disk encryption)
+crypto/rsa_generic.ko             RSA (key verification, kerberos)
+crypto/asymmetric_keys/**         X.509/PKCS key parsers
+crypto/dh_generic.ko              DH (key exchange)
+crypto/ecdh_generic.ko            ECDH (key exchange)
+crypto/ecc.ko                     ECC arithmetic
+crypto/ecdsa_generic.ko           ECDSA
+crypto/drbg.ko                    DRBG random number generator
+crypto/jitterentropy_rng.ko       entropy source for DRBG
+crypto/rng.ko                     random number generator algapi
+crypto/cryptd.ko                  crypto daemon (async wrappers)
+crypto/cryptomgr.ko               crypto algorithm autoloading
+crypto/aead.ko                    AEAD algapi dependency
+crypto/crypto_hash.ko             hash algapi dependency
+crypto/crypto_skcipher.ko         skcipher algapi dependency
+crypto/crypto_acompress.ko        compression algapi dependency
+crypto/deflate.ko                 deflate compression
+crypto/lz4.ko                     LZ4 compression
+crypto/lz4hc.ko                   LZ4 HC compression
+crypto/lzo.ko                     LZO compression
+crypto/zstd.ko                    Zstandard compression (btrfs/squashfs images)

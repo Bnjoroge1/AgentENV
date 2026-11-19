@@ -1,0 +1,200 @@
+name: kernel-parity
+
+# Ported from preloop's .github/workflows/kernel-parity.yml (PR #871, branch
+# plp-priv/feat/guest-kernel-builtin-modules), whose runs-on: ubuntu-24.04
+# works because Preloop routes that label to its own dogfooded job VMs,
+# which already boot the production guest kernel with the official runner
+# image's own module tree on disk. AgentENV-private is the infra repo this
+# job builds from, so it must not assume that routing: it runs on a literal
+# GitHub-hosted ubuntu-24.04 runner and does the equivalent work itself --
+# build the guest kernel from the committed source tree, derive the module
+# comparison from the runner's own kernel (already present at
+# /lib/modules/$(uname -r)) without booting anything, and boot that freshly
+# built kernel under a downloaded upstream Firecracker release to run the
+# functional probes for real. It never vendors the 6.1.175-* preloop known
+# gaps or the orchestrator's GUEST_KERNEL_BUILTINS: the bake already installs
+# modules.builtin(.modinfo) and runs depmod, so this only ever derives the
+# guest release from .github/kernel-baselines.json guest.expected_uname.
+#
+# Kept as its own workflow rather than a ci.yml job for the same reasons as
+# the original: its own weekly cadence (the runner image's own kernel moves
+# independently of this repo), and it reports a kernel/image contract
+# violation rather than a code regression.
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # Weekly: GitHub publishes updated runner images, which can add reference
+    # modules; the check fails until the guest kernel builds them in or they
+    # are recorded as gaps.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+env:
+  # Pinned upstream Firecracker release used only to boot the freshly built
+  # guest kernel for the functional probes. Not the production runtime
+  # (config/deps_manifest.toml's 1.16.1-preloop1, which preloopdev/firecracker
+  # publishes no downloadable artifact for) -- this is a disposable probe
+  # harness, verified against the release's own published SHA256SUMS below
+  # rather than a hash pinned in this file.
+  PROBE_FIRECRACKER_VERSION: "v1.13.1"
+
+jobs:
+  guest-kernel-parity:
+    name: guest-kernel-parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Read the guest baseline
+        id: baseline
+        run: |
+          set -euo pipefail
+          version="$(jq -r '.guest.build_version' .github/kernel-baselines.json)"
+          release="$(jq -r '.guest.expected_uname' .github/kernel-baselines.json)"
+          test -n "$version" && test "$version" != null
+          test -n "$release" && test "$release" != null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+      - name: Install kernel build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc make flex bison bc libelf-dev libssl-dev \
+            curl xz-utils dwarves binutils
+
+      - name: Build the guest kernel
+        env:
+          OUT: ${{ runner.temp }}/kernel-out
+          STEPS_BASELINE_OUTPUTS_VERSION: ${{ steps.baseline.outputs.version }}
+        run: kernel/build.sh "${STEPS_BASELINE_OUTPUTS_VERSION}"
+
+
+      # --- Module comparison: real modprobe -n against a real depmod index for
+      # the freshly built kernel, no boot required. The reference tree is this
+      # runner's own kernel, already on disk at /lib/modules/$(uname -r).
+      - name: Module parity (modprobe -n against a scratch depmod index)
+        id: modules
+        run: |
+          set -euo pipefail
+          release="${STEPS_BASELINE_OUTPUTS_RELEASE}"
+          scratch="${{ runner.temp }}/modroot"
+          moddir="$scratch/lib/modules/$release"
+          mkdir -p "$moddir"
+          cp "${{ runner.temp }}/kernel-out/modules.builtin" \
+             "${{ runner.temp }}/kernel-out/modules.builtin.modinfo" "$moddir/"
+          sudo depmod -a -b "$scratch" "$release"
+          sudo python3 kernel/kernel-parity-check.py \
+            --release "$release" --modprobe-root "$scratch" --skip-probes --all
+        env:
+          STEPS_BASELINE_OUTPUTS_RELEASE: ${{ steps.baseline.outputs.release }}
+
+      - uses: ./.github/actions/sandbox-ci-setup
+
+      - name: Build aenv server and CLI
+        run: make build-server build-aenv PROFILE=debug
+
+      - name: Download a probe Firecracker (upstream, KVM mode)
+        id: probe-fc
+        run: |
+          set -euo pipefail
+          ver="$PROBE_FIRECRACKER_VERSION"
+          dir="${{ runner.temp }}/probe-firecracker"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl -fsSLO "https://github.com/firecracker-microvm/firecracker/releases/download/${ver}/firecracker-${ver}-x86_64.tgz"
+          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${ver}/${ver}_SHA256SUMS" -o SHA256SUMS
+          grep "firecracker-${ver}-x86_64.tgz\$" SHA256SUMS | sha256sum -c -
+          tar -xzf "firecracker-${ver}-x86_64.tgz"
+          bin="$(find . -maxdepth 1 -type f -name "firecracker-${ver}-x86_64")"
+          chmod +x "$bin"
+          sha="$(sha256sum "$bin" | cut -d' ' -f1)"
+          echo "path=$dir/$bin" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Write a probe-only aenv config
+        id: probe-config
+        run: |
+          set -euo pipefail
+          cfg="${{ runner.temp }}/probe-config.toml"
+          cat > "$cfg" <<EOF
+          home_path = "${{ runner.temp }}/aenv-probe/home"
+          virtualization_mode = "kvm"
+
+          [firecracker]
+          binary_path = "${STEPS_PROBE_FC_OUTPUTS_PATH}"
+          runtime_id = "ci-probe-${{ env.PROBE_FIRECRACKER_VERSION }}"
+
+          [firecracker.runtimes."ci-probe-${{ env.PROBE_FIRECRACKER_VERSION }}"]
+          binary_path = "${STEPS_PROBE_FC_OUTPUTS_PATH}"
+          sha256 = "${STEPS_PROBE_FC_OUTPUTS_SHA256}"
+
+          [kernel]
+          image_path = "${{ runner.temp }}/kernel-out/vmlinux.bin"
+          EOF
+          echo "path=$cfg" >> "$GITHUB_OUTPUT"
+        env:
+          STEPS_PROBE_FC_OUTPUTS_PATH: ${{ steps.probe-fc.outputs.path }}
+          STEPS_PROBE_FC_OUTPUTS_SHA256: ${{ steps.probe-fc.outputs.sha256 }}
+
+      - name: Start a disposable aenv server
+        env:
+          AENV_PORT: "18080"
+          AENV_API_KEY: "ci-probe-0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+          AENV_CONFIG_PATH: ${{ steps.probe-config.outputs.path }}
+        run: |
+          set -euo pipefail
+          echo "AENV_URL=http://127.0.0.1:${AENV_PORT}" >> "$GITHUB_ENV"
+          echo "AENV_API_KEY=${AENV_API_KEY}" >> "$GITHUB_ENV"
+          API_ADDR="127.0.0.1:${AENV_PORT}" AENV_CONFIG_PATH="${AENV_CONFIG_PATH}" \
+            AENV_API_KEY="${AENV_API_KEY}" RUST_LOG=agentenv=info \
+            scripts/run-with-capabilities.sh target/debug/server \
+            > "${{ runner.temp }}/aenv-server.log" 2>&1 &
+          echo $! > "${{ runner.temp }}/aenv-server.pid"
+          for i in $(seq 1 30); do
+            curl -sf "http://127.0.0.1:${AENV_PORT}/health" > /dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          echo "server did not become healthy" >&2
+          cat "${{ runner.temp }}/aenv-server.log" >&2
+          exit 1
+
+      # --- Functional probes: boot the freshly built guest kernel for real
+      # under the downloaded Firecracker and run all 17 probes in-guest, the
+      # same invocation verified by hand against a production sandbox on
+      # cpane (see the kernel-parity port's accompanying report).
+      - name: Functional probes (boot the freshly built guest kernel)
+        id: probes
+        run: |
+          set -euo pipefail
+          sbx="$(aenv start --cold docker.io/library/ubuntu:24.04 -d --timeout 1200)"
+          echo "sandbox=$sbx" >> "$GITHUB_OUTPUT"
+          aenv exec "$sbx" -- sudo sh -c \
+            'DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
+             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+               nftables iptables ipset iproute2 fuse-overlayfs \
+               wireguard-tools util-linux python3 kmod'
+          aenv upload "$sbx" kernel/kernel-parity-check.py /tmp/kernel-parity-check.py
+          aenv upload "$sbx" kernel/kernel-parity-allowlist.txt /tmp/kernel-parity-allowlist.txt
+          aenv upload "$sbx" kernel/known-gaps.txt /tmp/known-gaps.txt
+          # Reference tree: this literal GitHub-hosted runner's own kernel.
+          aenv upload "$sbx" "/lib/modules/$(uname -r)" "/lib/modules/$(uname -r)"
+          aenv exec "$sbx" -- sudo python3 /tmp/kernel-parity-check.py \
+            --allowlist /tmp/kernel-parity-allowlist.txt \
+            --known-gaps /tmp/known-gaps.txt --all
+
+      - name: Stop the disposable aenv server and sandbox
+        if: always()
+        run: |
+          [ -n "${STEPS_PROBES_OUTPUTS_SANDBOX}" ] && \
+            aenv delete "${STEPS_PROBES_OUTPUTS_SANDBOX}" || true
+          pid="$(cat "${{ runner.temp }}/aenv-server.pid" 2>/dev/null || true)"
+          [ -n "$pid" ] && sudo kill "$pid" 2>/dev/null || true
+        env:
+          STEPS_PROBES_OUTPUTS_SANDBOX: ${{ steps.probes.outputs.sandbox }}
