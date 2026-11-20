@@ -78,6 +78,11 @@ NESTED_AGENTENV="unchecked"
 UBLK_PROBE_CHECK="not-run"
 CI_RUNTIME_SEEDED=""
 GUEST_KVM_ACCESS="not-applied"
+GUEST_CONTRACT_MANIFEST="not-applied"
+# The preloop golden contract this bake attests (kept in step with
+# preloop's GOLDEN_CONTRACT_VERSION); BAKE_COMMIT pins provenance.
+CONTRACT_VERSION="${CONTRACT_VERSION:-1}"
+BAKE_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 KERNEL_SERVER_VERIFIED=false
 KERNEL_SERVER_CHECK="not run"
 ROOTFS_SOURCE_LABEL=""
@@ -911,6 +916,32 @@ finalize_guest_kvm_access() {
     GUEST_KVM_ACCESS="world-rw-0666+runner-in-kvm-group (applied by bake finalize step)"
 }
 
+# Preloop's claim path gates per-machine init on the in-guest contract stamp:
+# `/etc/preloop-bake.json` carries `contract_version`, and a member whose
+# manifest is absent or below the required version refuses the privileged
+# init (hostname repair, sysctls, resolver stub, CA distrust) rather than
+# writing into an unverified guest. The aenv bake never wrote the manifest —
+# SmolVM's builder did — so stamp it on the base clone before capture, the
+# same root-only hop the other finalize steps take. Provenance fields name
+# this script and its commit; `contract_version` is the contract the image
+# satisfies, kept in step with preloop's `GOLDEN_CONTRACT_VERSION`.
+finalize_guest_contract_manifest() {
+    local sandbox="$1"
+    log 'writing the golden-contract manifest on the base clone before capture'
+    guest_exec "$sandbox" sudo -n sh -c "
+        set -eu
+        printf '%s\n' '{
+          \"contract_version\": $CONTRACT_VERSION,
+          \"bake\": \"agentenv-bake-github-x86-golden\",
+          \"bake_ref\": \"$BAKE_COMMIT\"
+        }' > /etc/preloop-bake.json
+        chown root:root /etc/preloop-bake.json
+        chmod 0644 /etc/preloop-bake.json
+        grep -q '\"contract_version\"' /etc/preloop-bake.json
+    " || fail 'could not write the golden-contract manifest in the base clone'
+    GUEST_CONTRACT_MANIFEST="contract_version=$CONTRACT_VERSION (written by bake finalize step)"
+}
+
 # Built-in kernel features are not loadable modules: modprobe resolves them only
 # through the module index under /lib/modules/<uname -r>, and the official runner
 # image has none for this kernel. Install the kernel build's modules.builtin (and
@@ -1489,6 +1520,7 @@ validate_clone() {
     assert_kernel "$sandbox"
     if [[ "$stage" == finalize ]]; then
         finalize_guest_kvm_access "$sandbox"
+        finalize_guest_contract_manifest "$sandbox"
         finalize_guest_module_metadata "$sandbox" "$GUEST_KERNEL_RELEASE"
         finalize_guest_systemd_boot "$sandbox"
     else
@@ -1631,7 +1663,7 @@ write_provenance() {
       --arg config "$REPOSITORY_CONFIG" --arg config_sha256 "$cfg_hash" --arg family "$FAMILY_PREFIX" \
       --arg rootfs_source_label "$ROOTFS_SOURCE_LABEL" --arg rootfs_version_label "$ROOTFS_VERSION_LABEL" \
       --arg server_kernel "$SERVER_KERNEL_VERSION" --arg server_kernel_digest "$SERVER_KERNEL_DIGEST" --arg server_rootfs_digest "$SERVER_ROOTFS_DIGEST" \
-      --arg nested "$NESTED_AGENTENV" --arg kvm_access "$GUEST_KVM_ACCESS" --argjson kernel_server_verified "$KERNEL_SERVER_VERIFIED" --arg kernel_server_check "$KERNEL_SERVER_CHECK" \
+      --arg nested "$NESTED_AGENTENV" --arg kvm_access "$GUEST_KVM_ACCESS" --arg contract_manifest "$GUEST_CONTRACT_MANIFEST" --argjson kernel_server_verified "$KERNEL_SERVER_VERIFIED" --arg kernel_server_check "$KERNEL_SERVER_CHECK" \
       --arg rootfs_server_check "$ROOTFS_SERVER_CHECK" \
       --argjson guest_modules "$(guest_module_metadata_json)" \
       --arg ublk_probe "$UBLK_PROBE_CHECK" --arg ci_runtime "$CI_RUNTIME_SEEDED" \
@@ -1649,7 +1681,7 @@ write_provenance() {
       --arg evidence_status "$EVIDENCE_PUBLISH_STATUS" --arg evidence_script "$EVIDENCE_PUBLISH_SCRIPT" \
       --arg evidence_sha256 "$EVIDENCE_PUBLISH_SHA256" --arg evidence_output "$EVIDENCE_PUBLISH_OUTPUT" \
       --arg evidence_retry "$EVIDENCE_RETRY_FILE" \
-      '{schemaVersion:1,generatedAt:$generated_at,candidate:{alias:$alias,snapshotID:$id},rootfs:{image:$rootfs,digest:$digest,officialAmd64Pin:$pin,officialImageToml:$toml,officialImageTomlSha256:$toml_sha256,sourceLabel:$rootfs_source_label,versionLabel:$rootfs_version_label,serverRootfsDigestVerified:($rootfs_server_check == "verified"),serverRootfsDigestCheck:$rootfs_server_check},kernel:{image:$kernel,sha256:$kernel_sha256,expectedUnameRelease:$expected_kernel,serverKernelVersion:$server_kernel,serverKernelDigest:$server_kernel_digest,serverRootfsDigest:$server_rootfs_digest},firecracker:{binary:$firecracker,sha256:$firecracker_sha256,version:$firecracker_version},snapshotRepository:{backendDeclared:$backend,endpoint:$endpoint,bucket:$bucket,config:$config,configSha256:$config_sha256,backendEvidence:"operator-supplied active-config path; AgentENV API does not expose backend identity"},resources:{cpuCount:$cpus,memoryMiB:$memory_mib,storageGiB:$storage_gb,baseClone:$shape_base,candidateRestore:$shape_candidate,snapshotShapeEnforced:true},retention:{familyPrefix:$family,manifest:$retirement,managedLayersGarbageCollected:false},validation:{coldBoot:true,restoredClone:true,serverKernelMetadataVerified:$kernel_server_verified,serverKernelMetadataCheck:$kernel_server_check,productionPoolSwitched:false,nestedAgentENV:$nested,guestKvmAccess:$kvm_access,guestModuleMetadata:$guest_modules,ublkAbiProbe:$ublk_probe,ciRuntimeSeeded:$ci_runtime,parityReservoir:{baseClone:$parity_base,candidateRestore:$parity_candidate},guestSystemdBoot:$guest_systemd_boot},preflight:{status:$preflight_status,entrypoint:$preflight_script,output:$preflight_output,requireVmgenid:$preflight_require_vmgenid,latencyResumes:$preflight_latency,siblings:$preflight_siblings,waivers:($preflight_waive|split(",")|map(select(length>0)|tonumber)),waiverReason:$preflight_waive_reason,result:$preflight},retirement:{status:$retirement_status,manifest:$retirement,output:$retirement_output} ,imageScan:{status:$image_scan_status,script:$image_scan_script,scriptSha256:$image_scan_sha256},evidencePublish:{status:$evidence_status,script:$evidence_script,scriptSha256:$evidence_sha256,retryFile:$evidence_retry}}' > "$PROVENANCE_OUTPUT"
+      '{schemaVersion:1,generatedAt:$generated_at,candidate:{alias:$alias,snapshotID:$id},rootfs:{image:$rootfs,digest:$digest,officialAmd64Pin:$pin,officialImageToml:$toml,officialImageTomlSha256:$toml_sha256,sourceLabel:$rootfs_source_label,versionLabel:$rootfs_version_label,serverRootfsDigestVerified:($rootfs_server_check == "verified"),serverRootfsDigestCheck:$rootfs_server_check},kernel:{image:$kernel,sha256:$kernel_sha256,expectedUnameRelease:$expected_kernel,serverKernelVersion:$server_kernel,serverKernelDigest:$server_kernel_digest,serverRootfsDigest:$server_rootfs_digest},firecracker:{binary:$firecracker,sha256:$firecracker_sha256,version:$firecracker_version},snapshotRepository:{backendDeclared:$backend,endpoint:$endpoint,bucket:$bucket,config:$config,configSha256:$config_sha256,backendEvidence:"operator-supplied active-config path; AgentENV API does not expose backend identity"},resources:{cpuCount:$cpus,memoryMiB:$memory_mib,storageGiB:$storage_gb,baseClone:$shape_base,candidateRestore:$shape_candidate,snapshotShapeEnforced:true},retention:{familyPrefix:$family,manifest:$retirement,managedLayersGarbageCollected:false},validation:{coldBoot:true,restoredClone:true,serverKernelMetadataVerified:$kernel_server_verified,serverKernelMetadataCheck:$kernel_server_check,productionPoolSwitched:false,nestedAgentENV:$nested,guestKvmAccess:$kvm_access, guestContractManifest:$contract_manifest,guestModuleMetadata:$guest_modules,ublkAbiProbe:$ublk_probe,ciRuntimeSeeded:$ci_runtime,parityReservoir:{baseClone:$parity_base,candidateRestore:$parity_candidate},guestSystemdBoot:$guest_systemd_boot},preflight:{status:$preflight_status,entrypoint:$preflight_script,output:$preflight_output,requireVmgenid:$preflight_require_vmgenid,latencyResumes:$preflight_latency,siblings:$preflight_siblings,waivers:($preflight_waive|split(",")|map(select(length>0)|tonumber)),waiverReason:$preflight_waive_reason,result:$preflight},retirement:{status:$retirement_status,manifest:$retirement,output:$retirement_output} ,imageScan:{status:$image_scan_status,script:$image_scan_script,scriptSha256:$image_scan_sha256},evidencePublish:{status:$evidence_status,script:$evidence_script,scriptSha256:$evidence_sha256,retryFile:$evidence_retry}}' > "$PROVENANCE_OUTPUT"
 
     set -u
 }
