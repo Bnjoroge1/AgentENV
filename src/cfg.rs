@@ -1102,6 +1102,11 @@ pub struct P2pConfig {
     pub fetch_timeout_ms: u64,
     #[config(default = 5u64)]
     pub peer_discovery_refresh_interval_secs: u64,
+    /// Seconds between best-effort re-announcements of every locally published
+    /// artifact key to the scheduler. `0` disables periodic re-announcement;
+    /// publishes and remote fetches still announce immediately.
+    #[config(default = 21600u64)]
+    pub reannounce_interval_secs: u64,
 }
 
 macro_rules! impl_config_default {

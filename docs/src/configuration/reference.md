@@ -503,6 +503,19 @@ snapshot publication/runtime resolution as an optional acceleration path.
 | `lookup_timeout_ms` | integer | `5000` | Timeout for one artifact catalog lookup against a peer. |
 | `fetch_timeout_ms` | integer | `30000` | Timeout for fetching one artifact from a peer. |
 | `peer_discovery_refresh_interval_secs` | integer | `5` | Interval for refreshing peer endpoints from scheduler. Values below one second are clamped to one second. |
+| `reannounce_interval_secs` | integer | `21600` | Interval for best-effort re-announcement of every locally published artifact key to the scheduler. `0` disables the periodic loop; publish and remote-fetch announcements still happen immediately. |
+
+Schedulers that index artifacts expire a key some time after its last `RecordP2pArtifact`
+call, so an artifact that is never published or fetched again would silently drop out of the
+index while it is still on disk. The re-announce loop records every key in the local published
+catalog on this interval (with jitter up to 10% to spread nodes that start together), and runs
+one pass as soon as the catalog loads at startup so a scheduler that restarted or lost its
+index relearns the node's artifacts without waiting a full interval. The default of six hours
+gives a 24-hour expiry window at least three announcements and tolerates two missed rounds.
+Re-announcement is best-effort: failures and timeouts are logged and the pass continues, and
+shutdown stops the loop after the pass in flight. Schedulers may cap the number of indexed
+rows per node; re-announcement walks the catalog in store order, so a node above the cap keeps
+its most recently announced keys indexed.
 
 ## `[custom_extension]`
 

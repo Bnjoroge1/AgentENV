@@ -153,6 +153,16 @@ lookup_timeout_ms = 5000
 fetch_timeout_ms = 30000
 # Seconds between scheduler peer-list refreshes; values below 1 clamp to 1.
 peer_discovery_refresh_interval_secs = 5
+# Seconds between best-effort re-announcements of every locally published
+# artifact key to the scheduler. A scheduler index entry expires some time
+# after its last record, so a long-lived artifact that is never published or
+# fetched again would drop out of the index unless it is re-announced: the
+# default is chosen so a 24-hour expiry window sees at least three
+# announcements and tolerates two missed rounds. 0 disables periodic
+# re-announcement; publish and remote-fetch announcements still happen
+# immediately, and a startup pass re-announces the loaded catalog so a
+# scheduler restart or index loss is repaired at the next node restart.
+reannounce_interval_secs = 21600
 
 [custom_extension]
 # HTTP base URL for sandbox lifecycle hooks. Leave unset to disable the

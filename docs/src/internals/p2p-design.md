@@ -122,8 +122,15 @@ The scheduler is a directory for node endpoints and artifact-to-node hints only.
 For artifact lookup acceleration, the iroh backend also calls:
 
 - `RecordP2pArtifact(cluster_id, backend, key, node_id)` after publish and after successful remote fetch advertisement.
+- `RecordP2pArtifact` periodically for every key in the local published catalog (`[p2p].reannounce_interval_secs`, default six hours, with jitter and bounded concurrency; `0` disables the periodic loop). A scheduler index that expires keys some time after their last record would otherwise drop a long-lived artifact that is never published or fetched again. The default is chosen for a 24-hour expiry window: at least three announcements, tolerating two missed rounds. One pass runs as soon as the catalog loads, so a scheduler restart or index loss is repaired at the next node restart; failures are logged and never fatal, and shutdown stops the loop after the pass in flight.
 - `ForgetP2pArtifact(cluster_id, backend, key, node_id)` after local unpublish.
 - `LookupP2pArtifact(cluster_id, backend, key, exclude_node_id)` before broad peer polling.
+
+A scheduler may cap the rows it keeps per node. Re-announcement walks the catalog in store
+order and a cap that evicts the oldest row keeps the keys announced last in each pass, so a
+node holding more keys than the cap converges on a stable subset and earlier keys can be
+missing from the index until they are fetched or re-published. The index is a hint, not the
+source of truth.
 
 Scheduler keeps this artifact index in memory and stores only key-to-node mappings. Lookup responses are filtered through the same ready-node and backend endpoint checks as `ListP2pPeers`. Node unregister removes all artifact mappings for that node. Scheduler does not persist artifact catalogs, inspect artifact metadata or locators, or proxy bytes.
 

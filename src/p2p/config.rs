@@ -20,6 +20,8 @@ pub(crate) struct ResolvedP2pConfig {
     pub lookup_timeout: Duration,
     pub fetch_timeout: Duration,
     pub peer_discovery_refresh_interval: Duration,
+    /// `None` when periodic re-announcement is disabled.
+    pub reannounce_interval: Option<Duration>,
 }
 
 impl ResolvedP2pConfig {
@@ -42,6 +44,39 @@ impl ResolvedP2pConfig {
                 p2p.peer_discovery_refresh_interval_secs,
             )
             .max(Duration::from_secs(1)),
+            reannounce_interval: (p2p.reannounce_interval_secs > 0)
+                .then(|| Duration::from_secs(p2p.reannounce_interval_secs)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolved(reannounce_interval_secs: u64) -> ResolvedP2pConfig {
+        let mut config = P2pConfig::default();
+        config.reannounce_interval_secs = reannounce_interval_secs;
+        ResolvedP2pConfig::from_config(&config)
+    }
+
+    #[test]
+    fn reannounce_interval_defaults_to_six_hours() {
+        let config = P2pConfig::default();
+        assert_eq!(config.reannounce_interval_secs, 21600);
+        assert_eq!(
+            resolved(config.reannounce_interval_secs).reannounce_interval,
+            Some(Duration::from_secs(21600))
+        );
+    }
+
+    #[test]
+    fn reannounce_interval_zero_disables_periodic_reannouncement() {
+        assert_eq!(resolved(0).reannounce_interval, None);
+    }
+
+    #[test]
+    fn reannounce_interval_is_taken_verbatim_in_seconds() {
+        assert_eq!(resolved(10).reannounce_interval, Some(Duration::from_secs(10)));
     }
 }

@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -23,6 +23,9 @@ use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, GetRequest};
 use iroh_blobs::store::fs::{options::Options as FsStoreOptions, FsStore};
 use iroh_blobs::store::{GcConfig, ProtectOutcome};
 use iroh_blobs::{BlobFormat, BlobsProtocol, HashAndFormat};
+use rand::RngExt;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::{debug, info, instrument, trace, warn};
 
 use super::catalog::{
@@ -46,6 +49,18 @@ const MAX_CONCURRENT_CATALOG_LOOKUPS: usize = 4;
 const ENDPOINT_ADDR_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_STORE_GC_INTERVAL: Duration = Duration::from_mins(5);
 const PUBLISH_TAG_PREFIX: &str = "agentenv:p2p:v1:";
+/// Concurrent `RecordP2pArtifact` calls during one re-announce pass.
+const MAX_CONCURRENT_REANNOUNCES: usize = 4;
+/// Timeout for one scheduler announcement during a re-announce pass.
+const REANNOUNCE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long shutdown waits for an in-flight re-announce pass before aborting it.
+const REANNOUNCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-cycle jitter is drawn from `interval / REANNOUNCE_JITTER_DIVISOR`.
+const REANNOUNCE_JITTER_DIVISOR: u32 = 10;
+/// First retry delay after a re-announce pass with failures; doubles per failed pass.
+const REANNOUNCE_RETRY_INITIAL: Duration = Duration::from_secs(5);
+/// Upper bound on the retry delay after failed passes.
+const REANNOUNCE_RETRY_MAX: Duration = Duration::from_secs(60);
 
 enum BlobFetchSource {
     Local {
@@ -55,6 +70,34 @@ enum BlobFetchSource {
         blob_hash: iroh_blobs::Hash,
         providers: Vec<iroh::EndpointId>,
     },
+}
+
+/// Periodic re-announcement of the published catalog to the discovery.
+///
+/// Scheduler indexes expire keys some time after their last record. An
+/// artifact that is never published or fetched again would silently drop out
+/// of the index while it is still on disk, so the loop re-records every key in
+/// the published catalog well inside that window.
+struct ReannounceLoop {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl ReannounceLoop {
+    fn spawn(
+        published_catalog: PublishedArtifactCatalog,
+        peer_discovery: Arc<dyn P2pPeerDiscovery>,
+        interval: Duration,
+    ) -> Self {
+        let (stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(reannounce_published_artifacts(
+            published_catalog,
+            peer_discovery,
+            interval,
+            stop_rx,
+        ));
+        Self { stop, task }
+    }
 }
 
 /// P2P transport based on iroh + iroh-blobs.
@@ -81,6 +124,8 @@ pub struct IrohBlobsP2pTransport {
     lookup_timeout: Duration,
     fetch_timeout: Duration,
     pending_gc: Arc<AtomicBool>,
+    /// `None` when `[p2p].reannounce_interval_secs` is `0`.
+    reannounce: Mutex<Option<ReannounceLoop>>,
 }
 
 impl IrohBlobsP2pTransport {
@@ -155,6 +200,18 @@ impl IrohBlobsP2pTransport {
             "iroh artifact transport started"
         );
 
+        let reannounce = config.reannounce_interval.map(|interval| {
+            info!(
+                interval = ?interval,
+                "starting P2P published-artifact re-announce loop"
+            );
+            ReannounceLoop::spawn(
+                published_catalog.clone(),
+                Arc::clone(&peer_discovery),
+                interval,
+            )
+        });
+
         Ok(Self {
             node_id,
             peer_discovery,
@@ -167,6 +224,7 @@ impl IrohBlobsP2pTransport {
             lookup_timeout: config.lookup_timeout,
             fetch_timeout: config.fetch_timeout,
             pending_gc,
+            reannounce: Mutex::new(reannounce),
         })
     }
 
@@ -695,10 +753,47 @@ impl P2pTransport for IrohBlobsP2pTransport {
     }
 
     async fn shutdown(&self) -> Result<()> {
+        self.stop_reannounce().await;
         self.router
             .shutdown()
             .await
             .map_err(|err| Error::internal_message("shutdown embedded P2P endpoint", err))
+    }
+}
+
+impl IrohBlobsP2pTransport {
+    /// Stop the periodic re-announce loop and wait for the pass in flight.
+    ///
+    /// Idempotent and safe when the loop is disabled. Dropping the transport
+    /// without calling this only closes the loop's stop channel; the loop then
+    /// ends after the pass in flight without waiting.
+    async fn stop_reannounce(&self) {
+        let reannounce = self
+            .reannounce
+            .lock()
+            .expect("P2P re-announce lock poisoned")
+            .take();
+        let Some(ReannounceLoop {
+            stop,
+            mut task,
+        }) = reannounce
+        else {
+            return;
+        };
+        let _ = stop.send(true);
+        drop(stop);
+        match tokio::time::timeout(REANNOUNCE_SHUTDOWN_TIMEOUT, &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) if err.is_cancelled() => {}
+            Ok(Err(err)) => warn!(error = %err, "P2P artifact re-announce task failed"),
+            Err(_) => {
+                warn!(
+                    timeout = ?REANNOUNCE_SHUTDOWN_TIMEOUT,
+                    "P2P artifact re-announce task did not stop in time; aborting it"
+                );
+                task.abort();
+            }
+        }
     }
 }
 
@@ -796,6 +891,117 @@ fn publish_tag_name(key: &P2pArtifactKey) -> String {
     format!("{PUBLISH_TAG_PREFIX}{}", digest::sha256_hex(key.as_bytes()))
 }
 
+/// Re-announce this node's published catalog to the discovery forever.
+///
+/// The first pass runs as soon as the transport starts, so a scheduler that
+/// restarted or lost its index relearns this node's artifacts after a node
+/// restart instead of waiting a full interval. A pass with failures usually
+/// means the scheduler has not bound this node yet, so it is retried with
+/// backoff rather than waiting a full interval. Clean passes are jittered to
+/// keep co-starting nodes from re-announcing in lockstep.
+async fn reannounce_published_artifacts(
+    published_catalog: PublishedArtifactCatalog,
+    peer_discovery: Arc<dyn P2pPeerDiscovery>,
+    interval: Duration,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut consecutive_failed_passes = 0_u32;
+    loop {
+        let failed = reannounce_published_keys(&published_catalog, &peer_discovery).await;
+        consecutive_failed_passes = if failed == 0 {
+            0
+        } else {
+            consecutive_failed_passes.saturating_add(1)
+        };
+        let delay = next_reannounce_delay(interval, consecutive_failed_passes);
+        tokio::select! {
+            changed = stop.changed() => {
+                // A closed channel means the transport was dropped without
+                // waiting; either way the loop ends.
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+    debug!("P2P published-artifact re-announce loop stopped");
+}
+
+/// Delay before the next re-announce pass. Passes with failures retry with
+/// exponential backoff from `REANNOUNCE_RETRY_INITIAL`, never later than the
+/// normal interval; a clean pass resumes the jittered cadence.
+fn next_reannounce_delay(interval: Duration, consecutive_failed_passes: u32) -> Duration {
+    if consecutive_failed_passes == 0 {
+        let jitter = interval / REANNOUNCE_JITTER_DIVISOR;
+        return if jitter.is_zero() {
+            interval
+        } else {
+            interval + rand::rng().random_range(Duration::ZERO..=jitter)
+        };
+    }
+    let exponent = (consecutive_failed_passes - 1).min(16);
+    REANNOUNCE_RETRY_INITIAL
+        .saturating_mul(2_u32.pow(exponent))
+        .min(REANNOUNCE_RETRY_MAX)
+        .min(interval)
+}
+
+/// One best-effort re-announce pass with bounded concurrency. Returns how many
+/// announcements failed; failures and timeouts are logged and skipped.
+async fn reannounce_published_keys(
+    published_catalog: &PublishedArtifactCatalog,
+    peer_discovery: &Arc<dyn P2pPeerDiscovery>,
+) -> usize {
+    let keys = published_catalog.keys().await;
+    if keys.is_empty() {
+        return 0;
+    }
+    let total = keys.len();
+    let results: Vec<bool> = stream::iter(keys)
+        .map(|key| {
+            let peer_discovery = Arc::clone(peer_discovery);
+            async move {
+                let announcement =
+                    tokio::time::timeout(REANNOUNCE_RPC_TIMEOUT, peer_discovery.record_key(&key));
+                match announcement.await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(err)) => {
+                        warn!(
+                            key = %key,
+                            error = %err,
+                            "failed to re-announce P2P artifact in scheduler"
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        warn!(
+                            key = %key,
+                            timeout = ?REANNOUNCE_RPC_TIMEOUT,
+                            "P2P artifact re-announce call timed out"
+                        );
+                        false
+                    }
+                }
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_REANNOUNCES)
+        .collect()
+        .await;
+    let recorded = results.iter().filter(|recorded| **recorded).count();
+    let failed = total - recorded;
+    if failed == 0 {
+        debug!(recorded, "re-announced published P2P artifacts");
+    } else {
+        warn!(
+            recorded,
+            failed,
+            "P2P artifact re-announce pass completed with failures"
+        );
+    }
+    failed
+}
+
 fn gated_gc_config(interval: Duration, pending_gc: Arc<AtomicBool>) -> GcConfig {
     GcConfig {
         interval,
@@ -818,6 +1024,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::{Barrier, Notify};
 
+    use async_trait::async_trait;
+
     use crate::cfg::P2pConfig;
     use crate::p2p::config::ResolvedP2pConfig;
     use crate::p2p::discovery::P2pPeerDiscovery;
@@ -825,6 +1033,243 @@ mod tests {
     use crate::p2p::{NoopP2pPeerDiscovery, P2pPeer, P2pTransportKind, StaticP2pPeerDiscovery};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Discovery double that records every announcement and can fail on demand.
+    #[derive(Default)]
+    struct RecordingDiscovery {
+        recorded: Mutex<Vec<String>>,
+        failures_left: AtomicUsize,
+    }
+
+    impl RecordingDiscovery {
+        fn fail_announcements(&self, fail: bool) {
+            self.failures_left
+                .store(if fail { usize::MAX } else { 0 }, Ordering::SeqCst);
+        }
+
+        /// Fail the next `count` announcements, then succeed.
+        fn fail_next(&self, count: usize) {
+            self.failures_left.store(count, Ordering::SeqCst);
+        }
+
+        fn recorded_count(&self, key: &str) -> usize {
+            self.recorded
+                .lock()
+                .expect("recording lock poisoned")
+                .iter()
+                .filter(|recorded| recorded.as_str() == key)
+                .count()
+        }
+    }
+
+    #[async_trait]
+    impl P2pPeerDiscovery for RecordingDiscovery {
+        async fn peers(&self) -> Result<Vec<P2pPeer>> {
+            Ok(Vec::new())
+        }
+
+        async fn peers_for_key(&self, _key: &P2pArtifactKey) -> Result<Vec<P2pPeer>> {
+            Ok(Vec::new())
+        }
+
+        async fn record_key(&self, key: &P2pArtifactKey) -> Result<()> {
+            let failing = self
+                .failures_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                .is_ok();
+            if failing {
+                return Err(Error::internal_message(
+                    "record P2P artifact in scheduler",
+                    "discovery is down",
+                ));
+            }
+            self.recorded
+                .lock()
+                .expect("recording lock poisoned")
+                .push(key.clone());
+            Ok(())
+        }
+
+        async fn forget_key(&self, _key: &P2pArtifactKey) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn wait_for_recorded(discovery: &RecordingDiscovery, key: &str, expected: usize) {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while discovery.recorded_count(key) < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for {expected} announcements of {key}; saw {}",
+                discovery.recorded_count(key)
+            )
+        });
+    }
+
+    async fn publish_bytes(
+        transport: &IrohBlobsP2pTransport,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        transport
+            .publish(&P2pPublishRequest::bytes(key.to_string(), Bytes::copy_from_slice(bytes)))
+            .await
+    }
+
+    /// `0` disables the periodic loop; only the publish-time record remains.
+    #[tokio::test]
+    async fn reannounce_interval_zero_disables_periodic_announcements() -> Result<()> {
+        let temp = tempfile::tempdir().context("create temp test dir")?;
+        let discovery = Arc::new(RecordingDiscovery::default());
+        let mut config = p2p_config(temp.path().join("store"));
+        config.reannounce_interval_secs = 0;
+        let transport =
+            test_transport(&config, "reannounce-disabled-node", discovery.clone()).await?;
+
+        let key = "test/p2p/iroh/reannounce-disabled".to_string();
+        publish_bytes(&transport, &key, b"artifact bytes").await?;
+        wait_for_recorded(&discovery, &key, 1).await;
+
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert_eq!(
+            discovery.recorded_count(&key),
+            1,
+            "disabled re-announcement must not announce periodically"
+        );
+        transport.shutdown().await.context("shutdown P2P")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reannounce_records_every_published_key_on_each_pass() -> Result<()> {
+        let temp = tempfile::tempdir().context("create temp test dir")?;
+        let discovery = Arc::new(RecordingDiscovery::default());
+        let mut config = p2p_config(temp.path().join("store"));
+        config.reannounce_interval_secs = 1;
+        let transport = test_transport(&config, "reannounce-node", discovery.clone()).await?;
+
+        let first = "test/p2p/iroh/reannounce-first".to_string();
+        let second = "test/p2p/iroh/reannounce-second".to_string();
+        publish_bytes(&transport, &first, b"first artifact").await?;
+        publish_bytes(&transport, &second, b"second artifact").await?;
+        // Publish announces each key once on its own.
+        wait_for_recorded(&discovery, &first, 1).await;
+        wait_for_recorded(&discovery, &second, 1).await;
+
+        // The next periodic pass re-announces both keys.
+        wait_for_recorded(&discovery, &first, 2).await;
+        wait_for_recorded(&discovery, &second, 2).await;
+        transport.shutdown().await.context("shutdown P2P")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reannounce_survives_failing_scheduler_announcements() -> Result<()> {
+        let temp = tempfile::tempdir().context("create temp test dir")?;
+        let discovery = Arc::new(RecordingDiscovery::default());
+        discovery.fail_announcements(true);
+        let mut config = p2p_config(temp.path().join("store"));
+        config.reannounce_interval_secs = 1;
+        let transport =
+            test_transport(&config, "reannounce-failing-node", discovery.clone()).await?;
+
+        let key = "test/p2p/iroh/reannounce-failing".to_string();
+        // Publishing succeeds even while every announcement fails.
+        publish_bytes(&transport, &key, b"artifact bytes").await?;
+        assert_eq!(discovery.recorded_count(&key), 0);
+
+        // Let at least one pass fail, then let the scheduler recover: the
+        // loop must still be alive and record the key on a later pass.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        discovery.fail_announcements(false);
+        wait_for_recorded(&discovery, &key, 1).await;
+
+        transport.shutdown().await.context("shutdown P2P")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reannounce_announces_persisted_catalog_at_startup() -> Result<()> {
+        let temp = tempfile::tempdir().context("create temp test dir")?;
+        let store_dir = temp.path().join("store");
+        let mut config = p2p_config(store_dir.clone());
+        config.reannounce_interval_secs = 0;
+        let transport =
+            test_transport(&config, "startup-node", Arc::new(NoopP2pPeerDiscovery)).await?;
+        let key = "test/p2p/iroh/reannounce-startup".to_string();
+        publish_bytes(&transport, &key, b"artifact bytes").await?;
+        transport.shutdown().await.context("shutdown P2P")?;
+        // Release the first transport's store before reopening the same path.
+        drop(transport);
+
+        // Restart with a fresh discovery and a long interval: only the startup
+        // pass can announce the key before the first interval elapses.
+        let discovery = Arc::new(RecordingDiscovery::default());
+        let mut restarted = p2p_config(store_dir);
+        restarted.reannounce_interval_secs = 3600;
+        let transport = test_transport(&restarted, "startup-node", discovery.clone()).await?;
+        wait_for_recorded(&discovery, &key, 1).await;
+
+        transport.shutdown().await.context("shutdown P2P")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reannounce_retries_a_failed_startup_pass_before_the_interval() -> Result<()> {
+        let temp = tempfile::tempdir().context("create temp test dir")?;
+        let store_dir = temp.path().join("store");
+        let mut config = p2p_config(store_dir.clone());
+        config.reannounce_interval_secs = 0;
+        let transport =
+            test_transport(&config, "startup-retry-node", Arc::new(NoopP2pPeerDiscovery)).await?;
+        let key = "test/p2p/iroh/reannounce-startup-retry".to_string();
+        publish_bytes(&transport, &key, b"artifact bytes").await?;
+        transport.shutdown().await.context("shutdown P2P")?;
+        drop(transport);
+
+        // The scheduler has not bound this node yet, so the startup pass fails
+        // once. The interval is an hour: only the retry can announce in time.
+        let discovery = Arc::new(RecordingDiscovery::default());
+        discovery.fail_next(1);
+        let mut restarted = p2p_config(store_dir);
+        restarted.reannounce_interval_secs = 3600;
+        let transport = test_transport(&restarted, "startup-retry-node", discovery.clone()).await?;
+        wait_for_recorded(&discovery, &key, 1).await;
+
+        transport.shutdown().await.context("shutdown P2P")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reannounce_stops_on_shutdown() -> Result<()> {
+        let temp = tempfile::tempdir().context("create temp test dir")?;
+        let discovery = Arc::new(RecordingDiscovery::default());
+        let mut config = p2p_config(temp.path().join("store"));
+        config.reannounce_interval_secs = 1;
+        let transport = test_transport(&config, "reannounce-stop-node", discovery.clone()).await?;
+
+        let key = "test/p2p/iroh/reannounce-stop".to_string();
+        publish_bytes(&transport, &key, b"artifact bytes").await?;
+        wait_for_recorded(&discovery, &key, 2).await;
+
+        transport.shutdown().await.context("shutdown P2P")?;
+        let after_shutdown = discovery.recorded_count(&key);
+        assert!(
+            after_shutdown >= 2,
+            "expected at least two announcements before shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert_eq!(
+            discovery.recorded_count(&key),
+            after_shutdown,
+            "re-announce loop must stop on shutdown"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn buffered_lookup_preserves_candidate_order() {

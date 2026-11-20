@@ -85,6 +85,11 @@ impl PublishedArtifactCatalog {
         self.inner.read().await.get(key).cloned()
     }
 
+    /// Snapshot of the keys this node currently publishes.
+    pub(crate) async fn keys(&self) -> Vec<P2pArtifactKey> {
+        self.inner.read().await.keys().cloned().collect()
+    }
+
     pub(crate) async fn upsert(&self, descriptor: P2pArtifactDescriptor) -> Result<()> {
         let bytes = serde_json::to_vec(&descriptor).context("serialize P2P catalog entry")?;
         self.store
