@@ -13,9 +13,28 @@ pub use network::{NetworkConfig, NetworkEgressConfig, NetworkInternalConfig};
 use overlaybd::config::UpperMode;
 use serde::Deserialize;
 
+#[cfg(test)]
+use crate::path_identity::path_is_inside;
 use crate::virtualization::VirtualizationMode;
 
 const ENV_CONFIG_PATH: &str = "AENV_CONFIG_PATH";
+
+/// Test-isolation knob: when set in a test build, `AENV_TEST_STATE_DIR` is the
+/// root for the state paths unless the explicit per-path overrides are set.
+/// Mirrors the Makefile's test targets.
+#[cfg(test)]
+const ENV_TEST_STATE_DIR: &str = "AENV_TEST_STATE_DIR";
+#[cfg(test)]
+const ENV_HOME_PATH: &str = "AENV_HOME_PATH";
+#[cfg(test)]
+const ENV_RUNTIME_PATH: &str = "AENV_RUNTIME_PATH";
+
+/// State roots from `config/default.toml`'s bundled defaults. A test build
+/// must never resolve here: an unisolated `cargo test` would otherwise open and
+/// rewrite a live node's stores (eg. the image-cache RocksDB under
+/// `<home>/image-cache/metadata`).
+#[cfg(test)]
+const PRODUCTION_STATE_ROOTS: [&str; 2] = ["/var/lib/aenv", "/run/aenv"];
 
 #[cfg(test)]
 const TEST_ACCESS_TOKEN_HASH_SEED: &str = "agentenv-unit-test-access-token-seed";
@@ -1781,6 +1800,7 @@ impl ConfigManager {
         #[cfg(test)]
         let manager = {
             let mut manager = manager;
+            assert_test_state_is_isolated(&manager.config);
             manager
                 .config
                 .sandbox
@@ -1836,6 +1856,8 @@ impl ConfigManager {
             .file(path)
             .load()
             .with_context(|| format!("load config {}", path.display()))?;
+        #[cfg(test)]
+        apply_test_state_dir_override(&mut config);
         config.normalize(config_dir)?;
         config.validate()?;
 
@@ -1849,6 +1871,49 @@ impl ConfigManager {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     }
+}
+
+/// In test builds, `AENV_TEST_STATE_DIR` redirects the state roots to an
+/// isolated directory (mirroring the Makefile test targets). Explicit
+/// `AENV_HOME_PATH` / `AENV_RUNTIME_PATH` overrides win; the resolved values
+/// are then checked by [`assert_test_state_is_isolated`].
+#[cfg(test)]
+fn apply_test_state_dir_override(config: &mut AppConfig) {
+    let Some(root) = ConfigManager::env_path(ENV_TEST_STATE_DIR) else {
+        return;
+    };
+    if ConfigManager::env_path(ENV_HOME_PATH).is_none() {
+        config.home_path = root.join("home");
+    }
+    if ConfigManager::env_path(ENV_RUNTIME_PATH).is_none() {
+        config.runtime_path = root.join("run");
+    }
+}
+
+/// Test builds panic instead of resolving to a production state root.
+#[cfg(test)]
+pub(crate) fn assert_state_path_is_isolated(path: &Path, variable: &str) {
+    // Compare stable filesystem identities, not lexical prefixes: `/var/run`
+    // aliases `/run` on Linux and a symlink can point into a protected root.
+    // `path_is_inside` resolves symlinks through the nearest existing ancestor,
+    // so protected roots that do not exist yet are still normalized.
+    if PRODUCTION_STATE_ROOTS
+        .iter()
+        .any(|root| path_is_inside(path, Path::new(*root)))
+    {
+        panic!(
+            "refusing to use the production state path {} ({variable}) in a test build; \
+             set AENV_TEST_STATE_DIR to an isolated directory before running tests",
+            path.display()
+        );
+    }
+}
+
+/// Every state root a test build is about to use must be isolated.
+#[cfg(test)]
+pub(crate) fn assert_test_state_is_isolated(config: &AppConfig) {
+    assert_state_path_is_isolated(&config.home_path, ENV_HOME_PATH);
+    assert_state_path_is_isolated(&config.runtime_path, ENV_RUNTIME_PATH);
 }
 
 fn resolve_relative_to(base_dir: &Path, path: &Path) -> PathBuf {
@@ -1967,6 +2032,59 @@ mod tests {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
         ConfigManager::new_from_path(&workspace.join("config/default.toml"))?;
         Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "AENV_TEST_STATE_DIR")]
+    fn production_state_paths_are_rejected_in_test_builds() {
+        assert_test_state_is_isolated(&AppConfig::default());
+    }
+
+    #[test]
+    fn production_state_roots_cover_the_bundled_defaults() {
+        let config = AppConfig::default();
+        let home = config.home_path.to_str().expect("home path is utf8");
+        let runtime = config.runtime_path.to_str().expect("runtime path is utf8");
+        assert!(
+            PRODUCTION_STATE_ROOTS.contains(&home),
+            "guard is missing the home default {home}"
+        );
+        assert!(
+            PRODUCTION_STATE_ROOTS.contains(&runtime),
+            "guard is missing the runtime default {runtime}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "AENV_TEST_STATE_DIR")]
+    fn var_run_alias_of_the_runtime_root_is_rejected() {
+        // /var/run is a symlink to /run on common Linux layouts, so this path
+        // resolves into the protected runtime root.
+        let var_run_is_symlink = std::fs::symlink_metadata("/var/run")
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if !var_run_is_symlink {
+            eprintln!("skipping: /var/run is not a symlink on this host");
+            return;
+        }
+        assert_state_path_is_isolated(Path::new("/var/run/aenv"), "AENV_RUNTIME_PATH");
+    }
+
+    #[test]
+    fn symlinked_path_into_a_protected_root_is_detected() {
+        // Hermetic alias case: the symlink and the protected root both live in
+        // a temp dir, so this does not depend on /run or /var/lib/aenv.
+        let temp = tempdir().expect("temp dir");
+        let protected = temp.path().join("protected");
+        std::fs::create_dir_all(protected.join("home")).expect("create protected root");
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&protected, &alias).expect("create alias symlink");
+
+        assert!(path_is_inside(&alias.join("home"), &protected));
+        assert!(!path_is_inside(
+            &temp.path().join("somewhere-else"),
+            &protected
+        ));
     }
 
     /// Dotted paths of every leaf key in the configuration schema.

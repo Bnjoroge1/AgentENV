@@ -1,19 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use overlaybd::config::{
-    lexically_normalize_path, load_image_config as load_overlaybd_image_config,
-};
+use overlaybd::config::load_image_config as load_overlaybd_image_config;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::local_store::{LocalKvBatchOp, LocalKvStore, LocalStoreDurability};
 use crate::p2p::P2pArtifactKey;
+use crate::path_identity::path_is_inside;
 
 const SCHEMA_VERSION: u32 = 1;
 const SCHEMA_VERSION_KEY: &[u8] = b"schema/version";
@@ -876,45 +874,6 @@ pub(super) fn load_cache_owned_image_config_facts(
         local_file_lowers,
         upper_file,
     })
-}
-
-pub(super) fn stable_path_identity(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    };
-    let absolute = lexically_normalize_path(&absolute);
-    canonicalize_nearest_existing_parent(&absolute)
-}
-
-/// True when `path` is `parent` or lives under it, compared on stable identities
-/// (lexical normalization + nearest-existing-parent canonicalization) so it is
-/// robust to `..`, symlinks, and not-yet-existing leaves.
-pub(super) fn path_is_inside(path: &Path, parent: &Path) -> bool {
-    stable_path_identity(path).starts_with(stable_path_identity(parent))
-}
-
-fn canonicalize_nearest_existing_parent(path: &Path) -> PathBuf {
-    let mut suffix = Vec::<OsString>::new();
-    let mut cursor = path;
-    loop {
-        if let Ok(mut base) = std::fs::canonicalize(cursor) {
-            for component in suffix.iter().rev() {
-                base.push(component);
-            }
-            return base;
-        }
-        if let Some(name) = cursor.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        let Some(parent) = cursor.parent().filter(|parent| *parent != cursor) else {
-            return path.to_path_buf();
-        };
-        cursor = parent;
-    }
 }
 
 fn hard_commit_object_put_op(

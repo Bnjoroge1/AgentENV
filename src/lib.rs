@@ -15,6 +15,7 @@ pub mod observability;
 pub mod orchestrator;
 pub mod overlaybd;
 pub mod p2p;
+mod path_identity;
 pub mod privileges;
 pub mod prometheus;
 mod proto;

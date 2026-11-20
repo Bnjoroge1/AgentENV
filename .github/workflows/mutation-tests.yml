@@ -23,9 +23,15 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants
+      - name: Prepare isolated test state
+        run: mkdir -p "$RUNNER_TEMP/mutation-tests/state/home" "$RUNNER_TEMP/mutation-tests/state/run"
       - name: Mutation tests (${{ matrix.package }})
         id: mutants
         continue-on-error: true
+        env:
+          # Test builds refuse the production state roots; keep all state under
+          # the runner's temp dir like the Makefile test targets do.
+          AENV_TEST_STATE_DIR: ${{ runner.temp }}/mutation-tests/state
         # Memory limit per test: 8192MB (prevents OOM from taking down runner)
         # Jobs: 12 parallel
         run: cargo adev mutants --package ${{ matrix.package }} --jobs 12 --memory-limit-mb 8192

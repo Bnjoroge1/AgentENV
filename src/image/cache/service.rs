@@ -20,9 +20,8 @@ use super::gc::{
     ImageCacheLiveRuntimeRefs,
 };
 use super::graph::{
-    non_empty, path_is_inside, stable_path_identity, unix_now_secs, CapacityEvictionCandidate,
-    HardCommitId, HardCommitObjectRecord, ImageCacheConfigId, ImageCacheHoldOwner,
-    ImageCacheMetadataStore,
+    non_empty, unix_now_secs, CapacityEvictionCandidate, HardCommitId, HardCommitObjectRecord,
+    ImageCacheConfigId, ImageCacheHoldOwner, ImageCacheMetadataStore,
 };
 use super::source_config::{
     read_source_image_metadata, source_image_config_filename, source_image_config_is_usable,
@@ -42,6 +41,7 @@ use crate::local_store::LocalStoreDurability;
 use crate::p2p::{
     P2pArtifactKey, P2pFetchOptions, P2pPublishMode, P2pPublishRequest, P2pTransport,
 };
+use crate::path_identity::{path_is_inside, stable_path_identity};
 
 const IMAGE_CACHE_CONFIG_DIR: &str = "configs";
 const IMAGE_CACHE_INDEX_DIR: &str = "indexes";
@@ -101,7 +101,10 @@ impl fmt::Debug for ImageCacheService {
 
 impl ImageCacheService {
     pub(crate) fn shared_from_app_config(config: &AppConfig) -> Arc<Self> {
-        Self::shared_from_resolved_config(config.image_cache_layout())
+        let resolved = config.image_cache_layout();
+        #[cfg(test)]
+        crate::cfg::assert_state_path_is_isolated(&resolved.root_dir, "image-cache root_dir");
+        Self::shared_from_resolved_config(resolved)
     }
 
     fn shared_from_resolved_config(config: ResolvedImageCacheConfig) -> Arc<Self> {
@@ -1790,6 +1793,50 @@ mod tests {
             capacity_bytes: None,
             open_evict_idle_secs: 600,
         })
+    }
+
+    #[test]
+    #[should_panic(expected = "AENV_TEST_STATE_DIR")]
+    fn shared_service_refuses_production_image_cache_root_in_test_builds() {
+        // Mirrors an unisolated `cargo test`: the bundled default config
+        // resolves the image cache root under the node's live state directory.
+        let mut config = AppConfig::default();
+        config.image.cache.root_dir = PathBuf::from("/var/lib/aenv/image-cache");
+        let _ = ImageCacheService::shared_from_app_config(&config);
+    }
+
+    #[test]
+    fn shared_service_accepts_isolated_image_cache_root_in_test_builds() {
+        let temp = TempDir::new().expect("temp dir");
+        let mut config = AppConfig::default();
+        config.image.cache.root_dir = temp.path().join("image-cache");
+        let service = ImageCacheService::shared_from_app_config(&config);
+        assert!(
+            service.metadata_store_path.starts_with(temp.path()),
+            "metadata store escaped to {}",
+            service.metadata_store_path.display()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "AENV_TEST_STATE_DIR")]
+    fn shared_service_refuses_symlinked_production_image_cache_root_in_test_builds() {
+        // A symlink under a temp dir that resolves into the node's live home
+        // must be refused just like the literal path.
+        let live_home = Path::new("/var/lib/aenv");
+        if !live_home.exists() {
+            eprintln!(
+                "skipping: {} does not exist on this host",
+                live_home.display()
+            );
+            return;
+        }
+        let temp = TempDir::new().expect("temp dir");
+        let alias = temp.path().join("live-home");
+        std::os::unix::fs::symlink(live_home, &alias).expect("alias symlink");
+        let mut config = AppConfig::default();
+        config.image.cache.root_dir = alias.join("image-cache");
+        let _ = ImageCacheService::shared_from_app_config(&config);
     }
 
     fn image_config_json(repo_blob_url: &str, lowers: serde_json::Value) -> serde_json::Value {

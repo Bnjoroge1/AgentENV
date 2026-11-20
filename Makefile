@@ -45,7 +45,12 @@ CAPABILITY_RUNNER = CARGO_TARGET_$(CARGO_HOST_TARGET_ENV)_RUNNER="$(CURDIR)/scri
 AENV_TEST_STATE_ID ?= $(if $(GITHUB_RUN_ID),$(GITHUB_RUN_ID)-$(GITHUB_RUN_ATTEMPT),local-$$(id -u))
 AENV_TEST_STATE_DIR ?= /tmp/aenv-test-$(AENV_TEST_STATE_ID)
 AENV_TEST_DEPS_PATH ?= $(if $(AENV_DEPS_PATH),$(AENV_DEPS_PATH),/var/lib/aenv/deps)
-CAPABILITY_TEST_ENV := AENV_HOME_PATH="$(AENV_TEST_STATE_DIR)/home" AENV_RUNTIME_PATH="$(AENV_TEST_STATE_DIR)/run" AENV_DEPS_PATH="$(AENV_TEST_DEPS_PATH)"
+# Every target that runs agentenv tests must point the test process at the
+# isolated state dir: test builds refuse the production state roots
+# (/var/lib/aenv, /run/aenv). AENV_TEST_STATE_DIR is also the fallback the code
+# uses when AENV_HOME_PATH/AENV_RUNTIME_PATH are not set.
+TEST_ISOLATION_ENV := AENV_TEST_STATE_DIR="$(AENV_TEST_STATE_DIR)" AENV_HOME_PATH="$(AENV_TEST_STATE_DIR)/home" AENV_RUNTIME_PATH="$(AENV_TEST_STATE_DIR)/run" AENV_DEPS_PATH="$(AENV_TEST_DEPS_PATH)"
+CAPABILITY_TEST_ENV := $(TEST_ISOLATION_ENV)
 UVM_UBLK_DAEMON_INSTALL_PATH := $(AENV_HOME_PATH)/ublk/uvm-ublk-daemon
 DEBUG_PROFILE_DIR := $${CARGO_TARGET_DIR:-$$(pwd)/target}/debug
 
@@ -62,7 +67,7 @@ TARGET_PROFILE_DIR = $${CARGO_TARGET_DIR:-$$(pwd)/target}/$(PROFILE)
 	build-ublk install-ublk \
 	fmt clippy \
 	mutants coverage \
-	test test-unit test-integration prepare-agent-test-state test-agent test-agent-integration test-envd test-ublk \
+	test test-unit test-integration prepare-test-isolation prepare-agent-test-state test-agent test-agent-integration test-envd test-ublk \
 	test-e2e test-e2e-compose test-e2e-k8s test-e2e-all test-buildkit test-buildkit-users test-drive-e2e \
 	bench bench-snapshot bench-ublk bench-orchestrator-store \
 	ci-deps ci-deps-protoc \
@@ -115,19 +120,24 @@ clippy:
 	# already-`#[must_use]` type. The attribute is macro output, not our code.
 	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings -A clippy::double_must_use
 
-mutants:
-	$(CARGO) adev mutants
+mutants: prepare-test-isolation
+	$(TEST_ISOLATION_ENV) $(CARGO) adev mutants
 
-coverage:
+coverage: prepare-test-isolation
 	$(MAKE) install-ublk PROFILE=debug
 	PATH="$${CARGO_TARGET_DIR:-$$(pwd)/target}/debug:$$PATH" \
-	$(CARGO) adev coverage
+	$(TEST_ISOLATION_ENV) $(CARGO) adev coverage
 
 test: test-agent test-envd test-ublk
 
-test-unit:
-	$(CARGO) test -p agentenv -p envd -p linux-cap --lib
-	$(CARGO) test -p aenv --bin aenv
+# The capability runner creates the isolated state roots as the run user;
+# tests that go straight through cargo need them to exist too.
+prepare-test-isolation:
+	mkdir -p "$(AENV_TEST_STATE_DIR)/home" "$(AENV_TEST_STATE_DIR)/run"
+
+test-unit: prepare-test-isolation
+	$(TEST_ISOLATION_ENV) $(CARGO) test -p agentenv -p envd -p linux-cap --lib
+	$(TEST_ISOLATION_ENV) $(CARGO) test -p aenv --bin aenv
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv --lib -- --ignored
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-ublk -p uvm-ublk-daemon --lib
 	bash scripts/tests/verify-capability-runner.sh

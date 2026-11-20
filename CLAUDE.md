@@ -118,7 +118,7 @@ make test-unit                            # selected unit and capability tests
 make test                                 # agent, envd, and storage suites
 make test-agent-integration                # includes snapshot OSS E2E tests
 make test-ublk                             # includes OverlayBD and RustFS tests
-cargo test -p agentenv --lib test_name      # focused unit test
+AENV_TEST_STATE_DIR=/tmp/aenv-test-$(id -u) cargo test -p agentenv --lib test_name  # focused unit test
 make -C services test                      # gateway and scheduler tests
 make -C services fmt-check vet             # Go lint
 make start-server                         # build/install daemon and run server
@@ -138,7 +138,11 @@ runner/environment setup for filtered privileged tests. VM tests require Linux,
 some suites need network access or object-storage services.
 
 Use isolated `AENV_TEST_STATE_DIR` state and `AENV_TEST_DEPS_PATH` dependencies,
-never a live server's state. Set `AENV_CONFIG_PATH` for non-default test configs.
+never a live server's state. Test builds refuse the production state roots
+(`/var/lib/aenv`, `/run/aenv`), so direct `cargo test` runs must set
+`AENV_TEST_STATE_DIR` (or `AENV_HOME_PATH` and `AENV_RUNTIME_PATH`); the
+Makefile test targets and `scripts/run-with-capabilities.sh` set it for you.
+Set `AENV_CONFIG_PATH` for non-default test configs.
 
 ## Configuration and Conventions
 

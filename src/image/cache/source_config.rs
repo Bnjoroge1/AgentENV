@@ -8,10 +8,11 @@ use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::warn;
 
-use super::graph::{load_cache_owned_image_config_facts, non_empty, stable_path_identity};
+use super::graph::{load_cache_owned_image_config_facts, non_empty};
 use crate::digest;
 use crate::image::commit_index::sanitize_filename_component;
 use crate::image::ImageResolutionMetadata;
+use crate::path_identity::stable_path_identity;
 
 const MAX_SOURCE_IMAGE_SCOPE_COMPONENT_LEN: usize = 96;
 const SOURCE_IMAGE_SCOPE_HASH_HEX_LEN: usize = 16;
