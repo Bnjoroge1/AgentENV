@@ -791,6 +791,12 @@ where
                     });
                 }
                 let launch_image_configs = committed.image_configs.clone();
+                // Name the source snapshot in this launch's log lines. A cold
+                // resume (the snapshot's memory layer is not in the node's block
+                // cache) is orders of magnitude slower than the next resume of
+                // the same snapshot, so the id is what makes a slow launch
+                // attributable to one snapshot instead of to "restores".
+                info!(snapshot_id = %record.id, "launching sandbox from snapshot");
                 let mut extra_mmds = serde_json::Map::new();
                 if !launch_image_configs.is_empty() {
                     extra_mmds.insert("imageConfigs".to_string(), launch_image_configs.to_value());

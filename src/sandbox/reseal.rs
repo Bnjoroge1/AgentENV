@@ -191,10 +191,22 @@ impl ResealPlan {
 }
 
 /// What a successful reseal cost, for logs and metrics.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResealReport {
     pub attempts: usize,
     pub elapsed: Duration,
+}
+
+/// What the readiness handshake cost on one launch, for logs and metrics.
+///
+/// `init` always runs; the reseal only runs for a launch that restored a
+/// snapshot. Both are timed here rather than inferred from the reseal's own
+/// `elapsed_ms`, so a slow restore can be attributed from the aenv log alone
+/// instead of by joining the Firecracker and ublk-daemon logs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HandshakeReport {
+    pub init: Duration,
+    pub reseal: Option<ResealReport>,
 }
 
 /// The host-to-guest calls the reseal needs. Implemented by envd for real
@@ -283,12 +295,15 @@ pub(crate) async fn init_then_reseal(
     channel: &dyn ResealChannel,
     init: impl std::future::Future<Output = Result<()>>,
     reseal: Option<(&ResealPlan, Duration)>,
-) -> Result<Option<ResealReport>> {
+) -> Result<HandshakeReport> {
+    let init_started = Instant::now();
     init.await.context("envd init")?;
-    match reseal {
-        Some((plan, deadline)) => run(channel, plan, deadline).await.map(Some),
-        None => Ok(None),
-    }
+    let init = init_started.elapsed();
+    let reseal = match reseal {
+        Some((plan, deadline)) => Some(run(channel, plan, deadline).await?),
+        None => None,
+    };
+    Ok(HandshakeReport { init, reseal })
 }
 
 /// Reseal the guest behind `channel`, retrying once, and fail closed.
@@ -701,11 +716,13 @@ mod tests {
             }
         };
 
-        init_then_reseal(&channel, init, Some((&plan, TEST_DEADLINE)))
+        let report = init_then_reseal(&channel, init, Some((&plan, TEST_DEADLINE)))
             .await
             .unwrap();
 
         assert_eq!(*channel.seen.lock().unwrap(), vec!["install"]);
+        let reseal = report.reseal.expect("a clone launch reports its reseal");
+        assert_eq!(reseal.attempts, 1);
     }
 
     #[tokio::test]
@@ -726,9 +743,36 @@ mod tests {
     #[tokio::test]
     async fn no_plan_means_init_only() {
         let channel = FakeChannel::default();
-        init_then_reseal(&channel, async { Ok(()) }, None)
+        let report = init_then_reseal(&channel, async { Ok(()) }, None)
             .await
             .unwrap();
+        assert!(channel.calls().is_empty());
+        assert!(report.reseal.is_none(), "no plan means no reseal ran");
+        assert!(report.init < Duration::from_secs(1), "init is timed");
+    }
+
+    #[tokio::test]
+    async fn the_handshake_report_times_init_separately_from_the_reseal() {
+        // A cold restore spends most of its budget before the reseal even
+        // starts, so `init` is timed on its own: the reseal's own
+        // `elapsed_ms` cannot attribute a slow launch.
+        let channel = FakeChannel::default();
+        let report = init_then_reseal(
+            &channel,
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            report.init >= Duration::from_millis(40),
+            "init's own cost is reported: {:?}",
+            report.init
+        );
         assert!(channel.calls().is_empty());
     }
 

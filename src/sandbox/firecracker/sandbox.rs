@@ -1637,12 +1637,14 @@ impl FirecrackerSandbox {
         let Some(envd_instance) = self.envd_instance.as_ref() else {
             return Err(anyhow::anyhow!("envd instance not initialized"));
         };
+        let envd_ready_started = Instant::now();
         envd_instance
             .wait_for_ready(
                 self.runtime_policy.envd_timeout,
                 self.runtime_policy.envd_poll_interval,
             )
             .await?;
+        let envd_ready = envd_ready_started.elapsed();
         if let Some(tools) = &self.resources.tools_ublk_device {
             let _ = UblkDeviceManager::global()
                 .notify_sandbox_ready(tools.image_config_path())
@@ -1690,13 +1692,19 @@ impl FirecrackerSandbox {
         )
         .await
         .with_context(|| format!("sandbox {} failed the init-then-reseal handshake", self.id))?;
-        if let Some(report) = report {
-            debug!(
-                attempts = report.attempts,
-                elapsed_ms = report.elapsed.as_millis() as u64,
-                "clone reseal applied before readiness"
-            );
-        }
+        // One line per launch. These phases are where a cold restore spends its
+        // whole budget: the resumed guest faults its memory in from the snapshot
+        // layers, so the envd-ready wait and every guest call (init, reseal) pay
+        // for whatever is not already cached on this node. Nothing else logs
+        // them, and the reseal's own `elapsed_ms` hides `init` inside its start.
+        info!(
+            sandbox_id = %self.id,
+            envd_ready_ms = envd_ready.as_millis() as u64,
+            init_ms = report.init.as_millis() as u64,
+            reseal_ms = report.reseal.map(|report| report.elapsed.as_millis() as u64),
+            reseal_attempts = report.reseal.map(|report| report.attempts),
+            "sandbox readiness phases"
+        );
 
         // The snapshot already carries mount state for its existing drives,
         // and init mounts fresh drives except read-only volumes. Only the
@@ -2897,6 +2905,17 @@ impl FirecrackerSandbox {
             .memory_snapshot
             .overlaybd_global_config_path
             .clone();
+        // Startup-manifest prefetch is off unless the deployment enables both
+        // `[snapshot.memory_startup_pack]` knobs, and a snapshot without a
+        // manifest is resumed purely by demand paging through the layer cache.
+        // Log which one this resume got, so a slow launch in the journal says
+        // whether a prefetcher was in play at all.
+        info!(
+            sandbox_id = %self.id,
+            mem_virtual_size = config.mem_virtual_size,
+            startup_manifest = config.memory_startup_pack.is_some(),
+            "resuming from a snapshot memory device"
+        );
         if let Some(pack) = &config.memory_startup_pack {
             match &pack.source {
                 crate::snapshot::ResolvedStartupPackSource::OssUrl(_) => {
