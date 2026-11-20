@@ -14,7 +14,7 @@ aenv volume create <name> [options]
 | Argument or option | Default | Description |
 | --- | --- | --- |
 | `<name>` | Required | Unique name for the new volume. |
-| `--size-mb <MiB>` | `65536` | Volume size in MiB. The value must be greater than zero. |
+| `--size-mb <MiB>` | `65536` | Volume size in MiB. A fork must match its source; an image-backed volume defaults to the image's virtual size. The value must be greater than zero. |
 | `--mode <exclusive\|ro>` | `exclusive` | Access mode for the new volume. |
 | `--from-volume <volume>` | None | Create a copy-on-write fork from an existing volume ID or name. Conflicts with `--image`. |
 | `--image <image>` | None | Initialize the volume from an OCI image. Conflicts with `--from-volume`. |
@@ -111,6 +111,12 @@ image, AgentENV keeps the remote layer references and does not
 download the layer contents during volume creation. Blocks are
 fetched from the OCI registry on demand when the mounted volume
 is read, and then retained in the local remote-block cache.
+
+The volume's size is the image's virtual block-device size: omit `--size-mb`
+to record that size, or pass it and it must match, otherwise creation is
+refused with both sizes. For an OverlayBD-native image whose layer contents
+are not on the node, creation does not fetch them, so the recorded size is the
+default (or the given) one and the mount verifies it against the image.
 
 ### During a Primary Store Outage
 

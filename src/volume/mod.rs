@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use overlaybd::config::{ImageConfig, LayerConfig};
+use overlaybd::layer_metadata::{read_overlaybd_layer_virtual_size, resolve_local_layer_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -224,8 +225,17 @@ pub enum VolumeError {
     InvalidSize,
     #[error("volume size exceeds the configured maximum of {max_size_mb} MiB")]
     SizeLimitExceeded { max_size_mb: u64 },
-    #[error("volume child size must match its source size")]
-    SizeMismatch,
+    #[error(
+        "volume size {requested_mb} MiB does not match the source virtual size {source_bytes} bytes"
+    )]
+    SizeMismatch {
+        requested_mb: u64,
+        source_bytes: u64,
+    },
+    #[error(
+        "source virtual size {virtual_size_bytes} bytes is not a whole number of MiB, which the volume size record requires"
+    )]
+    SourceSizeNotMiBAligned { virtual_size_bytes: u64 },
     #[error("sandbox cannot mount more than {max_count} volumes")]
     TooManyMountedVolumes { max_count: usize },
     #[error("source volume not found: {0}")]
@@ -1172,19 +1182,22 @@ impl VolumeManager {
         source_config: Option<PathBuf>,
         size_mb: u64,
     ) -> Result<VolumeRecord, VolumeError> {
-        self.create_with_options(name, mode, from_volume, source_config, size_mb, false)
+        self.create_with_options(name, mode, from_volume, source_config, Some(size_mb), false)
             .await
     }
 
     /// Creates a volume like [`VolumeManager::create`], additionally carrying
     /// the `gc_when_unaliased` opt-in persisted on the volume record.
+    ///
+    /// `size_mb` is required for empty volumes and forks, and optional for
+    /// image sources: `None` adopts the image's own virtual size.
     pub async fn create_with_options(
         &self,
         name: String,
         mode: VolumeMode,
         from_volume: Option<String>,
         source_config: Option<PathBuf>,
-        size_mb: u64,
+        size_mb: Option<u64>,
         gc_when_unaliased: bool,
     ) -> Result<VolumeRecord, VolumeError> {
         self.create_with_source_owner(
@@ -1213,7 +1226,7 @@ impl VolumeManager {
             VolumeMode::Exclusive,
             seed.map(|id| (id, None)),
             None,
-            size_mb,
+            Some(size_mb),
             Some(owner),
             false,
         )
@@ -1227,15 +1240,15 @@ impl VolumeManager {
         mode: VolumeMode,
         from_volume: Option<(String, Option<&str>)>,
         source_config: Option<PathBuf>,
-        size_mb: u64,
+        size_mb: Option<u64>,
         reserved_owner: Option<&str>,
         gc_when_unaliased: bool,
     ) -> Result<VolumeRecord, VolumeError> {
         validate_name(&name)?;
-        if size_mb == 0 {
+        if size_mb == Some(0) {
             return Err(VolumeError::InvalidSize);
         }
-        if size_mb > self.limits.max_size_mb {
+        if size_mb.is_some_and(|requested_mb| requested_mb > self.limits.max_size_mb) {
             return Err(VolumeError::SizeLimitExceeded {
                 max_size_mb: self.limits.max_size_mb,
             });
@@ -1250,6 +1263,31 @@ impl VolumeManager {
             // deferred publisher resolves conflicts on recovery.
             Err(VolumeError::NotFound(_) | VolumeError::StoreUnavailable(_)) => {}
             Err(error) => return Err(error),
+        }
+
+        // An image source pins the record to the image's real device size.
+        // The mount opens the device at the recorded size, so a record that
+        // disagrees with its backing image is unusable.
+        let size_mb = match source_config.as_deref() {
+            Some(config) => match source_virtual_size_bytes(config).await {
+                Some(virtual_size_bytes) => resolve_image_size_mb(size_mb, virtual_size_bytes)?,
+                None => {
+                    warn!(
+                        config = %config.display(),
+                        "overlaybd source has no layer materialized on this node; the recorded size cannot be checked against the image"
+                    );
+                    size_mb.unwrap_or(DEFAULT_VOLUME_SIZE_MB)
+                }
+            },
+            None => size_mb.unwrap_or(DEFAULT_VOLUME_SIZE_MB),
+        };
+        if size_mb == 0 {
+            return Err(VolumeError::InvalidSize);
+        }
+        if size_mb > self.limits.max_size_mb {
+            return Err(VolumeError::SizeLimitExceeded {
+                max_size_mb: self.limits.max_size_mb,
+            });
         }
 
         let id = format!("vol_{}", Uuid::now_v7().simple());
@@ -1280,7 +1318,10 @@ impl VolumeManager {
                 }
             }
             if parent.size_mb != size_mb {
-                return Err(VolumeError::SizeMismatch);
+                return Err(VolumeError::SizeMismatch {
+                    requested_mb: size_mb,
+                    source_bytes: parent.size_mb.saturating_mul(BYTES_PER_MB),
+                });
             }
             parent_volume_id = Some(parent.id.clone());
             if parent.publish_state == VolumePublishState::Published
@@ -1421,7 +1462,7 @@ impl VolumeManager {
             mode,
             Some((reference.to_owned(), Some(source_owner))),
             None,
-            size_mb,
+            Some(size_mb),
             Some(child_owner),
             false,
         )
@@ -2773,6 +2814,69 @@ fn local_host_id() -> String {
         .unwrap_or_else(|| "localhost".to_string())
 }
 
+/// Virtual block-device size, in bytes, that an OverlayBD image advertises,
+/// read from the topmost layer of its stack that is materialized on this node.
+///
+/// `None` when no layer is local — an OverlayBD-native image whose blobs still
+/// live in the registry, for instance. Volume creation never downloads layer
+/// data, so the mount (which opens the image) verifies the size in that case.
+async fn source_virtual_size_bytes(config_path: &Path) -> Option<u64> {
+    let bytes = match tokio::fs::read(config_path).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn!(config = %config_path.display(), %error, "cannot read overlaybd image config");
+            return None;
+        }
+    };
+    let config: ImageConfig = match serde_json::from_slice(&bytes) {
+        Ok(config) => config,
+        Err(error) => {
+            warn!(config = %config_path.display(), %error, "cannot parse overlaybd image config");
+            return None;
+        }
+    };
+    // Lowers are ordered bottom-to-top; the top layer carries the device size.
+    for layer in config.lowers.iter().rev() {
+        let Some(path) = resolve_local_layer_path(layer) else {
+            continue;
+        };
+        match read_overlaybd_layer_virtual_size(&path) {
+            Ok(size) => return Some(size),
+            Err(error) => {
+                warn!(layer = %path.display(), %error, "cannot read overlaybd layer metadata");
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// Recorded size for a volume created from an image of `virtual_size_bytes`:
+/// the requested size (which must match) or the image's own size. A size the
+/// MiB record cannot represent is refused rather than rounded, because any
+/// rounded record would disagree with the device at mount.
+fn resolve_image_size_mb(
+    requested_mb: Option<u64>,
+    virtual_size_bytes: u64,
+) -> Result<u64, VolumeError> {
+    match requested_mb {
+        Some(requested_mb) => {
+            if requested_mb.checked_mul(BYTES_PER_MB) == Some(virtual_size_bytes) {
+                Ok(requested_mb)
+            } else {
+                Err(VolumeError::SizeMismatch {
+                    requested_mb,
+                    source_bytes: virtual_size_bytes,
+                })
+            }
+        }
+        None if virtual_size_bytes.is_multiple_of(BYTES_PER_MB) => {
+            Ok(virtual_size_bytes / BYTES_PER_MB)
+        }
+        None => Err(VolumeError::SourceSizeNotMiBAligned { virtual_size_bytes }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -2787,7 +2891,7 @@ mod tests {
     use super::{
         pending_layer_file_name, PendingPublishRecord, VolumeCompactionState, VolumeError,
         VolumeEviction, VolumeLimits, VolumeManager, VolumeMode, VolumePublishState, VolumeRecord,
-        VolumeStatus,
+        VolumeStatus, BYTES_PER_MB,
     };
     use crate::digest::sha256_digest;
     use crate::repository::{DocumentKey, RepositoryError};
@@ -2875,7 +2979,9 @@ mod tests {
 
     /// Creates a published two-layer volume and moves `alias` onto it.
     async fn two_layer_chain(root: &Path, manager: &VolumeManager) -> VolumeRecord {
-        let vsize = 3 * 4096u64;
+        // The volume below records 1024 MiB, so its layers must advertise the
+        // same device size.
+        let vsize = 1024 * BYTES_PER_MB;
         let base = sealed_layer(root, "chain-base", vsize, &[(0, 0x11)]).await;
         let top = sealed_layer(root, "chain-top", vsize, &[(4096, 0x22)]).await;
         let config = ImageConfig {
@@ -2909,6 +3015,118 @@ mod tests {
             .await
             .expect("promote chain alias");
         record
+    }
+
+    /// One sealed layer of `vsize` bytes plus an image config naming it: the
+    /// shape of a resolved image-backed volume source.
+    async fn single_layer_image(root: &Path, name: &str, vsize: u64) -> PathBuf {
+        let layer = sealed_layer(root, name, vsize, &[(0, 0x33)]).await;
+        let config = ImageConfig {
+            lowers: vec![LayerConfig {
+                file: layer.to_string_lossy().into_owned(),
+                ..LayerConfig::default()
+            }],
+            ..ImageConfig::default()
+        };
+        let path = root.join(format!("{name}.json"));
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn image_backed_volume_must_match_the_image_virtual_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_at(temp.path()).await;
+        let source = single_layer_image(temp.path(), "image-source", 4096 * BYTES_PER_MB).await;
+
+        // The record must not claim a smaller device than the backing image:
+        // the mount opens the device at the recorded size and would fail.
+        assert_eq!(
+            manager
+                .create(
+                    "wrong-size".to_owned(),
+                    VolumeMode::Exclusive,
+                    None,
+                    Some(source.clone()),
+                    2048,
+                )
+                .await
+                .unwrap_err(),
+            VolumeError::SizeMismatch {
+                requested_mb: 2048,
+                source_bytes: 4096 * BYTES_PER_MB,
+            }
+        );
+
+        let volume = manager
+            .create(
+                "right-size".to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                Some(source.clone()),
+                4096,
+            )
+            .await
+            .expect("matching size");
+        assert_eq!(volume.size_mb, 4096);
+
+        // An omitted size adopts the image's own virtual size.
+        let adopted = manager
+            .create_with_options(
+                "adopted-size".to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                Some(source),
+                None,
+                false,
+            )
+            .await
+            .expect("omitted size adopts the image size");
+        assert_eq!(adopted.size_mb, 4096);
+    }
+
+    #[tokio::test]
+    async fn image_backed_volume_refuses_a_size_the_record_cannot_represent() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_at(temp.path()).await;
+        // 1 MiB + 1 byte is not a whole number of MiB.
+        let source = single_layer_image(temp.path(), "unaligned-source", BYTES_PER_MB + 1).await;
+
+        assert_eq!(
+            manager
+                .create_with_options(
+                    "unaligned-adopted".to_owned(),
+                    VolumeMode::Exclusive,
+                    None,
+                    Some(source.clone()),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap_err(),
+            VolumeError::SourceSizeNotMiBAligned {
+                virtual_size_bytes: BYTES_PER_MB + 1,
+            }
+        );
+        // No MiB size matches the image either, so a given size reports the
+        // mismatch it is.
+        assert_eq!(
+            manager
+                .create_with_options(
+                    "unaligned-given".to_owned(),
+                    VolumeMode::Exclusive,
+                    None,
+                    Some(source),
+                    Some(1),
+                    false,
+                )
+                .await
+                .unwrap_err(),
+            VolumeError::SizeMismatch {
+                requested_mb: 1,
+                source_bytes: BYTES_PER_MB + 1,
+            }
+        );
     }
 
     async fn published_volume(root: &Path, manager: &VolumeManager) -> VolumeRecord {
@@ -3148,7 +3366,10 @@ mod tests {
                 )
                 .await
                 .unwrap_err(),
-            VolumeError::SizeMismatch
+            VolumeError::SizeMismatch {
+                requested_mb: 2048,
+                source_bytes: 1024 * BYTES_PER_MB,
+            }
         );
         manager.reserve(&parent.id, "owner").await.unwrap();
         assert_eq!(

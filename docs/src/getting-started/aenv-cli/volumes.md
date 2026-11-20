@@ -13,7 +13,7 @@ aenv volume create job-workspace --from-volume workspace
 
 | Flag | Description |
 |------|-------------|
-| `--size-mb <MiB>` | Volume size (default: 65536). A copy-on-write fork must use the same size as its source. |
+| `--size-mb <MiB>` | Volume size (default: 65536, or the image's virtual size for `--image`). A copy-on-write fork must use the same size as its source. |
 | `--mode <exclusive\|ro>` | Access mode (default: `exclusive`). Exclusive volumes are writable by one sandbox; read-only volumes can be shared. |
 | `--from-volume <volume>` | Create a copy-on-write fork from an existing volume ID or name. Conflicts with `--image`. |
 | `--image <image>` | Initialize the volume from an OCI image. Conflicts with `--from-volume`. |

@@ -1,5 +1,5 @@
 use crate::client::{
-    volumes::{CreateVolume, PromoteVolume, Volume, DEFAULT_VOLUME_SIZE_MB},
+    volumes::{CreateVolume, PromoteVolume, Volume},
     Client,
 };
 use crate::output::{self, Format};
@@ -18,12 +18,8 @@ enum Sub {
     /// Create an empty, image-backed, or copy-on-write volume.
     Create {
         name: String,
-        #[arg(
-            long = "size-mb",
-            default_value_t = DEFAULT_VOLUME_SIZE_MB,
-            value_parser = parse_volume_size_mb
-        )]
-        size_mb: u64,
+        #[arg(long = "size-mb", value_parser = parse_volume_size_mb)]
+        size_mb: Option<u64>,
         #[arg(long, value_enum, default_value = "exclusive")]
         mode: Mode,
         #[arg(long = "from-volume", conflicts_with = "image")]

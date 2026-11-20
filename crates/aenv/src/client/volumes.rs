@@ -2,8 +2,6 @@ use super::{handle_status, Client};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_VOLUME_SIZE_MB: u64 = 64 * 1024;
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Volume {
@@ -46,8 +44,10 @@ pub struct PromoteVolumeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CreateVolume<'a> {
     pub name: &'a str,
-    #[serde(rename = "sizeMB")]
-    pub size_mb: u64,
+    /// Omitted for image-backed volumes without an explicit size, so the
+    /// server records the image's own virtual size.
+    #[serde(rename = "sizeMB", skip_serializing_if = "Option::is_none")]
+    pub size_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,7 +194,7 @@ mod tests {
     fn create_volume_serializes_issue_fields() {
         let request = CreateVolume {
             name: "my-data",
-            size_mb: 2048,
+            size_mb: Some(2048),
             mode: Some("exclusive"),
             from_volume: Some("parent"),
             image: None,
@@ -208,6 +208,25 @@ mod tests {
                 "mode": "exclusive",
                 "fromVolume": "parent",
                 "gcWhenUnaliased": true
+            })
+        );
+
+        // An image-backed volume omits the size entirely so the server records
+        // the image's own virtual size.
+        let request = CreateVolume {
+            name: "models",
+            size_mb: None,
+            mode: Some("ro"),
+            from_volume: None,
+            image: Some("ghcr.io/example/models:latest"),
+            gc_when_unaliased: None,
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({
+                "name": "models",
+                "mode": "ro",
+                "image": "ghcr.io/example/models:latest"
             })
         );
     }

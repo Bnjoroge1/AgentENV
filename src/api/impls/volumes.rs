@@ -14,7 +14,6 @@ use crate::sandbox::{normalize_mount_path, ExtraDrive};
 use crate::volume::{
     PromoteOutcome, VolumeCompaction, VolumeCompactionState, VolumeError, VolumeManager,
     VolumeMode, VolumePublishState, VolumeRecord, VolumeStatus, DEFAULT_VOLUME_PAGE_SIZE,
-    DEFAULT_VOLUME_SIZE_MB,
 };
 
 use super::ApiImpl;
@@ -214,7 +213,8 @@ pub(super) fn error_response(error: VolumeError) -> (i32, models::Error) {
         | VolumeError::InvalidNextToken
         | VolumeError::InvalidPageLimit
         | VolumeError::SizeLimitExceeded { .. }
-        | VolumeError::SizeMismatch => 400,
+        | VolumeError::SizeMismatch { .. }
+        | VolumeError::SourceSizeNotMiBAligned { .. } => 400,
         VolumeError::TooManyMountedVolumes { .. } => 400,
         VolumeError::NotFound(_) => 404,
         VolumeError::NameConflict(_)
@@ -312,7 +312,7 @@ impl Volumes<()> for ApiImpl {
                 mode,
                 body.from_volume.clone(),
                 resolved_image,
-                body.size_mb.unwrap_or(DEFAULT_VOLUME_SIZE_MB),
+                body.size_mb,
                 body.gc_when_unaliased.unwrap_or_default(),
             )
             .await

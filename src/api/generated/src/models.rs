@@ -5329,7 +5329,7 @@ pub struct NewVolume {
     )]
     pub name: String,
 
-    /// Volume size in MiB. Defaults to 65536 MiB (64 GiB).
+    /// Volume size in MiB. Defaults to 65536 MiB (64 GiB) for empty volumes and forks. A volume created from an image takes the image's virtual size: omit this to use it, or pass it and it must match, otherwise the request fails with 400.
     #[serde(rename = "sizeMB")]
     #[validate(range(min = 1u64))]
     #[serde(skip_serializing_if = "Option::is_none")]
