@@ -265,12 +265,12 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
             .store_memory_layers(&manifest.memory.image_config_path)
             .await?;
 
-        self.repository
-            .put_blob(
-                &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
-                BlobBody::File(&manifest.vm_state.path),
-            )
-            .await?;
+        put_counted_file(
+            self.repository,
+            &BlobKey::Snapshot(id.clone(), SnapshotFile::VmState),
+            &manifest.vm_state.path,
+        )
+        .await?;
         let manifest_bytes = serde_json::to_vec_pretty(manifest)
             .map_err(|error| RepositoryError::backend("serialize firecracker manifest", error))?;
         self.repository
@@ -550,12 +550,31 @@ impl<'a, R: Repository + ?Sized> LayerStore<'a, R> {
             digest: layer.digest.clone(),
             role,
         };
-        self.repository
-            .put_blob(&key, BlobBody::File(upload.path()))
-            .await?;
+        put_counted_file(self.repository, &key, upload.path()).await?;
         self.local_layers.push(upload);
         Ok(layer)
     }
+}
+
+/// Stores the local file `path` as `key`, counting its bytes into the
+/// publication that asked, if any (`GET /snapshots/{id}` reports them).
+async fn put_counted_file<R>(repository: &R, key: &BlobKey, path: &Path) -> RepositoryResult<()>
+where
+    R: Repository + ?Sized,
+{
+    let size = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| {
+            RepositoryError::backend(
+                format!("read upload file metadata '{}'", path.display()),
+                error,
+            )
+        })?
+        .len();
+    crate::operation::upload_expected(size);
+    repository.put_blob(key, BlobBody::File(path)).await?;
+    crate::operation::upload_completed(size);
+    Ok(())
 }
 
 fn canonicalize(source: &Path) -> RepositoryResult<std::path::PathBuf> {
@@ -657,6 +676,34 @@ mod tests {
 
     use super::*;
     use crate::snapshot::mock::MockRepository;
+
+    #[tokio::test]
+    async fn counted_uploads_report_each_file_to_the_publication_that_asked() -> anyhow::Result<()>
+    {
+        use crate::snapshot::backends::{PosixFsBackend, PosixFsBackendConfig};
+        let root = tempfile::tempdir()?;
+        let backend = PosixFsBackend::new(PosixFsBackendConfig {
+            root: root.path().join("repository"),
+            cache_root: Some(root.path().join("cache")),
+            runtime_cache_root: None,
+        })?;
+        let repository = backend.repository();
+        let vm_state = root.path().join("vm_state.bin");
+        std::fs::write(&vm_state, vec![7u8; 4096])?;
+        let key = BlobKey::Snapshot(SnapshotId::generate(), SnapshotFile::VmState);
+
+        // Without a publication scope the count is simply not kept.
+        put_counted_file(repository.as_ref(), &key, &vm_state).await?;
+
+        let progress = std::sync::Arc::new(crate::operation::UploadProgress::default());
+        crate::operation::scope_upload(
+            std::sync::Arc::clone(&progress),
+            put_counted_file(repository.as_ref(), &key, &vm_state),
+        )
+        .await?;
+        assert_eq!(progress.snapshot(), (4096, 4096));
+        Ok(())
+    }
 
     fn write_test_image(path: &Path, value: serde_json::Value) {
         std::fs::write(

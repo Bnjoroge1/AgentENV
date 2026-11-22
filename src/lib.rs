@@ -12,6 +12,7 @@ mod managed_secret;
 #[cfg(test)]
 mod module_cycles;
 pub mod observability;
+pub mod operation;
 pub mod orchestrator;
 pub mod overlaybd;
 pub mod p2p;

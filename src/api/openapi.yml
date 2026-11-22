@@ -31,6 +31,22 @@ components:
       name: X-Team-ID
 
   parameters:
+    asyncOperation:
+      name: async
+      in: query
+      required: false
+      schema:
+        type: boolean
+        default: false
+      description: >
+        Opt in to an asynchronous operation. With `async=true` the request
+        returns `202` with the sandbox id as soon as the work is accepted, the
+        work runs on the node whatever becomes of the connection, and its stage,
+        layer byte counts and outcome are reported in the `operation` of
+        `GET /sandboxes/{sandboxID}`. `DELETE /sandboxes/{sandboxID}` cancels
+        it. Without the flag the request blocks until the sandbox is up, as
+        before. A request that has nothing to wait for (a connect to a sandbox
+        that is already running) answers as it always did.
     templateID:
       name: templateID
       in: path
@@ -220,6 +236,85 @@ components:
         - running
         - paused
 
+    SandboxOperationKind:
+      type: string
+      enum:
+        - create
+        - resume
+
+    SandboxOperationStatus:
+      type: string
+      description: >
+        `creating` and `resuming` while the work runs; `running` once the
+        sandbox is up; `failed` with `error` otherwise.
+      enum:
+        - creating
+        - resuming
+        - running
+        - failed
+
+    SandboxOperation:
+      type: object
+      description: >
+        An asynchronous create or resume (`async=true`). Progress moves only
+        when the work does: a new `stage` or more `bytesDone`. A record that
+        stops changing means the work stopped.
+      required:
+        - sandboxID
+        - kind
+        - status
+        - startedAt
+      properties:
+        sandboxID:
+          type: string
+          description: Identifier of the sandbox the operation creates or resumes
+        kind:
+          $ref: "#/components/schemas/SandboxOperationKind"
+        status:
+          $ref: "#/components/schemas/SandboxOperationStatus"
+        startedAt:
+          type: string
+          format: date-time
+        stage:
+          type: string
+          description: >
+            What the work is doing now. A create from an image reports
+            `resolve_rootfs`, `fetch_manifest`, `fetch_image_config`,
+            `download_layers`, `convert_layers`; a create from a snapshot
+            reports `load_snapshot`; then, for either, `resolve_attached_drives`,
+            `create_sandbox`, `attach_rootfs`, `prepare_drives`,
+            `start_firecracker`, and a fresh boot `setup_network`,
+            `configure_vm`, `boot`, while a snapshot restore reports
+            `attach_memory`, `load_vm_state`, `resume_vcpus`; and last
+            `wait_guest_agent`, `init_guest`, `reseal` (clones only) and
+            `running`. A resume reports `resume`, then the restore stages.
+            Stages a path does not have are skipped.
+        stageAt:
+          type: string
+          format: date-time
+          description: When the current stage began
+        bytesDone:
+          type: integer
+          format: int64
+          description: >
+            Image layer bytes available locally so far, downloaded or already
+            cached. Present once the layers are known; may fall back when a
+            download is retried.
+        bytesTotal:
+          type: integer
+          format: int64
+          description: Size of the image's layers
+        finishedAt:
+          type: string
+          format: date-time
+        error:
+          type: string
+          description: Why the operation failed
+        errorCode:
+          type: integer
+          format: int32
+          description: HTTP status the synchronous request would have answered the failure with
+
     OrderDirection:
       type: string
       description: Sort direction
@@ -321,6 +416,22 @@ components:
             restore. Null when the recorded identity cannot be compared.
         buildSource:
           $ref: "#/components/schemas/TemplateBuildSourceInfo"
+        bytesUploaded:
+          type: integer
+          format: int64
+          description: >
+            Bytes of the snapshot's files uploaded to the repository so far.
+            Reported for a publication this node ran since it started, while
+            `status` is `publishing` and, for a while, after it ended; omitted
+            otherwise. Moves only as bytes are handed to the repository, so a
+            value that stops changing means the upload stopped.
+        bytesTotal:
+          type: integer
+          format: int64
+          description: >
+            Bytes of the snapshot's files queued for upload so far. It grows as
+            each file is prepared (layers are hashed or recontainerized first),
+            so it is the total only once `status` is `ready`.
 
     SnapshotStatus:
       type: string
@@ -971,6 +1082,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SandboxVolumeMount"
+        operation:
+          $ref: "#/components/schemas/SandboxOperation"
 
     ListedSandbox:
       required:
@@ -2571,6 +2684,8 @@ paths:
           AuthProviderTeamAuth: []
         - AdminApiKeyAuth: []
           AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/asyncOperation"
       requestBody:
         required: true
         content:
@@ -2578,6 +2693,17 @@ paths:
             schema:
               $ref: "#/components/schemas/NewSandbox"
       responses:
+        "202":
+          description: The operation was accepted
+          headers:
+            x-agentenv-sandbox-id:
+              description: Identifier of the sandbox being created or resumed.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxOperation"
         "201":
           description: The sandbox was created successfully
           headers:
@@ -2616,6 +2742,8 @@ paths:
           AuthProviderTeamAuth: []
         - AdminApiKeyAuth: []
           AdminTeamAuth: []
+      parameters:
+        - $ref: "#/components/parameters/asyncOperation"
       requestBody:
         required: true
         content:
@@ -2623,6 +2751,17 @@ paths:
             schema:
               $ref: "#/components/schemas/NewColdSandbox"
       responses:
+        "202":
+          description: The operation was accepted
+          headers:
+            x-agentenv-sandbox-id:
+              description: Identifier of the sandbox being created or resumed.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxOperation"
         "201":
           description: The sandbox was created successfully
           headers:
@@ -2969,7 +3108,12 @@ paths:
   /sandboxes/{sandboxID}:
     get:
       summary: Sandbox
-      description: Get a sandbox by id
+      description: >
+        Get a sandbox by id. A sandbox created or resumed with `async=true`
+        carries its `operation`. Until the sandbox exists, and after a failed
+        create, the answer is described by that operation alone: `state` is
+        `running` while it works and `paused` once it failed, and the shape
+        fields are 0 when not yet known.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -2995,7 +3139,11 @@ paths:
 
     delete:
       summary: Kill sandbox
-      description: Kill a sandbox
+      description: >
+        Kill a sandbox. If the sandbox is still being created or resumed with
+        `async=true`, the operation is cancelled first and cleaned up (a create
+        leaves nothing behind; a resume leaves the sandbox paused until it is
+        killed here).
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -3145,6 +3293,7 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
+        - $ref: "#/components/parameters/asyncOperation"
       requestBody:
         required: true
         content:
@@ -3152,6 +3301,17 @@ paths:
             schema:
               $ref: "#/components/schemas/ResumedSandbox"
       responses:
+        "202":
+          description: The operation was accepted
+          headers:
+            x-agentenv-sandbox-id:
+              description: Identifier of the sandbox being created or resumed.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxOperation"
         "201":
           description: The sandbox was resumed successfully
           content:
@@ -3233,6 +3393,7 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
+        - $ref: "#/components/parameters/asyncOperation"
       requestBody:
         required: true
         content:
@@ -3240,6 +3401,17 @@ paths:
             schema:
               $ref: "#/components/schemas/ConnectSandbox"
       responses:
+        "202":
+          description: The operation was accepted
+          headers:
+            x-agentenv-sandbox-id:
+              description: Identifier of the sandbox being created or resumed.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxOperation"
         "200":
           description: The sandbox was already running
           content:

@@ -6,12 +6,24 @@ use crate::volume::{VolumeCatalog, VolumeLimits, VolumeMode, VolumeRecord, Volum
 pub(crate) async fn test_api(
     limits: VolumeLimits,
 ) -> Result<(tempfile::TempDir, ApiImpl, SnapshotRecord)> {
+    test_api_with_factory(
+        limits,
+        Arc::new(crate::sandbox::FirecrackerSandboxFactory::new())
+            as Arc<dyn crate::sandbox::SandboxBackendFactory>,
+    )
+    .await
+}
+
+/// [`test_api`] over `factory`, for tests that launch sandboxes.
+pub(crate) async fn test_api_with_factory(
+    limits: VolumeLimits,
+    factory: Arc<dyn crate::sandbox::SandboxBackendFactory>,
+) -> Result<(tempfile::TempDir, ApiImpl, SnapshotRecord)> {
     use crate::{
         api_key::ApiKey,
         cfg::AppConfig,
         image::ImageResolver,
         orchestrator::{FileBackedSandboxPersister, InMemoryMetadataStore, Orchestrator},
-        sandbox::FirecrackerSandboxFactory,
         snapshot::backends::{PosixFsBackend, PosixFsBackendConfig},
         snapshot::{mock::write_mock_built_artifacts, SnapshotManager, SnapshotPublishMetadata},
         template::TemplateBuilder,
@@ -35,8 +47,7 @@ pub(crate) async fn test_api(
     let record = manager.publish(metadata, manifest, None).await?;
     let orchestrator = Orchestrator::new(
         InMemoryMetadataStore::new(),
-        Arc::new(FirecrackerSandboxFactory::new())
-            as Arc<dyn crate::sandbox::SandboxBackendFactory>,
+        factory,
         FileBackedSandboxPersister::new_for_test(root.path().join("sandboxes")),
     )
     .await?;

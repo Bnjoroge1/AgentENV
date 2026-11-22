@@ -34,6 +34,10 @@ use agentenv_http_server::apis::sandboxes::*;
 use agentenv_http_server::models;
 use agentenv_http_server::types::Nullable;
 
+mod async_ops;
+
+use async_ops::{unless_cancelled, Accepted, CreateRoute};
+
 use super::attached_drives::resolve_attached_drives;
 use super::pagination::{PaginationCursor, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT};
 use super::volumes::{
@@ -77,7 +81,8 @@ fn hook_client_error_message(err: &OrchestratorError) -> Option<String> {
 fn create_replay_rejection(err: &OrchestratorError) -> Option<models::Error> {
     match err {
         OrchestratorError::CreateRequestShapeMismatch { .. }
-        | OrchestratorError::CreateRequestAlreadyFailed { .. } => {
+        | OrchestratorError::CreateRequestAlreadyFailed { .. }
+        | OrchestratorError::OperationCancelled { .. } => {
             Some(ApiImpl::error(409, err.to_string()))
         }
         _ => None,
@@ -167,9 +172,8 @@ impl From<OrchestratorError> for models::Error {
             ),
             OrchestratorError::SandboxOperationConflict { .. } => Self::new(409, err.to_string()),
             OrchestratorError::CreateRequestShapeMismatch { .. }
-            | OrchestratorError::CreateRequestAlreadyFailed { .. } => {
-                Self::new(409, err.to_string())
-            }
+            | OrchestratorError::CreateRequestAlreadyFailed { .. }
+            | OrchestratorError::OperationCancelled { .. } => Self::new(409, err.to_string()),
             other => ApiImpl::internal_error(&other),
         }
     }
@@ -397,9 +401,8 @@ fn resume_orchestrator_error(error: crate::orchestrator::OrchestratorError) -> m
         }
         OrchestratorError::InvalidVolumeMounts { reason, .. } => ApiImpl::error(400, reason),
         OrchestratorError::VolumeMountConflict { reason, .. } => ApiImpl::error(409, reason),
-        error @ OrchestratorError::SandboxOperationConflict { .. } => {
-            ApiImpl::error(409, error.to_string())
-        }
+        error @ (OrchestratorError::SandboxOperationConflict { .. }
+        | OrchestratorError::OperationCancelled { .. }) => ApiImpl::error(409, error.to_string()),
         error => ApiImpl::internal_error(&error),
     }
 }
@@ -886,6 +889,7 @@ impl From<SandboxMetadata> for models::SandboxDetail {
                 on_timeout: m.timeout_action.into(),
             }),
             volume_mounts: Some(volume_mounts_model(&m.volume_mounts)),
+            operation: None,
         }
     }
 }
@@ -1110,6 +1114,7 @@ impl ApiImpl {
         body: &models::NewSandbox,
         attached_drives: Option<&[models::AttachedDrive]>,
         restrict_image_drives: bool,
+        route: &CreateRoute,
     ) -> Result<SandboxesPostResponse, ()> {
         let configured_repository =
             SnapshotRecord::configured_repository_identity(ConfigManager::global_config());
@@ -1205,13 +1210,13 @@ impl ApiImpl {
             )));
         }
         let image_resolver = self.image_resolver();
-        let attached_drives: Vec<_> = match timer
-            .time(
+        let attached_drives: Vec<_> = match unless_cancelled!(
+            SandboxesPostResponse::Status409_Conflict,
+            timer.time(
                 "resolve_attached_drives",
                 resolve_attached_drives(attached_drives, image_resolver.as_ref()),
             )
-            .await
-        {
+        ) {
             Ok(resolved) => resolved
                 .into_iter()
                 .map(|resolved| resolved.drive.with_kind(ExtraDriveKind::LaunchSlot))
@@ -1325,10 +1330,7 @@ impl ApiImpl {
         };
 
         match timer
-            .time(
-                "create_sandbox",
-                self.orchestrator.create_sandbox_idempotent(request),
-            )
+            .time("create_sandbox", route.launch(&self.orchestrator, request))
             .await
         {
             Ok(metadata) => {
@@ -1399,51 +1401,13 @@ impl ApiImpl {
             }
         }
     }
-    /// Runs one committed capture's publication in a task detached from the
-    /// request: dropping the returned handle (or the HTTP connection behind
-    /// it) never cancels the publish. Failures land on the durable record
-    /// where polls report them, so a lost error response never loses the
-    /// error.
-    pub(crate) fn spawn_snapshot_publication<F, P>(
+    /// Creates a sandbox from an external OCI image, answering as the
+    /// synchronous endpoint does. `route` says how the launch reaches the
+    /// orchestrator.
+    async fn create_cold_sandbox(
         &self,
-        timer: SandboxStageTimer,
-        metadata: SnapshotPublishMetadata,
-        publish: F,
-    ) -> tokio::task::JoinHandle<()>
-    where
-        F: FnOnce(Arc<SnapshotManager>, SnapshotPublishMetadata) -> P + Send + 'static,
-        P: Future<Output = crate::repository::RepositoryResult<SnapshotRecord>> + Send + 'static,
-    {
-        let snapshot_manager = Arc::clone(&self.snapshot_manager);
-        let snapshot_id = metadata.id.clone();
-        tokio::spawn(async move {
-            let result = timer
-                .time("publish", publish(Arc::clone(&snapshot_manager), metadata))
-                .await;
-            if let Err(err) = result {
-                warn!(snapshot_id = %snapshot_id, error = %err, "snapshot publication failed");
-                if let Err(mark) = snapshot_manager
-                    .fail_publication(&snapshot_id, err.to_string())
-                    .await
-                {
-                    warn!(snapshot_id = %snapshot_id, error = %mark, "failed to record snapshot publication failure");
-                }
-            }
-        })
-    }
-}
-
-#[async_trait]
-impl Sandboxes<()> for ApiImpl {
-    type Claims = super::Claims;
-
-    async fn sandboxes_cold_post(
-        &self,
-        _method: &Method,
-        _host: &Host,
-        _cookies: &CookieJar,
-        _claims: &Self::Claims,
         body: &models::NewColdSandbox,
+        route: &CreateRoute,
     ) -> Result<SandboxesColdPostResponse, ()> {
         let configured_repository =
             SnapshotRecord::configured_repository_identity(ConfigManager::global_config());
@@ -1458,12 +1422,10 @@ impl Sandboxes<()> for ApiImpl {
         }
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
-        // TODO: Move cold-start image resolution into an async create operation
-        // once the API supports 202 Accepted + status polling.
-        let resolved_rootfs = match timer
-            .time("resolve_rootfs", image_resolver.resolve(&body.image))
-            .await
-        {
+        let resolved_rootfs = match unless_cancelled!(
+            SandboxesColdPostResponse::Status409_Conflict,
+            timer.time("resolve_rootfs", image_resolver.resolve(&body.image))
+        ) {
             Ok(resolved) => resolved,
             Err(err) if err.is_user_error() => {
                 return Ok(SandboxesColdPostResponse::Status400_BadRequest(
@@ -1484,16 +1446,16 @@ impl Sandboxes<()> for ApiImpl {
             Ok(resources) => resources,
             Err(err) => return Ok(SandboxesColdPostResponse::Status400_BadRequest(err)),
         };
-        let resolved_attached = match timer
-            .time(
+        let resolved_attached = match unless_cancelled!(
+            SandboxesColdPostResponse::Status409_Conflict,
+            timer.time(
                 "resolve_attached_drives",
                 resolve_attached_drives(
                     body.attached_drives.as_deref().unwrap_or_default(),
                     image_resolver.as_ref(),
                 ),
             )
-            .await
-        {
+        ) {
             Ok(resolved) => resolved,
             Err(err) => {
                 warn!(error = %err.message, "failed to resolve attached drives");
@@ -1596,10 +1558,7 @@ impl Sandboxes<()> for ApiImpl {
         };
 
         match timer
-            .time(
-                "create_sandbox",
-                self.orchestrator.create_sandbox_idempotent(request),
-            )
+            .time("create_sandbox", route.launch(&self.orchestrator, request))
             .await
         {
             Ok(metadata) => {
@@ -1680,6 +1639,62 @@ impl Sandboxes<()> for ApiImpl {
                 }
             }
         }
+    }
+    /// Runs one committed capture's publication in a task detached from the
+    /// request: dropping the returned handle (or the HTTP connection behind
+    /// it) never cancels the publish. Failures land on the durable record
+    /// where polls report them, so a lost error response never loses the
+    /// error.
+    pub(crate) fn spawn_snapshot_publication<F, P>(
+        &self,
+        timer: SandboxStageTimer,
+        metadata: SnapshotPublishMetadata,
+        publish: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnOnce(Arc<SnapshotManager>, SnapshotPublishMetadata) -> P + Send + 'static,
+        P: Future<Output = crate::repository::RepositoryResult<SnapshotRecord>> + Send + 'static,
+    {
+        let snapshot_manager = Arc::clone(&self.snapshot_manager);
+        let snapshot_id = metadata.id.clone();
+        let upload = snapshot_manager.track_publication(&snapshot_id);
+        tokio::spawn(async move {
+            let result = crate::operation::scope_upload(
+                upload,
+                timer.time("publish", publish(Arc::clone(&snapshot_manager), metadata)),
+            )
+            .await;
+            if let Err(err) = result {
+                warn!(snapshot_id = %snapshot_id, error = %err, "snapshot publication failed");
+                if let Err(mark) = snapshot_manager
+                    .fail_publication(&snapshot_id, err.to_string())
+                    .await
+                {
+                    warn!(snapshot_id = %snapshot_id, error = %mark, "failed to record snapshot publication failure");
+                }
+            }
+            snapshot_manager.finish_publication_tracking(&snapshot_id);
+        })
+    }
+}
+
+#[async_trait]
+impl Sandboxes<()> for ApiImpl {
+    type Claims = super::Claims;
+
+    async fn sandboxes_cold_post(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        _claims: &Self::Claims,
+        query_params: &models::SandboxesColdPostQueryParams,
+        body: &models::NewColdSandbox,
+    ) -> Result<SandboxesColdPostResponse, ()> {
+        if query_params.r#async == Some(true) {
+            return Ok(self.accept_cold_create(body).await);
+        }
+        self.create_cold_sandbox(body, &CreateRoute::Inline).await
     }
 
     async fn sandboxes_metrics_get(
@@ -1895,10 +1910,19 @@ impl Sandboxes<()> for ApiImpl {
         _host: &Host,
         _cookies: &CookieJar,
         _claims: &Self::Claims,
+        query_params: &models::SandboxesPostQueryParams,
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, ()> {
-        self.create_sandbox_from_snapshot(body, body.attached_drives.as_deref(), false)
-            .await
+        if query_params.r#async == Some(true) {
+            return Ok(self.accept_snapshot_create(body).await);
+        }
+        self.create_sandbox_from_snapshot(
+            body,
+            body.attached_drives.as_deref(),
+            false,
+            &CreateRoute::Inline,
+        )
+        .await
     }
 
     async fn v2_sandboxes_post(
@@ -1929,7 +1953,7 @@ impl Sandboxes<()> for ApiImpl {
         };
         Ok(
             match self
-                .create_sandbox_from_snapshot(&body, attached_drives, true)
+                .create_sandbox_from_snapshot(&body, attached_drives, true, &CreateRoute::Inline)
                 .await?
             {
                 SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
@@ -1939,6 +1963,9 @@ impl Sandboxes<()> for ApiImpl {
                     body,
                     x_agentenv_sandbox_id,
                 },
+                SandboxesPostResponse::Status202_TheOperationWasAccepted { .. } => {
+                    unreachable!("v2 create never asks for an asynchronous operation")
+                }
                 SandboxesPostResponse::Status400_BadRequest(error) => {
                     V2SandboxesPostResponse::Status400_BadRequest(error)
                 }
@@ -1988,10 +2015,14 @@ impl Sandboxes<()> for ApiImpl {
                     cookies,
                     claims,
                     &path_params,
+                    &models::SandboxesSandboxIdConnectPostQueryParams { r#async: None },
                     &body,
                 )
                 .await?
             {
+                V1::Status202_TheOperationWasAccepted { .. } => {
+                    unreachable!("v2 connect never asks for an asynchronous operation")
+                }
                 V1::Status200_TheSandboxWasAlreadyRunning(body) => {
                     V2::Status200_TheSandboxWasAlreadyRunning(body)
                 }
@@ -2016,6 +2047,7 @@ impl Sandboxes<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdConnectPostPathParams,
+        query_params: &models::SandboxesSandboxIdConnectPostQueryParams,
         body: &models::ConnectSandbox,
     ) -> Result<SandboxesSandboxIdConnectPostResponse, ()> {
         let path_id = &path_params.sandbox_id;
@@ -2046,6 +2078,40 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
+
+        if query_params.r#async == Some(true) {
+            // Only a connect that has to resume has work to wait for; every
+            // other connect answers at once below.
+            let resumes = match requested {
+                None => matches!(metadata.state, SandboxState::Paused | SandboxState::Pausing),
+                Some(_) => metadata.state != SandboxState::Killing,
+            };
+            if resumes {
+                let timeout = NewTimeout::Set(Duration::from_secs(body.timeout as u64));
+                return Ok(
+                    match self
+                        .accept_resume(sandbox_id, &metadata, timeout, requested)
+                        .await
+                    {
+                        Accepted::Operation(record) => {
+                            SandboxesSandboxIdConnectPostResponse::Status202_TheOperationWasAccepted {
+                                x_agentenv_sandbox_id: Some(sandbox_id.to_string()),
+                                body: async_ops::operation_model(&record),
+                            }
+                        }
+                        Accepted::Ready(sandbox) => {
+                            SandboxesSandboxIdConnectPostResponse::Status201_TheSandboxWasResumedSuccessfully(sandbox)
+                        }
+                        Accepted::Rejected(error) => match error.code {
+                            404 => SandboxesSandboxIdConnectPostResponse::Status404_NotFound(error),
+                            400 => SandboxesSandboxIdConnectPostResponse::Status400_BadRequest(error),
+                            409 => SandboxesSandboxIdConnectPostResponse::Status409_Conflict(error),
+                            _ => SandboxesSandboxIdConnectPostResponse::Status500_ServerError(error),
+                        },
+                    },
+                );
+            }
+        }
 
         if requested.is_none() {
             // No volume mounts requested: keep the historical connect behavior.
@@ -2185,12 +2251,24 @@ impl Sandboxes<()> for ApiImpl {
             ));
         };
         let discard_volumes = query_params.volumes.as_deref() == Some("discard");
-        match self
+        // An asynchronous create or resume still at work is cancelled and
+        // cleaned up first, so the delete below finds its final state.
+        self.operations
+            .cancel(sandbox_id, async_ops::CANCEL_WAIT)
+            .await;
+        let known_operation = self.operations.handle(sandbox_id).is_some();
+        let deleted = self
             .orchestrator
             .delete_sandbox_with_volume_policy(sandbox_id, discard_volumes)
-            .await
-        {
+            .await;
+        match deleted {
             Ok(_) => {
+                self.operations.remove(sandbox_id).await;
+                Ok(SandboxesSandboxIdDeleteResponse::Status204_TheSandboxWasKilledSuccessfully)
+            }
+            // A cancelled or failed create leaves no sandbox, only its record.
+            Err(OrchestratorError::SandboxNotFound(_)) if known_operation => {
+                self.operations.remove(sandbox_id).await;
                 Ok(SandboxesSandboxIdDeleteResponse::Status204_TheSandboxWasKilledSuccessfully)
             }
             Err(OrchestratorError::SandboxNotFound(id)) => Ok(
@@ -2440,12 +2518,22 @@ impl Sandboxes<()> for ApiImpl {
                 sandbox_not_found(path_id),
             ));
         };
+        let operation = self.operations.record(sandbox_id);
         let metadata = match self.orchestrator.get_sandbox(&sandbox_id).await {
             Ok(Some(metadata)) => metadata,
             Ok(None) => {
-                return Ok(SandboxesSandboxIdGetResponse::Status404_NotFound(
-                    sandbox_not_found(sandbox_id),
-                ));
+                // A create that has not registered its sandbox yet, or that
+                // failed, is known only by its operation.
+                return Ok(match operation {
+                    Some(record) => {
+                        SandboxesSandboxIdGetResponse::Status200_SuccessfullyReturnedTheSandbox(
+                            async_ops::detail_for_operation(&record),
+                        )
+                    }
+                    None => SandboxesSandboxIdGetResponse::Status404_NotFound(sandbox_not_found(
+                        sandbox_id,
+                    )),
+                });
             }
             Err(err) => {
                 return Ok(SandboxesSandboxIdGetResponse::Status500_ServerError(
@@ -2453,11 +2541,9 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
-        Ok(
-            SandboxesSandboxIdGetResponse::Status200_SuccessfullyReturnedTheSandbox(
-                self.sandbox_detail_model(metadata),
-            ),
-        )
+        let mut detail = self.sandbox_detail_model(metadata);
+        detail.operation = operation.as_ref().map(async_ops::operation_model);
+        Ok(SandboxesSandboxIdGetResponse::Status200_SuccessfullyReturnedTheSandbox(detail))
     }
 
     async fn sandboxes_sandbox_id_network_put(
@@ -2873,6 +2959,7 @@ impl Sandboxes<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdResumePostPathParams,
+        query_params: &models::SandboxesSandboxIdResumePostQueryParams,
         body: &models::ResumedSandbox,
     ) -> Result<SandboxesSandboxIdResumePostResponse, ()> {
         let path_id = &path_params.sandbox_id;
@@ -2890,6 +2977,47 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
+
+        if query_params.r#async == Some(true) {
+            match self.orchestrator.get_sandbox(&sandbox_id).await {
+                Ok(Some(metadata))
+                    if matches!(
+                        metadata.state,
+                        SandboxState::Paused | SandboxState::Pausing | SandboxState::Resuming
+                    ) =>
+                {
+                    return Ok(
+                        match self
+                            .accept_resume(sandbox_id, &metadata, NewTimeout::Set(timeout), requested)
+                            .await
+                        {
+                            Accepted::Operation(record) => {
+                                SandboxesSandboxIdResumePostResponse::Status202_TheOperationWasAccepted {
+                                    x_agentenv_sandbox_id: Some(sandbox_id.to_string()),
+                                    body: async_ops::operation_model(&record),
+                                }
+                            }
+                            Accepted::Ready(sandbox) => {
+                                SandboxesSandboxIdResumePostResponse::Status201_TheSandboxWasResumedSuccessfully(sandbox)
+                            }
+                            Accepted::Rejected(error) => match error.code {
+                                404 => SandboxesSandboxIdResumePostResponse::Status404_NotFound(error),
+                                400 => SandboxesSandboxIdResumePostResponse::Status400_BadRequest(error),
+                                409 => SandboxesSandboxIdResumePostResponse::Status409_Conflict(error),
+                                _ => SandboxesSandboxIdResumePostResponse::Status500_ServerError(error),
+                            },
+                        },
+                    );
+                }
+                // Nothing to wait for: answer as the blocking request does.
+                Ok(_) => {}
+                Err(err) => {
+                    return Ok(SandboxesSandboxIdResumePostResponse::Status500_ServerError(
+                        err.into(),
+                    ));
+                }
+            }
+        }
 
         let timer = SandboxStageTimer::new("resume");
         match timer
@@ -4458,5 +4586,386 @@ mod usage_batch_contract_tests {
             serde_json::to_value(&missing_only).unwrap()["missingReasons"],
             serde_json::json!({ missing_only.missing[0].clone(): "not_running" })
         );
+    }
+}
+
+#[cfg(test)]
+mod async_operation_tests {
+    use super::*;
+    use crate::api::impls::image_build::tests::test_api_with_factory;
+    use crate::api::impls::Claims;
+    use crate::operation::OperationStatus;
+    use crate::sandbox::mock::{MockAction, MockBackendFactory, MockBehavior, MockOperation};
+    use crate::volume::VolumeLimits;
+    use anyhow::Result;
+
+    async fn api_with(behavior: Arc<MockBehavior>) -> Result<(tempfile::TempDir, ApiImpl)> {
+        let factory = Arc::new(MockBackendFactory::with_behavior(behavior))
+            as Arc<dyn crate::sandbox::SandboxBackendFactory>;
+        let (root, api, _) = test_api_with_factory(VolumeLimits::default(), factory).await?;
+        Ok((root, api))
+    }
+
+    fn host() -> Host {
+        Host::from(http::uri::Authority::from_static("localhost"))
+    }
+
+    fn template_body(request_id: Option<&str>) -> models::NewSandbox {
+        let mut body = models::NewSandbox::new("test-template".to_string());
+        body.request_id = request_id.map(str::to_owned);
+        body
+    }
+
+    async fn create_async(api: &ApiImpl, body: &models::NewSandbox) -> SandboxesPostResponse {
+        api.sandboxes_post(
+            &Method::POST,
+            &host(),
+            &CookieJar::new(),
+            &Claims,
+            &models::SandboxesPostQueryParams {
+                r#async: Some(true),
+            },
+            body,
+        )
+        .await
+        .expect("handler")
+    }
+
+    fn accepted(response: SandboxesPostResponse) -> models::SandboxOperation {
+        match response {
+            SandboxesPostResponse::Status202_TheOperationWasAccepted {
+                body,
+                x_agentenv_sandbox_id,
+            } => {
+                assert_eq!(
+                    x_agentenv_sandbox_id.as_deref(),
+                    Some(body.sandbox_id.as_str())
+                );
+                body
+            }
+            other => panic!("expected 202, got {other:?}"),
+        }
+    }
+
+    async fn detail(api: &ApiImpl, sandbox_id: &str) -> Option<models::SandboxDetail> {
+        match api
+            .sandboxes_sandbox_id_get(
+                &Method::GET,
+                &host(),
+                &CookieJar::new(),
+                &Claims,
+                &models::SandboxesSandboxIdGetPathParams {
+                    sandbox_id: sandbox_id.to_owned(),
+                },
+            )
+            .await
+            .expect("handler")
+        {
+            SandboxesSandboxIdGetResponse::Status200_SuccessfullyReturnedTheSandbox(detail) => {
+                Some(detail)
+            }
+            SandboxesSandboxIdGetResponse::Status404_NotFound(_) => None,
+            other => panic!("unexpected GET answer {other:?}"),
+        }
+    }
+
+    async fn delete(api: &ApiImpl, sandbox_id: &str) -> SandboxesSandboxIdDeleteResponse {
+        api.sandboxes_sandbox_id_delete(
+            &Method::DELETE,
+            &host(),
+            &CookieJar::new(),
+            &Claims,
+            &models::SandboxesSandboxIdDeletePathParams {
+                sandbox_id: sandbox_id.to_owned(),
+            },
+            &models::SandboxesSandboxIdDeleteQueryParams { volumes: None },
+        )
+        .await
+        .expect("handler")
+    }
+
+    async fn until_finished(api: &ApiImpl, sandbox_id: &str) -> models::SandboxDetail {
+        for _ in 0..400 {
+            if let Some(detail) = detail(api, sandbox_id).await {
+                let status = detail.operation.as_ref().map(|operation| operation.status);
+                if matches!(
+                    status,
+                    Some(models::SandboxOperationStatus::Running)
+                        | Some(models::SandboxOperationStatus::Failed)
+                ) {
+                    return detail;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("operation did not finish");
+    }
+
+    #[tokio::test]
+    async fn an_async_create_answers_202_then_reports_its_stages_and_ends_running() -> Result<()> {
+        let behavior = Arc::new(MockBehavior::new());
+        behavior.set_on_operation(
+            MockOperation::StartNowait,
+            Arc::new(|| crate::operation::stage("boot")),
+        );
+        behavior.push_action(
+            MockOperation::StartNowait,
+            MockAction::SucceedAfter(Duration::from_millis(400)),
+        );
+        let (_root, api) = api_with(behavior).await?;
+
+        let operation = accepted(create_async(&api, &template_body(None)).await);
+        assert_eq!(operation.kind, models::SandboxOperationKind::Create);
+        assert_eq!(operation.status, models::SandboxOperationStatus::Creating);
+
+        // Before the sandbox is registered the node answers from the operation.
+        let early = detail(&api, &operation.sandbox_id)
+            .await
+            .expect("known sandbox");
+        assert_eq!(
+            early.operation.as_ref().map(|o| o.kind),
+            Some(models::SandboxOperationKind::Create)
+        );
+        assert_eq!(early.template_id, "test-template");
+
+        let done = until_finished(&api, &operation.sandbox_id).await;
+        let finished = done.operation.expect("operation");
+        assert_eq!(finished.status, models::SandboxOperationStatus::Running);
+        assert_eq!(finished.stage.as_deref(), Some("running"));
+        assert!(finished.finished_at.is_some());
+        assert_eq!(done.state, models::SandboxState::Running);
+        assert_eq!(done.sandbox_id, operation.sandbox_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_failed_operation_is_reported_by_get_and_not_revived() -> Result<()> {
+        let behavior = Arc::new(MockBehavior::new());
+        behavior.push_action(
+            MockOperation::StartNowait,
+            MockAction::SucceedAfter(Duration::from_secs(60)),
+        );
+        let (root, api) = api_with(behavior).await?;
+        let operations = Arc::new(
+            crate::operation::OperationRegistry::open(root.path().join("operations")).await?,
+        );
+        let api = api.with_operations(Arc::clone(&operations));
+        let operation = accepted(create_async(&api, &template_body(None)).await);
+
+        operations.fail_in_flight().await;
+        let handle = operations
+            .handle(SandboxId::parse_str(&operation.sandbox_id)?)
+            .expect("operation handle");
+        // A detached task that was already in flight may report success while
+        // shutdown drains it, but that must not revive the restart failure.
+        operations.finish(&handle, Ok(())).await;
+
+        let detail = detail(&api, &operation.sandbox_id)
+            .await
+            .expect("failed operation remains readable");
+        let failed = detail.operation.expect("operation");
+        assert_eq!(failed.status, models::SandboxOperationStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("the node restarted while the operation was in flight")
+        );
+        assert_eq!(detail.state, models::SandboxState::Paused);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repeated_request_id_returns_the_existing_operation() -> Result<()> {
+        let behavior = Arc::new(MockBehavior::new());
+        behavior.push_action(
+            MockOperation::StartNowait,
+            MockAction::SucceedAfter(Duration::from_secs(60)),
+        );
+        let (_root, api) = api_with(behavior).await?;
+        let body = template_body(Some("same-key"));
+
+        let first = accepted(create_async(&api, &body).await);
+        let again = accepted(create_async(&api, &body).await);
+        assert_eq!(first.sandbox_id, again.sandbox_id);
+        assert_eq!(again.status, models::SandboxOperationStatus::Creating);
+
+        // The same key for another request is a conflict.
+        let mut other = body.clone();
+        other.timeout = Some(99);
+        assert!(matches!(
+            create_async(&api, &other).await,
+            SandboxesPostResponse::Status409_Conflict(_)
+        ));
+
+        let _ = delete(&api, &first.sandbox_id).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replayed_request_id_after_the_create_finished_returns_the_sandbox() -> Result<()> {
+        let (_root, api) = api_with(Arc::new(MockBehavior::new())).await?;
+        let body = template_body(Some("done-key"));
+        let first = accepted(create_async(&api, &body).await);
+        until_finished(&api, &first.sandbox_id).await;
+
+        match create_async(&api, &body).await {
+            SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully { body, .. } => {
+                assert_eq!(body.sandbox_id, first.sandbox_id);
+            }
+            other => panic!("expected the finished sandbox, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_async_create_is_readable_with_its_status_and_then_deletable() -> Result<()> {
+        let (_root, api) = api_with(Arc::new(MockBehavior::new())).await?;
+        let body = models::NewSandbox::new("no-such-template".to_string());
+
+        let operation = accepted(create_async(&api, &body).await);
+        let done = until_finished(&api, &operation.sandbox_id).await;
+        let failed = done.operation.expect("operation");
+        assert_eq!(failed.status, models::SandboxOperationStatus::Failed);
+        assert_eq!(failed.error_code, Some(400));
+        assert!(failed
+            .error
+            .unwrap_or_default()
+            .contains("no-such-template"));
+        assert_eq!(done.state, models::SandboxState::Paused);
+
+        assert!(matches!(
+            delete(&api, &operation.sandbox_id).await,
+            SandboxesSandboxIdDeleteResponse::Status204_TheSandboxWasKilledSuccessfully
+        ));
+        assert!(detail(&api, &operation.sandbox_id).await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_creating_sandbox_cancels_the_launch_and_cleans_up() -> Result<()> {
+        let behavior = Arc::new(MockBehavior::new());
+        behavior.push_action(
+            MockOperation::StartNowait,
+            MockAction::SucceedAfter(Duration::from_secs(60)),
+        );
+        let (_root, api) = api_with(Arc::clone(&behavior)).await?;
+        let operation = accepted(create_async(&api, &template_body(Some("cancel-me"))).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let deleted =
+            tokio::time::timeout(Duration::from_secs(20), delete(&api, &operation.sandbox_id))
+                .await
+                .expect("a delete must cancel the slow start instead of waiting it out");
+        assert!(matches!(
+            deleted,
+            SandboxesSandboxIdDeleteResponse::Status204_TheSandboxWasKilledSuccessfully
+        ));
+        assert!(detail(&api, &operation.sandbox_id).await.is_none());
+        assert_eq!(behavior.stop_calls(), 1);
+        let id = SandboxId::parse_str(&operation.sandbox_id)?;
+        assert!(api.orchestrator.get_sandbox(&id).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_async_connect_resumes_a_paused_sandbox_and_reports_it() -> Result<()> {
+        let behavior = Arc::new(MockBehavior::new());
+        let (_root, api) = api_with(Arc::clone(&behavior)).await?;
+        let created = accepted(create_async(&api, &template_body(None)).await);
+        until_finished(&api, &created.sandbox_id).await;
+        let id = SandboxId::parse_str(&created.sandbox_id)?;
+        api.orchestrator.pause_sandbox(id).await?;
+
+        behavior.set_on_operation(
+            MockOperation::StartNowait,
+            Arc::new(|| crate::operation::stage("attach_memory")),
+        );
+        behavior.push_action(
+            MockOperation::StartNowait,
+            MockAction::SucceedAfter(Duration::from_millis(300)),
+        );
+        let connect = |asynchronous| {
+            let api = api.clone();
+            let sandbox_id = created.sandbox_id.clone();
+            async move {
+                api.sandboxes_sandbox_id_connect_post(
+                    &Method::POST,
+                    &host(),
+                    &CookieJar::new(),
+                    &Claims,
+                    &models::SandboxesSandboxIdConnectPostPathParams { sandbox_id },
+                    &models::SandboxesSandboxIdConnectPostQueryParams {
+                        r#async: asynchronous,
+                    },
+                    &models::ConnectSandbox {
+                        timeout: 60,
+                        volume_mounts: None,
+                    },
+                )
+                .await
+                .expect("handler")
+            }
+        };
+        let operation = match connect(Some(true)).await {
+            SandboxesSandboxIdConnectPostResponse::Status202_TheOperationWasAccepted {
+                body,
+                ..
+            } => body,
+            other => panic!("expected 202, got {other:?}"),
+        };
+        assert_eq!(operation.kind, models::SandboxOperationKind::Resume);
+        let done = until_finished(&api, &created.sandbox_id).await;
+        assert_eq!(
+            done.operation
+                .map(|operation| (operation.kind, operation.status)),
+            Some((
+                models::SandboxOperationKind::Resume,
+                models::SandboxOperationStatus::Running
+            ))
+        );
+
+        // Already running: nothing to wait for, answered as always.
+        assert!(matches!(
+            connect(Some(true)).await,
+            SandboxesSandboxIdConnectPostResponse::Status200_TheSandboxWasAlreadyRunning(_)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tracked_publication_reports_its_uploaded_bytes_on_the_snapshot() -> Result<()> {
+        let (_root, api) = api_with(Arc::new(MockBehavior::new())).await?;
+        let record = api
+            .snapshot_manager
+            .get("test-template")
+            .await?
+            .expect("the harness publishes a template");
+        assert_eq!(api.snapshot_info(record.clone()).bytes_total, None);
+
+        let progress = api.snapshot_manager.track_publication(&record.id);
+        crate::operation::scope_upload(progress, async {
+            crate::operation::upload_expected(1000);
+            crate::operation::upload_inflight(400);
+        })
+        .await;
+        let info = api.snapshot_info(record.clone());
+        assert_eq!(
+            (info.bytes_uploaded, info.bytes_total),
+            (Some(400), Some(1000))
+        );
+        let json = serde_json::to_value(&info)?;
+        assert_eq!(json["bytesUploaded"], 400);
+
+        // The count stays readable after the publication ends.
+        api.snapshot_manager.finish_publication_tracking(&record.id);
+        assert_eq!(api.snapshot_info(record).bytes_uploaded, Some(400));
+        Ok(())
+    }
+
+    #[test]
+    fn operation_status_is_terminal_only_when_the_work_ended() {
+        assert!(!OperationStatus::Creating.is_terminal());
+        assert!(!OperationStatus::Resuming.is_terminal());
+        assert!(OperationStatus::Running.is_terminal());
+        assert!(OperationStatus::Failed.is_terminal());
     }
 }

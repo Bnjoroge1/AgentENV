@@ -320,16 +320,25 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let api_impl = Arc::new(ApiImpl::new(
-        Arc::clone(&orchestrator),
-        Arc::clone(&snapshot_manager),
-        template_builder,
-        Arc::new(image_resolver),
-        volume_manager,
-        observability,
-        config.sandbox_proxy.domains.clone(),
-        api_key,
-    ));
+    // Records of asynchronous creates and resumes outlive a restart; any that
+    // was in flight comes back failed, because its work died with the process.
+    let operations = Arc::new(
+        agentenv::operation::OperationRegistry::open(config.home_path.join("sandbox-operations"))
+            .await?,
+    );
+    let api_impl = Arc::new(
+        ApiImpl::new(
+            Arc::clone(&orchestrator),
+            Arc::clone(&snapshot_manager),
+            template_builder,
+            Arc::new(image_resolver),
+            volume_manager,
+            observability,
+            config.sandbox_proxy.domains.clone(),
+            api_key,
+        )
+        .with_operations(Arc::clone(&operations)),
+    );
     if let Err(error) = api_impl.recover_image_builds().await {
         warn!(error = %format_args!("{error:#}"), "build recovery unavailable; will retry after startup");
     }
@@ -341,6 +350,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let app = server::new(Arc::clone(&api_impl));
     let shutdown_orchestrator = Arc::clone(&orchestrator);
+    let shutdown_operations = Arc::clone(&operations);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
     // envd streams a command's lifecycle as a burst of tiny Connect-RPC frames.
@@ -371,7 +381,10 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_cleanup = tokio::spawn(async move {
         if let Ok(()) = shutdown_rx.await {
-            // Stop new startup-manifest continuations, then drain the
+            // Close operation records before orchestrator shutdown waits for
+            // creates to leave transitional states. Otherwise that wait can
+            // let an in-flight create finish successfully and persist `running`.
+            shutdown_operations.fail_in_flight().await;
             // in-flight ones (bounded): their manifests still land instead
             // of being canceled, while this shutdown cannot hang on
             // dying-daemon RPC timeouts.

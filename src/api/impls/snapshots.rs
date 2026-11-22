@@ -83,6 +83,8 @@ fn snapshot_info_from_record(
         kernel_image_digest: identity.kernel_image_digest,
         kernel_is_default: identity.kernel_is_default,
         build_source: identity.build_source,
+        bytes_uploaded: None,
+        bytes_total: None,
     }
 }
 
@@ -91,6 +93,20 @@ fn system_time_from_unix_ms(unix_ms: i64) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(unix_ms as u64)
     } else {
         UNIX_EPOCH - Duration::from_millis(unix_ms.unsigned_abs())
+    }
+}
+
+impl ApiImpl {
+    /// A record as clients see it, with the upload count of a publication this
+    /// node ran.
+    pub(crate) fn snapshot_info(&self, record: SnapshotRecord) -> models::SnapshotInfo {
+        let progress = self.snapshot_manager.publication_progress(&record.id);
+        let mut info = models::SnapshotInfo::from(record);
+        if let Some((uploaded, total)) = progress {
+            info.bytes_uploaded = i64::try_from(uploaded).ok();
+            info.bytes_total = i64::try_from(total).ok();
+        }
+        info
     }
 }
 
@@ -165,7 +181,7 @@ impl Snapshots<()> for ApiImpl {
                 body: page
                     .items
                     .into_iter()
-                    .map(models::SnapshotInfo::from)
+                    .map(|record| self.snapshot_info(record))
                     .collect(),
                 x_next_token: page.next_token,
             },
@@ -225,7 +241,7 @@ impl Snapshots<()> for ApiImpl {
             // surfaced through the template APIs instead.
             Ok(Some(record)) if matches!(record.source, SnapshotSource::Sandbox { .. }) => Ok(
                 SnapshotsSnapshotIdGetResponse::Status200_SuccessfullyReturnedTheSnapshot(
-                    models::SnapshotInfo::from(record),
+                    self.snapshot_info(record),
                 ),
             ),
             Ok(_) => Ok(SnapshotsSnapshotIdGetResponse::Status404_NotFound(

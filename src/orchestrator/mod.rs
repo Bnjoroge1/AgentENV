@@ -11,7 +11,7 @@ use crate::virtualization::VirtualizationMode;
 
 pub use metrics::OrchestratorMetrics;
 pub use persistence::{
-    DisabledSandboxPersister, FileBackedSandboxPersister, PersistenceResult,
+    CreateReservation, DisabledSandboxPersister, FileBackedSandboxPersister, PersistenceResult,
     SandboxPersistenceError, SandboxPersister,
 };
 pub use proxy::{ProxyLookupResult, ProxyTarget};
@@ -141,6 +141,11 @@ pub enum OrchestratorError {
         request_key: String,
         message: String,
     },
+
+    /// An asynchronous operation was cancelled by a DELETE; the launch was
+    /// rolled back.
+    #[error("sandbox {sandbox_id} operation was cancelled")]
+    OperationCancelled { sandbox_id: SandboxId },
 
     #[error("store operation failed: {0}")]
     StoreOperationFailed(#[source] store::StoreError),

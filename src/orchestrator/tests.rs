@@ -7411,3 +7411,176 @@ async fn batch_usage_reads_bypass_a_held_sandbox_lock() -> Result<()> {
     let _ = child.wait();
     Ok(())
 }
+
+fn async_create_operation() -> crate::operation::OperationHandle {
+    let registry = crate::operation::OperationRegistry::in_memory();
+    match registry.begin(crate::operation::NewOperation {
+        sandbox_id: SandboxId::new(),
+        kind: crate::operation::OperationKind::Create,
+        request_key: None,
+        template_id: "mock".to_string(),
+        cpu_count: 0,
+        memory_mib: 0,
+        disk_size_mib: 0,
+    }) {
+        crate::operation::Begin::Started(handle) => handle,
+        crate::operation::Begin::Existing(_) => unreachable!("fresh registry"),
+    }
+}
+
+#[tokio::test]
+async fn an_async_create_reports_stages_from_inside_the_launch() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    // The hook runs inside the backend's start, two task hops below the caller.
+    behavior.set_on_operation(
+        MockOperation::StartNowait,
+        Arc::new(|| crate::operation::stage("boot")),
+    );
+    behavior.set_on_operation(
+        MockOperation::WaitForReady,
+        Arc::new(|| crate::operation::stage("wait_guest_agent")),
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+    let operation = async_create_operation();
+    let sandbox_id = operation.sandbox_id();
+
+    let metadata = crate::operation::scope(
+        operation.clone(),
+        orchestrator.create_sandbox_with_id(sandbox_id, create_request(Some(60), &[]), None),
+    )
+    .await?;
+
+    assert_eq!(metadata.id, sandbox_id);
+    assert_eq!(metadata.state, SandboxState::Running);
+    assert_eq!(
+        operation.record().stage.as_deref(),
+        Some("wait_guest_agent")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_an_async_create_while_it_starts_rolls_the_launch_back() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::StartNowait,
+        MockAction::SucceedAfter(Duration::from_secs(60)),
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let operation = async_create_operation();
+    let sandbox_id = operation.sandbox_id();
+
+    let launch = tokio::spawn(crate::operation::scope(operation.clone(), {
+        let orchestrator = Arc::clone(&orchestrator);
+        async move {
+            orchestrator
+                .create_sandbox_with_id(sandbox_id, create_request(Some(60), &[]), None)
+                .await
+        }
+    }));
+    sleep(Duration::from_millis(100)).await;
+    operation.cancel();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), launch)
+        .await
+        .expect("a cancelled launch must not wait out the slow start")
+        .expect("launch task")
+        .expect_err("the launch was cancelled");
+    assert!(matches!(
+        error,
+        OrchestratorError::OperationCancelled { .. }
+    ));
+    assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
+    assert_eq!(behavior.stop_calls(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_an_async_create_while_it_waits_for_the_guest_rolls_the_launch_back(
+) -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::WaitForReady,
+        MockAction::SucceedAfter(Duration::from_secs(60)),
+    );
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let operation = async_create_operation();
+    let sandbox_id = operation.sandbox_id();
+
+    let launch = tokio::spawn(crate::operation::scope(operation.clone(), {
+        let orchestrator = Arc::clone(&orchestrator);
+        async move {
+            orchestrator
+                .create_sandbox_with_id(sandbox_id, create_request(Some(60), &[]), None)
+                .await
+        }
+    }));
+    sleep(Duration::from_millis(100)).await;
+    // The sandbox exists, still creating, while the guest is awaited.
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&sandbox_id)
+            .await?
+            .map(|metadata| metadata.state),
+        Some(SandboxState::Creating)
+    );
+    operation.cancel();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), launch)
+        .await
+        .expect("a cancelled launch must not wait out the guest")
+        .expect("launch task")
+        .expect_err("the launch was cancelled");
+    assert!(matches!(
+        error,
+        OrchestratorError::OperationCancelled { .. }
+    ));
+    assert!(orchestrator.get_sandbox(&sandbox_id).await?.is_none());
+    assert_eq!(behavior.stop_calls(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reserved_create_id_is_journaled_and_replays_as_ready() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let persister = FileBackedSandboxPersister::new_for_test(temp.path().to_path_buf());
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister,
+    );
+
+    let CreateReservation::Reserved { sandbox_id } = orchestrator
+        .reserve_create("async-key", "fingerprint")
+        .await?
+    else {
+        panic!("a new key is reserved");
+    };
+    let metadata = orchestrator
+        .create_sandbox_with_id(
+            sandbox_id,
+            create_request(Some(60), &[]),
+            Some("async-key".to_string()),
+        )
+        .await?;
+    assert_eq!(metadata.id, sandbox_id);
+
+    assert!(matches!(
+        orchestrator.reserve_create("async-key", "fingerprint").await?,
+        CreateReservation::Ready { sandbox_id: ready } if ready == sandbox_id
+    ));
+    assert!(matches!(
+        orchestrator.reserve_create("async-key", "other").await?,
+        CreateReservation::Conflict { .. }
+    ));
+    Ok(())
+}

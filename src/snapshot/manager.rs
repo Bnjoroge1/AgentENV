@@ -11,6 +11,7 @@ use super::p2p::SnapshotP2pArtifact;
 use super::publish::{spawn_startup_manifest, SnapshotPublication};
 use super::resolver::SnapshotRuntimeResolver;
 use super::types::SNAPSHOT_ARTIFACT_LAYOUT;
+use crate::operation::UploadProgress;
 use crate::p2p::P2pTransport;
 use crate::repository::Repository;
 use crate::snapshot::{
@@ -85,7 +86,20 @@ pub struct SnapshotManager {
     /// Stable identity recorded as the publisher on pending sandbox-snapshot
     /// records, so a restart sweep fails only publications this node owned.
     publisher_node_id: Option<String>,
+    /// Upload progress of the publications this node runs, for the polls that
+    /// ask how far a `publishing` snapshot is. In memory only: progress that
+    /// outlives its process would describe an upload that no longer runs.
+    publish_progress: Arc<RwLock<HashMap<SnapshotId, PublishTracking>>>,
 }
+
+/// One publication's upload counter and whether the publication ended.
+struct PublishTracking {
+    progress: Arc<UploadProgress>,
+    finished: bool,
+}
+
+/// Finished publications kept readable once there are more entries than this.
+const PUBLISH_PROGRESS_RETAINED: usize = 512;
 
 /// One cached template resolution plus the record revision it came from.
 struct CachedRunnable {
@@ -138,6 +152,7 @@ impl SnapshotManager {
             runtime_resolver,
             p2p_transport,
             runnable_cache: Arc::new(RwLock::new(HashMap::new())),
+            publish_progress: Arc::default(),
             publisher_node_id: None,
         }
     }
@@ -167,6 +182,49 @@ impl SnapshotManager {
     ) -> crate::repository::RepositoryResult<SnapshotRecord> {
         let pending = SnapshotRecord::sandbox_publishing(metadata, self.publisher_node_id.clone());
         self.repository.create(pending).await
+    }
+
+    /// Starts counting the upload of publication `id`; run its upload inside
+    /// [`crate::operation::scope_upload`] with the returned counter.
+    pub fn track_publication(&self, id: &SnapshotId) -> Arc<UploadProgress> {
+        let progress = Arc::new(UploadProgress::default());
+        let mut tracked = self
+            .publish_progress
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if tracked.len() >= PUBLISH_PROGRESS_RETAINED {
+            tracked.retain(|_, entry| !entry.finished);
+        }
+        tracked.insert(
+            id.clone(),
+            PublishTracking {
+                progress: Arc::clone(&progress),
+                finished: false,
+            },
+        );
+        progress
+    }
+
+    /// The upload of publication `id` ended, successfully or not; its final
+    /// count stays readable for a while.
+    pub fn finish_publication_tracking(&self, id: &SnapshotId) {
+        let mut tracked = self
+            .publish_progress
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = tracked.get_mut(id) {
+            entry.finished = true;
+        }
+    }
+
+    /// `(uploaded, total)` bytes of publication `id`, when this node ran it
+    /// since it started.
+    pub fn publication_progress(&self, id: &SnapshotId) -> Option<(u64, u64)> {
+        self.publish_progress
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|entry| entry.progress.snapshot())
     }
 
     /// Marks the pending publication `id` as failed with `error` visible to

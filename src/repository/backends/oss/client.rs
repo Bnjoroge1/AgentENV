@@ -67,6 +67,26 @@ pub(super) const WRITE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 /// server-side deadline, so give it room; retries still cap the damage.
 pub(super) const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How often an upload's position is read for the publication that asked.
+const UPLOAD_POSITION_POLL: Duration = Duration::from_millis(250);
+
+/// Forwards the upload position `position` to the current publication's
+/// progress whenever it changes. Never returns.
+async fn report_upload_position(position: &AtomicU64) {
+    if crate::operation::current_upload().is_none() {
+        return std::future::pending().await;
+    }
+    let mut last = 0;
+    loop {
+        tokio::time::sleep(UPLOAD_POSITION_POLL).await;
+        let now = position.load(Ordering::Relaxed);
+        if now != last {
+            crate::operation::upload_inflight(now);
+            last = now;
+        }
+    }
+}
+
 /// Snapshot artifacts uploaded to OSS. Used as the `artifact` label on upload
 /// metrics and in upload completion logs so memory layers can be told apart
 /// from rootfs/attached-drive layers.
@@ -916,9 +936,13 @@ impl OssClient {
                 .await
                 .with_context(|| format!("stat oss upload source file '{}'", path.display()))?
                 .len();
-            self.run_with_cached(&self.upload, |operator| {
+            // The upload counts the bytes it has handed to the store here, for the
+            // publication that asked (see `upload_file_streaming`, `# Progress`).
+            let position = Arc::new(AtomicU64::new(0));
+            let upload = self.run_with_cached(&self.upload, |operator| {
                 let oss_key = oss_key.clone();
                 let path = path.clone();
+                let position = Arc::clone(&position);
                 async move {
                     upload_file_streaming(
                         &operator,
@@ -926,12 +950,15 @@ impl OssClient {
                         &path,
                         *UPLOAD_CHUNK_SIZE,
                         UPLOAD_CONCURRENCY,
-                        None,
+                        Some(&position),
                     )
                     .await
                 }
-            })
-            .await
+            });
+            tokio::select! {
+                result = upload => result,
+                () = report_upload_position(&position) => unreachable!("the reporter never ends"),
+            }
             .with_context(|| format!("oss put file '{key}'"))?;
             Ok(size)
         }

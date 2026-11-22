@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -57,6 +58,7 @@ use super::{
     env_vars_from_entries, ImageBaseContext, ImageError, ImageResolutionMetadata, ImageResult,
 };
 use crate::digest::{self, FileDigest};
+use crate::operation::{self, OperationHandle};
 use crate::p2p::P2pArtifactKey;
 
 /// Intentionally does not implement Debug: variants contain secrets.
@@ -607,6 +609,9 @@ async fn convert_standard_oci_layers_pipeline_inner(
     let mut lowers = Vec::with_capacity(manifest.layers.len());
     let mut parent_uuid = None;
     let mut parent_commit_digest: Option<String> = None;
+    // Bytes count the image's layers as they become available locally:
+    // downloaded now, or already converted and cached from an earlier image.
+    operation::add_bytes_total(manifest.layers.iter().map(|layer| layer.size).sum());
     for (idx, layer) in manifest.layers.iter().enumerate() {
         let layer_uuid = uuid_from_layer_digest(&layer.digest);
         let key = layer_conversion_key(
@@ -617,6 +622,7 @@ async fn convert_standard_oci_layers_pipeline_inner(
             layer_uuid,
         );
         if let Some(cached) = sink.lookup_converted_layer(&key).await? {
+            operation::add_bytes_done(layer.size);
             parent_commit_digest = Some(cached.digest.clone());
             parent_uuid = Some(layer_uuid);
             lower_paths.push(cached.path.clone());
@@ -624,12 +630,14 @@ async fn convert_standard_oci_layers_pipeline_inner(
             continue;
         }
 
+        operation::stage("download_layers");
         let blob_path = producer
             .wait_layer_blob(idx, layer)
             .await
             .with_context(|| format!("download layer {} ({})", idx, layer.digest))?;
         let layer_work = work_root.join(format!("layer-{idx}"));
 
+        operation::stage("convert_layers");
         let layer_commit = converter
             .convert_layer(LayerConversionRequest {
                 idx,
@@ -664,6 +672,36 @@ struct RegctlImageCopyProducer {
     blob_locks: Arc<OciBlobLocks>,
     prefer_http_resume: bool,
     active_blob_guard: Option<OwnedMutexGuard<()>>,
+    /// Counts the current download attempt's bytes into the async operation.
+    progress: BlobProgress,
+}
+
+/// Credits one blob download attempt's bytes to the current async operation and
+/// takes them back when the attempt is thrown away, so a retry does not count
+/// the same bytes twice.
+///
+/// Cloned into the task that copies a `regctl` pipe, because task locals do not
+/// cross `tokio::spawn`.
+#[derive(Clone, Default)]
+struct BlobProgress(Option<(OperationHandle, Arc<AtomicU64>)>);
+
+impl BlobProgress {
+    fn for_current_operation() -> Self {
+        Self(operation::current().map(|handle| (handle, Arc::default())))
+    }
+
+    fn add(&self, bytes: u64) {
+        if let Some((handle, credited)) = &self.0 {
+            credited.fetch_add(bytes, Ordering::Relaxed);
+            handle.add_bytes_done(bytes);
+        }
+    }
+
+    fn take_back(&self) {
+        if let Some((handle, credited)) = &self.0 {
+            handle.sub_bytes_done(credited.swap(0, Ordering::Relaxed));
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -827,6 +865,7 @@ impl RegctlImageCopyProducer {
             blob_locks,
             prefer_http_resume: false,
             active_blob_guard: None,
+            progress: BlobProgress::default(),
         })
     }
 
@@ -857,6 +896,7 @@ impl RegctlImageCopyProducer {
             destination,
             expected_size,
             OCI_BLOB_READ_IDLE_TIMEOUT,
+            self.progress.clone(),
         ));
         let stderr_task = tokio::spawn(read_pipe_to_end(stderr));
 
@@ -1056,6 +1096,7 @@ impl RegctlImageCopyProducer {
                 );
                 file.write_all(&chunk).await?;
                 copied += chunk.len() as u64;
+                self.progress.add(chunk.len() as u64);
             }
             if copied == expected_size {
                 file.flush().await?;
@@ -1198,6 +1239,7 @@ async fn copy_blob_stdout<R>(
     destination: PathBuf,
     expected_size: u64,
     idle_timeout: Duration,
+    progress: BlobProgress,
 ) -> Result<bool>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1224,6 +1266,7 @@ where
         }
         file.write_all(&buffer[..read]).await?;
         copied += read as u64;
+        progress.add(read as u64);
     }
     file.flush().await?;
     Ok(copied == expected_size)
@@ -1280,6 +1323,7 @@ impl LayerBlobSource for RegctlImageCopyProducer {
                 path = %blob_path.display(),
                 "reusing verified OCI layer blob from persistent cache"
             );
+            operation::add_bytes_done(layer.size);
             self.active_blob_guard = Some(guard);
             return Ok(blob_path);
         }
@@ -1309,6 +1353,7 @@ impl LayerBlobSource for RegctlImageCopyProducer {
                 })
                 .map_err(ImageError::Other)?;
             let partial_path = attempt_dir.path().join("blob");
+            self.progress = BlobProgress::for_current_operation();
             let result = if use_http_resume {
                 self.download_blob_with_http(&layer.digest, layer.size, &partial_path)
                     .await
@@ -1344,6 +1389,7 @@ impl LayerBlobSource for RegctlImageCopyProducer {
                     return Ok(blob_path);
                 }
                 Err(error) => {
+                    self.progress.take_back();
                     last_error = format!("{error:#}");
                     if last_error.contains("PROTOCOL_ERROR") {
                         use_http_resume = true;
@@ -3060,9 +3106,15 @@ fi
         let (mut writer, reader) = tokio::io::duplex(64);
         writer.write_all(b"partial").await?;
 
-        let error = copy_blob_stdout(reader, destination, 8, Duration::from_millis(20))
-            .await
-            .expect_err("stalled stream must time out");
+        let error = copy_blob_stdout(
+            reader,
+            destination,
+            8,
+            Duration::from_millis(20),
+            BlobProgress::default(),
+        )
+        .await
+        .expect_err("stalled stream must time out");
         assert!(error.to_string().contains("produced no data"));
         Ok(())
     }
@@ -3076,7 +3128,13 @@ fi
 
         let complete = tokio::time::timeout(
             Duration::from_secs(1),
-            copy_blob_stdout(reader, destination.clone(), 8, Duration::from_secs(30)),
+            copy_blob_stdout(
+                reader,
+                destination.clone(),
+                8,
+                Duration::from_secs(30),
+                BlobProgress::default(),
+            ),
         )
         .await
         .expect("expected byte count must complete without waiting for EOF")?;

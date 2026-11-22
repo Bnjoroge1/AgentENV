@@ -408,6 +408,7 @@ impl ImageResolver {
             // stage. Once a manifest is fetched, any later failure is fatal and
             // aborts the whole resolve.
             let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "manifest_fetch");
+            crate::operation::stage("fetch_manifest");
             let fetched =
                 oci_image::fetch_oci_manifest(&self.regctl_binary, &candidate, &arch, config_path)
                     .await;
@@ -590,6 +591,7 @@ impl ImageResolver {
         let mut conversion = source.begin_conversion().await?;
 
         let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
+        crate::operation::stage("fetch_image_config");
         let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
             &self.regctl_binary,
             &source_image_ref,

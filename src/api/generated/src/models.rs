@@ -106,6 +106,15 @@ pub struct DrivesDriveIdGetPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesColdPostQueryParams {
+    /// Opt in to an asynchronous operation. With `async=true` the request returns `202` with the sandbox id as soon as the work is accepted, the work runs on the node whatever becomes of the connection, and its stage, layer byte counts and outcome are reported in the `operation` of `GET /sandboxes/{sandboxID}`. `DELETE /sandboxes/{sandboxID}` cancels it. Without the flag the request blocks until the sandbox is up, as before. A request that has nothing to wait for (a connect to a sandbox that is already running) answers as it always did.
+    #[serde(rename = "async")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#async: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesGetQueryParams {
     /// Metadata query used to filter the sandboxes (e.g. \"user=abc&app=prod\"). Each key and values must be URL encoded.
     #[serde(rename = "metadata")]
@@ -124,8 +133,26 @@ pub struct SandboxesMetricsGetQueryParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesPostQueryParams {
+    /// Opt in to an asynchronous operation. With `async=true` the request returns `202` with the sandbox id as soon as the work is accepted, the work runs on the node whatever becomes of the connection, and its stage, layer byte counts and outcome are reported in the `operation` of `GET /sandboxes/{sandboxID}`. `DELETE /sandboxes/{sandboxID}` cancels it. Without the flag the request blocks until the sandbox is up, as before. A request that has nothing to wait for (a connect to a sandbox that is already running) answers as it always did.
+    #[serde(rename = "async")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#async: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdConnectPostPathParams {
     pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdConnectPostQueryParams {
+    /// Opt in to an asynchronous operation. With `async=true` the request returns `202` with the sandbox id as soon as the work is accepted, the work runs on the node whatever becomes of the connection, and its stage, layer byte counts and outcome are reported in the `operation` of `GET /sandboxes/{sandboxID}`. `DELETE /sandboxes/{sandboxID}` cancels it. Without the flag the request blocks until the sandbox is up, as before. A request that has nothing to wait for (a connect to a sandbox that is already running) answers as it always did.
+    #[serde(rename = "async")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#async: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
@@ -217,6 +244,15 @@ pub struct SandboxesSandboxIdRefreshesPostPathParams {
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdResumePostPathParams {
     pub sandbox_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdResumePostQueryParams {
+    /// Opt in to an asynchronous operation. With `async=true` the request returns `202` with the sandbox id as soon as the work is accepted, the work runs on the node whatever becomes of the connection, and its stage, layer byte counts and outcome are reported in the `operation` of `GET /sandboxes/{sandboxID}`. `DELETE /sandboxes/{sandboxID}` cancels it. Without the flag the request blocks until the sandbox is up, as before. A request that has nothing to wait for (a connect to a sandbox that is already running) answers as it always did.
+    #[serde(rename = "async")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#async: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
@@ -7331,6 +7367,11 @@ pub struct SandboxDetail {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
+
+    #[serde(rename = "operation")]
+    #[validate(nested)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<models::SandboxOperation>,
 }
 
 impl SandboxDetail {
@@ -7366,6 +7407,7 @@ impl SandboxDetail {
             network: None,
             lifecycle: None,
             volume_mounts: None,
+            operation: None,
         }
     }
 }
@@ -7428,6 +7470,8 @@ impl std::fmt::Display for SandboxDetail {
             // Skipping lifecycle in query parameter serialization
 
             // Skipping volumeMounts in query parameter serialization
+
+            // Skipping operation in query parameter serialization
         ];
 
         write!(
@@ -7467,6 +7511,7 @@ impl std::str::FromStr for SandboxDetail {
             pub network: Vec<models::SandboxNetworkConfig>,
             pub lifecycle: Vec<models::SandboxLifecycle>,
             pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
+            pub operation: Vec<models::SandboxOperation>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -7569,6 +7614,11 @@ impl std::str::FromStr for SandboxDetail {
                                 .to_string(),
                         );
                     }
+                    #[allow(clippy::redundant_clone)]
+                    "operation" => intermediate_rep.operation.push(
+                        <models::SandboxOperation as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SandboxDetail".to_string(),
@@ -7645,6 +7695,7 @@ impl std::str::FromStr for SandboxDetail {
             network: intermediate_rep.network.into_iter().next(),
             lifecycle: intermediate_rep.lifecycle.into_iter().next(),
             volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
+            operation: intermediate_rep.operation.into_iter().next(),
         })
     }
 }
@@ -9437,6 +9488,401 @@ impl std::str::FromStr for SandboxOnTimeout {
         match s {
             "kill" => std::result::Result::Ok(SandboxOnTimeout::Kill),
             "pause" => std::result::Result::Ok(SandboxOnTimeout::Pause),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+/// An asynchronous create or resume (`async=true`). Progress moves only when the work does: a new `stage` or more `bytesDone`. A record that stops changing means the work stopped.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxOperation {
+    /// Identifier of the sandbox the operation creates or resumes
+    #[serde(rename = "sandboxID")]
+    #[validate(custom(function = "check_xss_string"))]
+    pub sandbox_id: String,
+
+    #[serde(rename = "kind")]
+    #[validate(nested)]
+    pub kind: models::SandboxOperationKind,
+
+    #[serde(rename = "status")]
+    #[validate(nested)]
+    pub status: models::SandboxOperationStatus,
+
+    #[serde(rename = "startedAt")]
+    pub started_at: chrono::DateTime<chrono::Utc>,
+
+    /// What the work is doing now. A create from an image reports `resolve_rootfs`, `fetch_manifest`, `fetch_image_config`, `download_layers`, `convert_layers`; a create from a snapshot reports `load_snapshot`; then, for either, `resolve_attached_drives`, `create_sandbox`, `attach_rootfs`, `prepare_drives`, `start_firecracker`, and a fresh boot `setup_network`, `configure_vm`, `boot`, while a snapshot restore reports `attach_memory`, `load_vm_state`, `resume_vcpus`; and last `wait_guest_agent`, `init_guest`, `reseal` (clones only) and `running`. A resume reports `resume`, then the restore stages. Stages a path does not have are skipped.
+    #[serde(rename = "stage")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+
+    /// When the current stage began
+    #[serde(rename = "stageAt")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_at: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Image layer bytes available locally so far, downloaded or already cached. Present once the layers are known; may fall back when a download is retried.
+    #[serde(rename = "bytesDone")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_done: Option<i64>,
+
+    /// Size of the image's layers
+    #[serde(rename = "bytesTotal")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<i64>,
+
+    #[serde(rename = "finishedAt")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Why the operation failed
+    #[serde(rename = "error")]
+    #[validate(custom(function = "check_xss_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+
+    /// HTTP status the synchronous request would have answered the failure with
+    #[serde(rename = "errorCode")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<i32>,
+}
+
+impl SandboxOperation {
+    #[allow(clippy::new_without_default, clippy::too_many_arguments)]
+    pub fn new(
+        sandbox_id: String,
+        kind: models::SandboxOperationKind,
+        status: models::SandboxOperationStatus,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) -> SandboxOperation {
+        SandboxOperation {
+            sandbox_id,
+            kind,
+            status,
+            started_at,
+            stage: None,
+            stage_at: None,
+            bytes_done: None,
+            bytes_total: None,
+            finished_at: None,
+            error: None,
+            error_code: None,
+        }
+    }
+}
+
+/// Converts the SandboxOperation value to the Query Parameters representation (style=form, explode=false)
+/// specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for SandboxOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![
+            Some("sandboxID".to_string()),
+            Some(self.sandbox_id.to_string()),
+            // Skipping kind in query parameter serialization
+
+            // Skipping status in query parameter serialization
+
+            // Skipping startedAt in query parameter serialization
+            self.stage
+                .as_ref()
+                .map(|stage| ["stage".to_string(), stage.to_string()].join(",")),
+            // Skipping stageAt in query parameter serialization
+            self.bytes_done
+                .as_ref()
+                .map(|bytes_done| ["bytesDone".to_string(), bytes_done.to_string()].join(",")),
+            self.bytes_total
+                .as_ref()
+                .map(|bytes_total| ["bytesTotal".to_string(), bytes_total.to_string()].join(",")),
+            // Skipping finishedAt in query parameter serialization
+            self.error
+                .as_ref()
+                .map(|error| ["error".to_string(), error.to_string()].join(",")),
+            self.error_code
+                .as_ref()
+                .map(|error_code| ["errorCode".to_string(), error_code.to_string()].join(",")),
+        ];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a SandboxOperation value
+/// as specified in https://swagger.io/docs/specification/serialization/
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for SandboxOperation {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub sandbox_id: Vec<String>,
+            pub kind: Vec<models::SandboxOperationKind>,
+            pub status: Vec<models::SandboxOperationStatus>,
+            pub started_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub stage: Vec<String>,
+            pub stage_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub bytes_done: Vec<i64>,
+            pub bytes_total: Vec<i64>,
+            pub finished_at: Vec<chrono::DateTime<chrono::Utc>>,
+            pub error: Vec<String>,
+            pub error_code: Vec<i32>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing SandboxOperation".to_string(),
+                    );
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "sandboxID" => intermediate_rep.sandbox_id.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "kind" => intermediate_rep.kind.push(
+                        <models::SandboxOperationKind as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "status" => intermediate_rep.status.push(
+                        <models::SandboxOperationStatus as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "startedAt" => intermediate_rep.started_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "stage" => intermediate_rep.stage.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "stageAt" => intermediate_rep.stage_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "bytesDone" => intermediate_rep.bytes_done.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "bytesTotal" => intermediate_rep.bytes_total.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "finishedAt" => intermediate_rep.finished_at.push(
+                        <chrono::DateTime<chrono::Utc> as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "error" => intermediate_rep.error.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "errorCode" => intermediate_rep.error_code.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing SandboxOperation".to_string(),
+                        );
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(SandboxOperation {
+            sandbox_id: intermediate_rep
+                .sandbox_id
+                .into_iter()
+                .next()
+                .ok_or_else(|| "sandboxID missing in SandboxOperation".to_string())?,
+            kind: intermediate_rep
+                .kind
+                .into_iter()
+                .next()
+                .ok_or_else(|| "kind missing in SandboxOperation".to_string())?,
+            status: intermediate_rep
+                .status
+                .into_iter()
+                .next()
+                .ok_or_else(|| "status missing in SandboxOperation".to_string())?,
+            started_at: intermediate_rep
+                .started_at
+                .into_iter()
+                .next()
+                .ok_or_else(|| "startedAt missing in SandboxOperation".to_string())?,
+            stage: intermediate_rep.stage.into_iter().next(),
+            stage_at: intermediate_rep.stage_at.into_iter().next(),
+            bytes_done: intermediate_rep.bytes_done.into_iter().next(),
+            bytes_total: intermediate_rep.bytes_total.into_iter().next(),
+            finished_at: intermediate_rep.finished_at.into_iter().next(),
+            error: intermediate_rep.error.into_iter().next(),
+            error_code: intermediate_rep.error_code.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<SandboxOperation> and HeaderValue
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<SandboxOperation>> for HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<SandboxOperation>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Invalid header value for SandboxOperation - value: {hdr_value} is invalid {e}"#
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxOperation> {
+    type Error = String;
+
+    fn try_from(hdr_value: HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <SandboxOperation as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        r#"Unable to convert header value '{value}' into SandboxOperation - {err}"#
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                r#"Unable to convert header: {hdr_value:?} to string: {e}"#
+            )),
+        }
+    }
+}
+
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum SandboxOperationKind {
+    #[serde(rename = "create")]
+    Create,
+    #[serde(rename = "resume")]
+    Resume,
+}
+
+impl validator::Validate for SandboxOperationKind {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for SandboxOperationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SandboxOperationKind::Create => write!(f, "create"),
+            SandboxOperationKind::Resume => write!(f, "resume"),
+        }
+    }
+}
+
+impl std::str::FromStr for SandboxOperationKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "create" => std::result::Result::Ok(SandboxOperationKind::Create),
+            "resume" => std::result::Result::Ok(SandboxOperationKind::Resume),
+            _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
+        }
+    }
+}
+
+/// `creating` and `resuming` while the work runs; `running` once the sandbox is up; `failed` with `error` otherwise.
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types, clippy::large_enum_variant)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum SandboxOperationStatus {
+    #[serde(rename = "creating")]
+    Creating,
+    #[serde(rename = "resuming")]
+    Resuming,
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl validator::Validate for SandboxOperationStatus {
+    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
+        std::result::Result::Ok(())
+    }
+}
+
+impl std::fmt::Display for SandboxOperationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SandboxOperationStatus::Creating => write!(f, "creating"),
+            SandboxOperationStatus::Resuming => write!(f, "resuming"),
+            SandboxOperationStatus::Running => write!(f, "running"),
+            SandboxOperationStatus::Failed => write!(f, "failed"),
+        }
+    }
+}
+
+impl std::str::FromStr for SandboxOperationStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "creating" => std::result::Result::Ok(SandboxOperationStatus::Creating),
+            "resuming" => std::result::Result::Ok(SandboxOperationStatus::Resuming),
+            "running" => std::result::Result::Ok(SandboxOperationStatus::Running),
+            "failed" => std::result::Result::Ok(SandboxOperationStatus::Failed),
             _ => std::result::Result::Err(format!(r#"Value not valid: {s}"#)),
         }
     }
@@ -11773,6 +12219,16 @@ pub struct SnapshotInfo {
     #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_source: Option<Nullable<models::TemplateBuildSourceInfo>>,
+
+    /// Bytes of the snapshot's files uploaded to the repository so far. Reported for a publication this node ran since it started, while `status` is `publishing` and, for a while, after it ended; omitted otherwise. Moves only as bytes are handed to the repository, so a value that stops changing means the upload stopped.
+    #[serde(rename = "bytesUploaded")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_uploaded: Option<i64>,
+
+    /// Bytes of the snapshot's files queued for upload so far. It grows as each file is prepared (layers are hashed or recontainerized first), so it is the total only once `status` is `ready`.
+    #[serde(rename = "bytesTotal")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<i64>,
 }
 
 lazy_static::lazy_static! {
@@ -11809,6 +12265,8 @@ impl SnapshotInfo {
             kernel_image_digest: None,
             kernel_is_default: None,
             build_source: None,
+            bytes_uploaded: None,
+            bytes_total: None,
         }
     }
 }
@@ -11892,6 +12350,12 @@ impl std::fmt::Display for SnapshotInfo {
                 .join(",")
             }),
             // Skipping buildSource in query parameter serialization
+            self.bytes_uploaded.as_ref().map(|bytes_uploaded| {
+                ["bytesUploaded".to_string(), bytes_uploaded.to_string()].join(",")
+            }),
+            self.bytes_total
+                .as_ref()
+                .map(|bytes_total| ["bytesTotal".to_string(), bytes_total.to_string()].join(",")),
         ];
 
         write!(
@@ -11930,6 +12394,8 @@ impl std::str::FromStr for SnapshotInfo {
             pub kernel_image_digest: Vec<String>,
             pub kernel_is_default: Vec<bool>,
             pub build_source: Vec<models::TemplateBuildSourceInfo>,
+            pub bytes_uploaded: Vec<i64>,
+            pub bytes_total: Vec<i64>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -12024,6 +12490,14 @@ impl std::str::FromStr for SnapshotInfo {
                         "Parsing a nullable type in this style is not supported in SnapshotInfo"
                             .to_string(),
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "bytesUploaded" => intermediate_rep.bytes_uploaded.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "bytesTotal" => intermediate_rep.bytes_total.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SnapshotInfo".to_string(),
@@ -12097,6 +12571,8 @@ impl std::str::FromStr for SnapshotInfo {
             build_source: std::result::Result::Err(
                 "Nullable types not supported in SnapshotInfo".to_string(),
             )?,
+            bytes_uploaded: intermediate_rep.bytes_uploaded.into_iter().next(),
+            bytes_total: intermediate_rep.bytes_total.into_iter().next(),
         })
     }
 }

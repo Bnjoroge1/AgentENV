@@ -1249,12 +1249,17 @@ struct SandboxesColdPostBodyValidator<'a> {
 
 #[tracing::instrument(skip_all)]
 fn sandboxes_cold_post_validation(
+    query_params: models::SandboxesColdPostQueryParams,
     body: models::NewColdSandbox,
-) -> std::result::Result<(models::NewColdSandbox,), ValidationErrors> {
+) -> std::result::Result<
+    (models::SandboxesColdPostQueryParams, models::NewColdSandbox),
+    ValidationErrors,
+> {
+    query_params.validate()?;
     let b = SandboxesColdPostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((body,))
+    Ok((query_params, body))
 }
 /// SandboxesColdPost - POST /sandboxes-cold
 #[tracing::instrument(skip_all)]
@@ -1263,6 +1268,7 @@ async fn sandboxes_cold_post<I, A, E, C>(
     TypedHeader(host): TypedHeader<Host>,
     cookies: CookieJar,
     headers: HeaderMap,
+    QueryExtra(query_params): QueryExtra<models::SandboxesColdPostQueryParams>,
     State(api_impl): State<I>,
     Json(body): Json<models::NewColdSandbox>,
 ) -> Result<Response, StatusCode>
@@ -1290,11 +1296,12 @@ where
     };
 
     #[allow(clippy::redundant_closure)]
-    let validation = tokio::task::spawn_blocking(move || sandboxes_cold_post_validation(body))
-        .await
-        .unwrap();
+    let validation =
+        tokio::task::spawn_blocking(move || sandboxes_cold_post_validation(query_params, body))
+            .await
+            .unwrap();
 
-    let Ok((body,)) = validation else {
+    let Ok((query_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -1303,13 +1310,53 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_cold_post(&method, &host, &cookies, &claims, &body)
+        .sandboxes_cold_post(&method, &host, &cookies, &claims, &query_params, &body)
         .await;
 
     let mut response = Response::builder();
 
     let resp = match result {
                                             Ok(rsp) => match rsp {
+                                                apis::sandboxes::SandboxesColdPostResponse::Status202_TheOperationWasAccepted
+                                                    {
+                                                        body,
+                                                        x_agentenv_sandbox_id
+                                                    }
+                                                => {
+                                                    if let Some(x_agentenv_sandbox_id) = x_agentenv_sandbox_id {
+                                                    let x_agentenv_sandbox_id = match header::IntoHeaderValue(x_agentenv_sandbox_id).try_into() {
+                                                        Ok(val) => val,
+                                                        Err(e) => {
+                                                            return Response::builder()
+                                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                                    .body(Body::from(format!("An internal server error occurred handling x_agentenv_sandbox_id header - {e}"))).map_err(|e| { error!(error = ?e); StatusCode::INTERNAL_SERVER_ERROR });
+                                                        }
+                                                    };
+
+
+                                                    {
+                                                      let mut response_headers = response.headers_mut().unwrap();
+                                                      response_headers.insert(
+                                                          HeaderName::from_static("x-agentenv-sandbox-id"),
+                                                          x_agentenv_sandbox_id
+                                                      );
+                                                    }
+                                                    }
+                                                  let mut response = response.status(202);
+                                                  {
+                                                    let mut response_headers = response.headers_mut().unwrap();
+                                                    response_headers.insert(
+                                                        CONTENT_TYPE,
+                                                        HeaderValue::from_static("application/json"));
+                                                  }
+
+                                                  let body_content =  tokio::task::spawn_blocking(move ||
+                                                      serde_json::to_vec(&body).map_err(|e| {
+                                                        error!(error = ?e);
+                                                        StatusCode::INTERNAL_SERVER_ERROR
+                                                      })).await.unwrap()?;
+                                                  response.body(Body::from(body_content))
+                                                },
                                                 apis::sandboxes::SandboxesColdPostResponse::Status201_TheSandboxWasCreatedSuccessfully
                                                     {
                                                         body,
@@ -1770,12 +1817,14 @@ struct SandboxesPostBodyValidator<'a> {
 
 #[tracing::instrument(skip_all)]
 fn sandboxes_post_validation(
+    query_params: models::SandboxesPostQueryParams,
     body: models::NewSandbox,
-) -> std::result::Result<(models::NewSandbox,), ValidationErrors> {
+) -> std::result::Result<(models::SandboxesPostQueryParams, models::NewSandbox), ValidationErrors> {
+    query_params.validate()?;
     let b = SandboxesPostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((body,))
+    Ok((query_params, body))
 }
 /// SandboxesPost - POST /sandboxes
 #[tracing::instrument(skip_all)]
@@ -1784,6 +1833,7 @@ async fn sandboxes_post<I, A, E, C>(
     TypedHeader(host): TypedHeader<Host>,
     cookies: CookieJar,
     headers: HeaderMap,
+    QueryExtra(query_params): QueryExtra<models::SandboxesPostQueryParams>,
     State(api_impl): State<I>,
     Json(body): Json<models::NewSandbox>,
 ) -> Result<Response, StatusCode>
@@ -1811,11 +1861,12 @@ where
     };
 
     #[allow(clippy::redundant_closure)]
-    let validation = tokio::task::spawn_blocking(move || sandboxes_post_validation(body))
-        .await
-        .unwrap();
+    let validation =
+        tokio::task::spawn_blocking(move || sandboxes_post_validation(query_params, body))
+            .await
+            .unwrap();
 
-    let Ok((body,)) = validation else {
+    let Ok((query_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -1824,13 +1875,53 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_post(&method, &host, &cookies, &claims, &body)
+        .sandboxes_post(&method, &host, &cookies, &claims, &query_params, &body)
         .await;
 
     let mut response = Response::builder();
 
     let resp = match result {
                                             Ok(rsp) => match rsp {
+                                                apis::sandboxes::SandboxesPostResponse::Status202_TheOperationWasAccepted
+                                                    {
+                                                        body,
+                                                        x_agentenv_sandbox_id
+                                                    }
+                                                => {
+                                                    if let Some(x_agentenv_sandbox_id) = x_agentenv_sandbox_id {
+                                                    let x_agentenv_sandbox_id = match header::IntoHeaderValue(x_agentenv_sandbox_id).try_into() {
+                                                        Ok(val) => val,
+                                                        Err(e) => {
+                                                            return Response::builder()
+                                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                                    .body(Body::from(format!("An internal server error occurred handling x_agentenv_sandbox_id header - {e}"))).map_err(|e| { error!(error = ?e); StatusCode::INTERNAL_SERVER_ERROR });
+                                                        }
+                                                    };
+
+
+                                                    {
+                                                      let mut response_headers = response.headers_mut().unwrap();
+                                                      response_headers.insert(
+                                                          HeaderName::from_static("x-agentenv-sandbox-id"),
+                                                          x_agentenv_sandbox_id
+                                                      );
+                                                    }
+                                                    }
+                                                  let mut response = response.status(202);
+                                                  {
+                                                    let mut response_headers = response.headers_mut().unwrap();
+                                                    response_headers.insert(
+                                                        CONTENT_TYPE,
+                                                        HeaderValue::from_static("application/json"));
+                                                  }
+
+                                                  let body_content =  tokio::task::spawn_blocking(move ||
+                                                      serde_json::to_vec(&body).map_err(|e| {
+                                                        error!(error = ?e);
+                                                        StatusCode::INTERNAL_SERVER_ERROR
+                                                      })).await.unwrap()?;
+                                                  response.body(Body::from(body_content))
+                                                },
                                                 apis::sandboxes::SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully
                                                     {
                                                         body,
@@ -2003,19 +2094,22 @@ struct SandboxesSandboxIdConnectPostBodyValidator<'a> {
 #[tracing::instrument(skip_all)]
 fn sandboxes_sandbox_id_connect_post_validation(
     path_params: models::SandboxesSandboxIdConnectPostPathParams,
+    query_params: models::SandboxesSandboxIdConnectPostQueryParams,
     body: models::ConnectSandbox,
 ) -> std::result::Result<
     (
         models::SandboxesSandboxIdConnectPostPathParams,
+        models::SandboxesSandboxIdConnectPostQueryParams,
         models::ConnectSandbox,
     ),
     ValidationErrors,
 > {
     path_params.validate()?;
+    query_params.validate()?;
     let b = SandboxesSandboxIdConnectPostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((path_params, body))
+    Ok((path_params, query_params, body))
 }
 /// SandboxesSandboxIdConnectPost - POST /sandboxes/{sandboxID}/connect
 #[tracing::instrument(skip_all)]
@@ -2025,6 +2119,7 @@ async fn sandboxes_sandbox_id_connect_post<I, A, E, C>(
     cookies: CookieJar,
     headers: HeaderMap,
     Path(path_params): Path<models::SandboxesSandboxIdConnectPostPathParams>,
+    QueryExtra(query_params): QueryExtra<models::SandboxesSandboxIdConnectPostQueryParams>,
     State(api_impl): State<I>,
     Json(body): Json<models::ConnectSandbox>,
 ) -> Result<Response, StatusCode>
@@ -2053,12 +2148,12 @@ where
 
     #[allow(clippy::redundant_closure)]
     let validation = tokio::task::spawn_blocking(move || {
-        sandboxes_sandbox_id_connect_post_validation(path_params, body)
+        sandboxes_sandbox_id_connect_post_validation(path_params, query_params, body)
     })
     .await
     .unwrap();
 
-    let Ok((path_params, body)) = validation else {
+    let Ok((path_params, query_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -2067,13 +2162,61 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_sandbox_id_connect_post(&method, &host, &cookies, &claims, &path_params, &body)
+        .sandboxes_sandbox_id_connect_post(
+            &method,
+            &host,
+            &cookies,
+            &claims,
+            &path_params,
+            &query_params,
+            &body,
+        )
         .await;
 
     let mut response = Response::builder();
 
     let resp = match result {
                                             Ok(rsp) => match rsp {
+                                                apis::sandboxes::SandboxesSandboxIdConnectPostResponse::Status202_TheOperationWasAccepted
+                                                    {
+                                                        body,
+                                                        x_agentenv_sandbox_id
+                                                    }
+                                                => {
+                                                    if let Some(x_agentenv_sandbox_id) = x_agentenv_sandbox_id {
+                                                    let x_agentenv_sandbox_id = match header::IntoHeaderValue(x_agentenv_sandbox_id).try_into() {
+                                                        Ok(val) => val,
+                                                        Err(e) => {
+                                                            return Response::builder()
+                                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                                    .body(Body::from(format!("An internal server error occurred handling x_agentenv_sandbox_id header - {e}"))).map_err(|e| { error!(error = ?e); StatusCode::INTERNAL_SERVER_ERROR });
+                                                        }
+                                                    };
+
+
+                                                    {
+                                                      let mut response_headers = response.headers_mut().unwrap();
+                                                      response_headers.insert(
+                                                          HeaderName::from_static("x-agentenv-sandbox-id"),
+                                                          x_agentenv_sandbox_id
+                                                      );
+                                                    }
+                                                    }
+                                                  let mut response = response.status(202);
+                                                  {
+                                                    let mut response_headers = response.headers_mut().unwrap();
+                                                    response_headers.insert(
+                                                        CONTENT_TYPE,
+                                                        HeaderValue::from_static("application/json"));
+                                                  }
+
+                                                  let body_content =  tokio::task::spawn_blocking(move ||
+                                                      serde_json::to_vec(&body).map_err(|e| {
+                                                        error!(error = ?e);
+                                                        StatusCode::INTERNAL_SERVER_ERROR
+                                                      })).await.unwrap()?;
+                                                  response.body(Body::from(body_content))
+                                                },
                                                 apis::sandboxes::SandboxesSandboxIdConnectPostResponse::Status200_TheSandboxWasAlreadyRunning
                                                     (body)
                                                 => {
@@ -3985,19 +4128,22 @@ struct SandboxesSandboxIdResumePostBodyValidator<'a> {
 #[tracing::instrument(skip_all)]
 fn sandboxes_sandbox_id_resume_post_validation(
     path_params: models::SandboxesSandboxIdResumePostPathParams,
+    query_params: models::SandboxesSandboxIdResumePostQueryParams,
     body: models::ResumedSandbox,
 ) -> std::result::Result<
     (
         models::SandboxesSandboxIdResumePostPathParams,
+        models::SandboxesSandboxIdResumePostQueryParams,
         models::ResumedSandbox,
     ),
     ValidationErrors,
 > {
     path_params.validate()?;
+    query_params.validate()?;
     let b = SandboxesSandboxIdResumePostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((path_params, body))
+    Ok((path_params, query_params, body))
 }
 /// SandboxesSandboxIdResumePost - POST /sandboxes/{sandboxID}/resume
 #[tracing::instrument(skip_all)]
@@ -4007,6 +4153,7 @@ async fn sandboxes_sandbox_id_resume_post<I, A, E, C>(
     cookies: CookieJar,
     headers: HeaderMap,
     Path(path_params): Path<models::SandboxesSandboxIdResumePostPathParams>,
+    QueryExtra(query_params): QueryExtra<models::SandboxesSandboxIdResumePostQueryParams>,
     State(api_impl): State<I>,
     Json(body): Json<models::ResumedSandbox>,
 ) -> Result<Response, StatusCode>
@@ -4035,12 +4182,12 @@ where
 
     #[allow(clippy::redundant_closure)]
     let validation = tokio::task::spawn_blocking(move || {
-        sandboxes_sandbox_id_resume_post_validation(path_params, body)
+        sandboxes_sandbox_id_resume_post_validation(path_params, query_params, body)
     })
     .await
     .unwrap();
 
-    let Ok((path_params, body)) = validation else {
+    let Ok((path_params, query_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -4049,13 +4196,61 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_sandbox_id_resume_post(&method, &host, &cookies, &claims, &path_params, &body)
+        .sandboxes_sandbox_id_resume_post(
+            &method,
+            &host,
+            &cookies,
+            &claims,
+            &path_params,
+            &query_params,
+            &body,
+        )
         .await;
 
     let mut response = Response::builder();
 
     let resp = match result {
                                             Ok(rsp) => match rsp {
+                                                apis::sandboxes::SandboxesSandboxIdResumePostResponse::Status202_TheOperationWasAccepted
+                                                    {
+                                                        body,
+                                                        x_agentenv_sandbox_id
+                                                    }
+                                                => {
+                                                    if let Some(x_agentenv_sandbox_id) = x_agentenv_sandbox_id {
+                                                    let x_agentenv_sandbox_id = match header::IntoHeaderValue(x_agentenv_sandbox_id).try_into() {
+                                                        Ok(val) => val,
+                                                        Err(e) => {
+                                                            return Response::builder()
+                                                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                                                    .body(Body::from(format!("An internal server error occurred handling x_agentenv_sandbox_id header - {e}"))).map_err(|e| { error!(error = ?e); StatusCode::INTERNAL_SERVER_ERROR });
+                                                        }
+                                                    };
+
+
+                                                    {
+                                                      let mut response_headers = response.headers_mut().unwrap();
+                                                      response_headers.insert(
+                                                          HeaderName::from_static("x-agentenv-sandbox-id"),
+                                                          x_agentenv_sandbox_id
+                                                      );
+                                                    }
+                                                    }
+                                                  let mut response = response.status(202);
+                                                  {
+                                                    let mut response_headers = response.headers_mut().unwrap();
+                                                    response_headers.insert(
+                                                        CONTENT_TYPE,
+                                                        HeaderValue::from_static("application/json"));
+                                                  }
+
+                                                  let body_content =  tokio::task::spawn_blocking(move ||
+                                                      serde_json::to_vec(&body).map_err(|e| {
+                                                        error!(error = ?e);
+                                                        StatusCode::INTERNAL_SERVER_ERROR
+                                                      })).await.unwrap()?;
+                                                  response.body(Body::from(body_content))
+                                                },
                                                 apis::sandboxes::SandboxesSandboxIdResumePostResponse::Status201_TheSandboxWasResumedSuccessfully
                                                     (body)
                                                 => {

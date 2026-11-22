@@ -12,6 +12,11 @@ use crate::{models, types::*};
 #[must_use]
 #[allow(clippy::large_enum_variant)]
 pub enum SandboxesColdPostResponse {
+    /// The operation was accepted
+    Status202_TheOperationWasAccepted {
+        body: models::SandboxOperation,
+        x_agentenv_sandbox_id: Option<String>,
+    },
     /// The sandbox was created successfully
     Status201_TheSandboxWasCreatedSuccessfully {
         body: models::Sandbox,
@@ -63,6 +68,11 @@ pub enum SandboxesMetricsGetResponse {
 #[must_use]
 #[allow(clippy::large_enum_variant)]
 pub enum SandboxesPostResponse {
+    /// The operation was accepted
+    Status202_TheOperationWasAccepted {
+        body: models::SandboxOperation,
+        x_agentenv_sandbox_id: Option<String>,
+    },
     /// The sandbox was created successfully
     Status201_TheSandboxWasCreatedSuccessfully {
         body: models::Sandbox,
@@ -86,6 +96,11 @@ pub enum SandboxesPostResponse {
 #[must_use]
 #[allow(clippy::large_enum_variant)]
 pub enum SandboxesSandboxIdConnectPostResponse {
+    /// The operation was accepted
+    Status202_TheOperationWasAccepted {
+        body: models::SandboxOperation,
+        x_agentenv_sandbox_id: Option<String>,
+    },
     /// The sandbox was already running
     Status200_TheSandboxWasAlreadyRunning(models::Sandbox),
     /// The sandbox was resumed successfully
@@ -272,6 +287,11 @@ pub enum SandboxesSandboxIdRefreshesPostResponse {
 #[must_use]
 #[allow(clippy::large_enum_variant)]
 pub enum SandboxesSandboxIdResumePostResponse {
+    /// The operation was accepted
+    Status202_TheOperationWasAccepted {
+        body: models::SandboxOperation,
+        x_agentenv_sandbox_id: Option<String>,
+    },
     /// The sandbox was resumed successfully
     Status201_TheSandboxWasResumedSuccessfully(models::Sandbox),
     /// Conflict
@@ -437,6 +457,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         host: &Host,
         cookies: &CookieJar,
         claims: &Self::Claims,
+        query_params: &models::SandboxesColdPostQueryParams,
         body: &models::NewColdSandbox,
     ) -> Result<SandboxesColdPostResponse, E>;
 
@@ -476,6 +497,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         host: &Host,
         cookies: &CookieJar,
         claims: &Self::Claims,
+        query_params: &models::SandboxesPostQueryParams,
         body: &models::NewSandbox,
     ) -> Result<SandboxesPostResponse, E>;
 
@@ -490,6 +512,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         cookies: &CookieJar,
         claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdConnectPostPathParams,
+        query_params: &models::SandboxesSandboxIdConnectPostQueryParams,
         body: &models::ConnectSandbox,
     ) -> Result<SandboxesSandboxIdConnectPostResponse, E>;
 
@@ -637,6 +660,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         cookies: &CookieJar,
         claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdResumePostPathParams,
+        query_params: &models::SandboxesSandboxIdResumePostQueryParams,
         body: &models::ResumedSandbox,
     ) -> Result<SandboxesSandboxIdResumePostResponse, E>;
 

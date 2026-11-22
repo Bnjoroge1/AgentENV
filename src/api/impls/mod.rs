@@ -66,6 +66,7 @@ pub struct ApiImpl {
     api_key: ApiKey,
     build_sessions: Arc<image_build::BuildSessions>,
     build_logs: crate::template::logs::BuildLogs,
+    operations: Arc<crate::operation::OperationRegistry>,
 }
 
 impl ApiImpl {
@@ -92,7 +93,14 @@ impl ApiImpl {
             api_key,
             build_sessions: Arc::new(image_build::BuildSessions::default()),
             build_logs: Default::default(),
+            operations: Arc::new(crate::operation::OperationRegistry::in_memory()),
         }
+    }
+
+    /// Keeps asynchronous operation records in `operations` instead of memory.
+    pub fn with_operations(mut self, operations: Arc<crate::operation::OperationRegistry>) -> Self {
+        self.operations = operations;
+        self
     }
 
     pub(crate) fn orchestrator(&self) -> Arc<Orchestrator> {

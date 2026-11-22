@@ -233,3 +233,55 @@ A tag resolves to its digest when a sandbox, volume, or template build uses it.
 Sandboxes, snapshots, and node caches record only the digest, so moving a tag
 later does not change existing workloads. Each tag resolution reads one more
 repository object than a digest reference.
+
+## Asynchronous Start and Resume (HTTP API)
+
+`POST /sandboxes`, `POST /sandboxes-cold`, `POST /sandboxes/{id}/resume` and
+`POST /sandboxes/{id}/connect` block until the sandbox is up. A cold start or
+the first restore of a snapshot on a node can take minutes, and a client that
+gives up on a blocking request learns nothing about the work. Add
+`?async=true` to ask for an asynchronous operation instead. The CLI and
+E2B-style clients do not send it and keep the blocking behavior.
+
+With `async=true` the node answers `202` with the sandbox ID as soon as it has
+accepted the work. The work runs on the node whatever becomes of the
+connection. Poll `GET /sandboxes/{id}`; the `operation` field reports:
+
+| Field | Meaning |
+|---|---|
+| `status` | `creating` or `resuming` while the work runs, then `running` or `failed`. |
+| `stage` and `stageAt` | The step the work is in and when it began. |
+| `bytesDone` and `bytesTotal` | Image layer bytes available locally while an image's layers are fetched. |
+| `error` and `errorCode` | Why the operation failed, and the HTTP status the blocking request would have answered. |
+
+Progress moves only when the work does, a new `stage` or more `bytesDone`,
+never on a timer, so an operation whose record stops changing has stopped.
+
+Stages, in the order a path reaches them (a path skips those it does not have):
+
+- Image (cold) create: `resolve_rootfs`, `fetch_manifest`, `fetch_image_config`,
+  `download_layers`, `convert_layers`, `resolve_attached_drives`,
+  `create_sandbox`, `attach_rootfs`, `prepare_drives`, `setup_network`,
+  `start_firecracker`, `configure_vm`, `boot`.
+- Snapshot or template create: `load_snapshot`, `resolve_attached_drives`,
+  `create_sandbox`, `attach_rootfs`, `prepare_drives`, `start_firecracker`,
+  `attach_memory`, `load_vm_state`, `resume_vcpus`.
+- Resume: `resume`, then the restore stages above.
+- Every path ends with `wait_guest_agent`, `init_guest`, `reseal` (restores
+  from a snapshot only) and `running`.
+
+Until the sandbox is registered, and after a failed create, `GET
+/sandboxes/{id}` is answered from the operation alone: `state` is `running`
+while it works and `paused` once it failed, and the shape fields are 0 when not
+yet known. A failed create leaves nothing behind except this record, which
+stays readable for an hour or until the sandbox is deleted.
+
+- `DELETE /sandboxes/{id}` on an operation that is still running cancels it and
+  cleans up. A cancelled create leaves nothing; a cancelled resume leaves the
+  sandbox paused.
+- Repeating a `requestID` returns the existing operation (`202`), or the
+  sandbox itself (`201`) once the create finished. A different request under the
+  same `requestID` is a `409`.
+- A node that restarts marks an operation it was running `failed`.
+- A connect that has nothing to resume (the sandbox is already running) answers
+  `200` as it always did.

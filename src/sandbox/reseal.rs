@@ -296,11 +296,15 @@ pub(crate) async fn init_then_reseal(
     init: impl std::future::Future<Output = Result<()>>,
     reseal: Option<(&ResealPlan, Duration)>,
 ) -> Result<HandshakeReport> {
+    crate::operation::stage("init_guest");
     let init_started = Instant::now();
     init.await.context("envd init")?;
     let init = init_started.elapsed();
     let reseal = match reseal {
-        Some((plan, deadline)) => Some(run(channel, plan, deadline).await?),
+        Some((plan, deadline)) => {
+            crate::operation::stage("reseal");
+            Some(run(channel, plan, deadline).await?)
+        }
         None => None,
     };
     Ok(HandshakeReport { init, reseal })

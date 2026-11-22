@@ -69,6 +69,7 @@ impl SandboxStageTimer {
         F: Future<Output = Result<T, E>>,
     {
         let _inflight = SandboxStageInFlight::new(self.operation, stage);
+        crate::operation::stage(stage);
         let start = Instant::now();
         let result = future.await;
         let status = result_status(result.is_ok());

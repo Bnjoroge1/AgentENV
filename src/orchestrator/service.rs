@@ -342,7 +342,9 @@ where
         T: Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
+        // The work runs on its own task so a caller that stops waiting cannot
+        // cancel it; it still reports into the caller's async operation.
+        crate::operation::spawn(async move {
             let result = future.await;
             if tx.send(result).is_err() {
                 debug!(
@@ -681,6 +683,43 @@ where
                 })
             }
         }
+    }
+
+    /// Claims `request_key` in the create journal for a caller that launches
+    /// later under [`Self::create_sandbox_with_id`].
+    ///
+    /// `fingerprint` stands for the request; replaying the key with another one
+    /// is a conflict. A claim that is already launching, ready or failed comes
+    /// back as such, so the caller can answer a retry without launching twice.
+    pub async fn reserve_create(
+        &self,
+        request_key: &str,
+        fingerprint: &str,
+    ) -> Result<CreateReservation> {
+        Ok(self
+            .persister
+            .reserve_create(request_key, fingerprint)
+            .await?)
+    }
+
+    /// Launches a sandbox under an id the caller already handed out.
+    ///
+    /// With `journal_key` the id must come from [`Self::reserve_create`] for
+    /// that key, and the launch is journaled like [`Self::create_sandbox_idempotent`].
+    pub async fn create_sandbox_with_id(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        request: CreateSandboxRequest,
+        journal_key: Option<String>,
+    ) -> Result<SandboxMetadata> {
+        let this = Arc::clone(self);
+        self.run_cancellation_safe("create", sandbox_id, async move {
+            match journal_key {
+                Some(key) => this.create_reserved_sandbox(sandbox_id, request, key).await,
+                None => this.create_sandbox_inner(sandbox_id, request, false).await,
+            }
+        })
+        .await
     }
 
     async fn create_sandbox_untracked(
@@ -3152,18 +3191,38 @@ where
                 .await;
             return Err(err);
         }
-        if let Err(source) = sandbox.start_nowait().await {
-            warn!(error = %format_args!("{source:#}"), "failed to start sandbox");
-            if let Err(stop_err) = sandbox.stop().await {
-                warn!(error = %format_args!("{stop_err:#}"), "failed to stop sandbox after start failure");
+        // A DELETE of an asynchronous operation cancels the launch here and at
+        // the readiness wait below; dropping the start future leaves the backend
+        // in the same partly started state a failed start does, which `stop`
+        // already cleans up.
+        let started = tokio::select! {
+            started = sandbox.start_nowait() => Some(started),
+            () = crate::operation::cancelled() => None,
+        };
+        match started {
+            Some(Ok(())) => {}
+            Some(Err(source)) => {
+                warn!(error = %format_args!("{source:#}"), "failed to start sandbox");
+                if let Err(stop_err) = sandbox.stop().await {
+                    warn!(error = %format_args!("{stop_err:#}"), "failed to stop sandbox after start failure");
+                }
+                self.rollback_failed_launch_metadata(&plan, transitional_state)
+                    .await;
+                return Err(OrchestratorError::SandboxOperationFailed {
+                    sandbox_id,
+                    operation: SandboxOperation::Start,
+                    source,
+                });
             }
-            self.rollback_failed_launch_metadata(&plan, transitional_state)
-                .await;
-            return Err(OrchestratorError::SandboxOperationFailed {
-                sandbox_id,
-                operation: SandboxOperation::Start,
-                source,
-            });
+            None => {
+                info!("launch cancelled while starting the sandbox");
+                if let Err(stop_err) = sandbox.stop().await {
+                    warn!(error = %format_args!("{stop_err:#}"), "failed to stop cancelled sandbox");
+                }
+                self.rollback_failed_launch_metadata(&plan, transitional_state)
+                    .await;
+                return Err(OrchestratorError::OperationCancelled { sandbox_id });
+            }
         }
         debug!("sandbox start requested");
 
@@ -3217,7 +3276,16 @@ where
         // Wait for the sandbox to be ready
         let wait_result = {
             let sandbox = handle.lock().await;
-            sandbox.wait_for_ready().await
+            tokio::select! {
+                result = sandbox.wait_for_ready() => Some(result),
+                () = crate::operation::cancelled() => None,
+            }
+        };
+        let Some(wait_result) = wait_result else {
+            info!("launch cancelled while waiting for the sandbox to become ready");
+            self.cleanup_failed_launch(&plan, handle, FailedLaunchStage::TransitionalPersisted)
+                .await;
+            return Err(OrchestratorError::OperationCancelled { sandbox_id });
         };
         if let Err(source) = wait_result {
             warn!(error = %format_args!("{source:#}"), "sandbox failed to become ready");
