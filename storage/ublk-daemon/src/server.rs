@@ -1949,11 +1949,18 @@ async fn refill_idle_pool(
         return Ok(());
     };
 
+    // The guard opens before the placeholder build so a stalled build shows up
+    // in the in-flight gauge while it runs, and a failure records the build's
+    // real duration instead of a ~0s sample from a guard opened at the error.
+    let placeholder_refill = pool.idle.begin_refill();
     let (placeholder_config, placeholder_image) = match pool.placeholder_for(virtual_size).await {
-        Ok(placeholder) => placeholder,
+        Ok(placeholder) => {
+            placeholder_refill.succeeded();
+            placeholder
+        }
         Err(err) => {
             // No device was attempted, but this refill still failed.
-            drop(pool.idle.begin_refill());
+            drop(placeholder_refill);
             return Err(err).context("build pool placeholder for prewarm");
         }
     };

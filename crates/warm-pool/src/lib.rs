@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 use metrics::{counter, gauge, histogram};
@@ -194,16 +194,24 @@ impl<T: Send> WarmPool<T> {
         for outcome in ["ok", "failed"] {
             counter!(REFILL_COUNTER, "pool" => name, "outcome" => outcome).increment(0);
         }
-        pool.publish_gauges(0);
+        pool.publish_gauges(&pool.pool.lock().unwrap());
         pool
     }
 
-    /// Set the ready, target and in-flight gauges. Callers that mutate the idle
-    /// queue pass its new length while still holding the queue lock so the
-    /// gauge cannot be overwritten with an older length.
-    fn publish_gauges(&self, ready: usize) {
-        gauge!(READY_GAUGE, "pool" => self.name).set(ready as f64);
-        gauge!(TARGET_GAUGE, "pool" => self.name).set(self.current_fill_target() as f64);
+    /// Set the ready, target and in-flight gauges. The caller passes the
+    /// queue's lock guard so the ready count is read and published while the
+    /// queue is still locked: a published gauge can never be overwritten by a
+    /// concurrent caller's older length.
+    fn publish_gauges(&self, pool: &MutexGuard<'_, VecDeque<IdleEntry<T>>>) {
+        gauge!(READY_GAUGE, "pool" => self.name).set(pool.len() as f64);
+        {
+            // Read the target and set its gauge under the same lock that
+            // `grow_fill_target_after_pressure` uses to write the target and
+            // its gauge, so publications of a stale target cannot interleave.
+            let target = self.fill_target.lock().unwrap();
+            gauge!(TARGET_GAUGE, "pool" => self.name)
+                .set((*target).min(self.config.high_watermark) as f64);
+        }
         gauge!(INFLIGHT_REFILLS_GAUGE, "pool" => self.name)
             .set(self.inflight_refills.load(Ordering::Acquire) as f64);
     }
@@ -343,7 +351,7 @@ impl<T: Send> WarmPool<T> {
         let mut pool = self.pool.lock().unwrap();
         let entry = pool.pop_front();
         let next_pool_len = pool.len();
-        self.publish_gauges(next_pool_len);
+        self.publish_gauges(&pool);
         drop(pool);
         self.record_acquisition_pressure(next_pool_len);
         self.finish_acquire(entry)
@@ -362,7 +370,7 @@ impl<T: Send> WarmPool<T> {
             .position(|entry| predicate(&entry.resource))
             .and_then(|idx| pool.remove(idx));
         let next_pool_len = pool.len();
-        self.publish_gauges(next_pool_len);
+        self.publish_gauges(&pool);
         drop(pool);
         self.record_acquisition_pressure(next_pool_len);
         self.finish_acquire(entry)
@@ -377,7 +385,7 @@ impl<T: Send> WarmPool<T> {
             let mut pool = self.pool.lock().unwrap();
             if !self.is_shutting_down() && pool.len() < self.config.high_watermark {
                 pool.push_back(IdleEntry::new(resource));
-                self.publish_gauges(pool.len());
+                self.publish_gauges(&pool);
                 return Ok(());
             }
         }
@@ -388,7 +396,7 @@ impl<T: Send> WarmPool<T> {
     pub fn try_drain_one(&self) -> Option<T> {
         let mut pool = self.pool.lock().unwrap();
         let entry = pool.pop_back();
-        self.publish_gauges(pool.len());
+        self.publish_gauges(&pool);
         entry.map(|entry| entry.resource)
     }
 
@@ -407,7 +415,7 @@ impl<T: Send> WarmPool<T> {
             {
                 let next_pool_len = pool.len() + 1;
                 pool.push_back(IdleEntry::new(resource));
-                self.publish_gauges(next_pool_len);
+                self.publish_gauges(&pool);
                 drop(pool);
                 if next_pool_len < self.config.low_watermark
                     || next_pool_len > self.config.high_watermark
@@ -431,7 +439,7 @@ impl<T: Send> WarmPool<T> {
 
         let mut pool = self.pool.lock().unwrap();
         let drained = pool.drain(..).map(|entry| entry.resource).collect();
-        self.publish_gauges(0);
+        self.publish_gauges(&pool);
         drained
     }
 
@@ -487,7 +495,7 @@ impl<T: Send> WarmPool<T> {
                 break;
             }
 
-            self.publish_gauges(self.pool.lock().unwrap().len());
+            self.publish_gauges(&self.pool.lock().unwrap());
             run_cycle();
 
             if self.is_shutting_down() {
@@ -794,6 +802,7 @@ mod tests {
             counters: HashMap<Series, u64>,
             gauges: HashMap<Series, f64>,
             histogram_samples: HashMap<Series, usize>,
+            histogram_values: HashMap<Series, Vec<f64>>,
         }
 
         pub(super) fn with_recorder<R>(f: impl FnOnce(&mut Recorded) -> R) -> R {
@@ -803,6 +812,7 @@ mod tests {
                 counters: HashMap::new(),
                 gauges: HashMap::new(),
                 histogram_samples: HashMap::new(),
+                histogram_values: HashMap::new(),
             };
             ::metrics::with_local_recorder(&recorder, || f(&mut recorded))
         }
@@ -832,7 +842,12 @@ mod tests {
                             self.gauges.insert(series, value.into_inner());
                         }
                         DebugValue::Histogram(values) => {
-                            *self.histogram_samples.entry(series).or_default() += values.len()
+                            *self.histogram_samples.entry(series.clone()).or_default() +=
+                                values.len();
+                            self.histogram_values
+                                .entry(series)
+                                .or_default()
+                                .extend(values.iter().map(|value| value.0))
                         }
                     }
                 }
@@ -857,6 +872,13 @@ mod tests {
                     .histogram_samples
                     .get(&series(name, labels))
                     .unwrap_or_else(|| panic!("histogram {name} {labels:?} was not recorded"))
+            }
+
+            pub(super) fn histogram_values(&self, name: &str, labels: &[(&str, &str)]) -> &[f64] {
+                self.histogram_values
+                    .get(&series(name, labels))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
             }
         }
     }
@@ -978,6 +1000,26 @@ mod tests {
             drop(second);
             assert_eq!(inflight_and_outcomes(), (0.0, 1, 1));
             assert_eq!(rec.histogram_samples(REFILL_DURATION_HISTOGRAM, POOL), 2);
+        });
+    }
+
+    #[test]
+    fn refill_guard_records_the_real_attempt_duration() {
+        recorded::with_recorder(|rec| {
+            let pool = test_pool(2, 4);
+
+            let guard = pool.begin_refill();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(guard);
+
+            rec.observe();
+            let [duration] = rec.histogram_values(REFILL_DURATION_HISTOGRAM, POOL) else {
+                panic!("expected exactly one duration sample");
+            };
+            assert!(
+                *duration >= 0.06,
+                "the failed refill should record the time it actually took, got {duration}s"
+            );
         });
     }
 }

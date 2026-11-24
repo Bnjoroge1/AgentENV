@@ -449,10 +449,16 @@ mod tests {
         let request = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the collector received a request");
+        // Header names are case-insensitive on the wire; the value must match
+        // exactly, or the escape test would accept a decoded variant.
         assert!(
-            request
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("x-collector-key: value%2Fsuffix")),
+            request.lines().any(|line| {
+                let Some((name, value)) = line.split_once(':') else {
+                    return false;
+                };
+                name.trim().eq_ignore_ascii_case("x-collector-key")
+                    && value.trim() == "value%2Fsuffix"
+            }),
             "collector request did not carry the literal header value: {request}"
         );
     }

@@ -278,6 +278,9 @@ impl MetricGuard {
             return;
         }
         self.recorded = true;
+        // Measure before closing the span so subscriber close work does not
+        // leak into the operation's recorded latency.
+        let elapsed = self.start.elapsed().as_secs_f64();
         // Take the span so it closes (and exports) here, when the measured
         // work ends, rather than whenever the guard itself is later dropped.
         if let Some(span) = self.span.take() {
@@ -286,7 +289,6 @@ impl MetricGuard {
                 span.record("otel.status_code", "ERROR");
             }
         }
-        let elapsed = self.start.elapsed().as_secs_f64();
         match self.label {
             MetricGuardLabel::Operation(operation) => {
                 metrics::histogram!(

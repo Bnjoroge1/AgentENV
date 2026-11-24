@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -734,10 +735,12 @@ func TestSandboxMetadataPatchWithoutRoutingHeadersUsesPathRoute(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	lookups := 0
+	// The lookup stub runs on the gateway's handler goroutine, so the count is
+	// an atomic rather than a plain int read back on the test goroutine.
+	var lookups atomic.Int32
 	server := newTestServer(t, stubSchedulerClient{
 		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
-			lookups++
+			lookups.Add(1)
 			if req.GetSandboxId() != sandboxID {
 				return nil, fmt.Errorf("lookup sandbox id = %q, want %q", req.GetSandboxId(), sandboxID)
 			}
@@ -776,8 +779,8 @@ func TestSandboxMetadataPatchWithoutRoutingHeadersUsesPathRoute(t *testing.T) {
 	if upstreamReq.body != body {
 		t.Fatalf("upstream body = %q, want %q", upstreamReq.body, body)
 	}
-	if lookups != 1 {
-		t.Fatalf("lookup calls = %d, want 1", lookups)
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("lookup calls = %d, want 1", got)
 	}
 }
 
