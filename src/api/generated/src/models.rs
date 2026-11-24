@@ -7372,6 +7372,16 @@ pub struct SandboxDetail {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<models::SandboxOperation>,
+
+    /// Resident set size (VmRSS) of the sandbox's Firecracker VMM process, in bytes, measured host-side from /proc. Present only while the sandbox is running and a live VMM process can be measured; absent for paused, stopped, or deleted sandboxes and for backends without a host process mapping.
+    #[serde(rename = "vmmRssBytes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vmm_rss_bytes: Option<i64>,
+
+    /// Guest memory configured for the VM, in bytes. Reported alongside vmmRssBytes so a consumer can reason about the VMM's own resident footprint: vmmRssBytes includes the guest-occupied pages backing this region, so it is a lower bound on the VMM's non-guest overhead once the guest is fully resident. Present only when vmmRssBytes is present.
+    #[serde(rename = "guestMemoryBytes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_memory_bytes: Option<i64>,
 }
 
 impl SandboxDetail {
@@ -7408,6 +7418,8 @@ impl SandboxDetail {
             lifecycle: None,
             volume_mounts: None,
             operation: None,
+            vmm_rss_bytes: None,
+            guest_memory_bytes: None,
         }
     }
 }
@@ -7472,6 +7484,16 @@ impl std::fmt::Display for SandboxDetail {
             // Skipping volumeMounts in query parameter serialization
 
             // Skipping operation in query parameter serialization
+            self.vmm_rss_bytes.as_ref().map(|vmm_rss_bytes| {
+                ["vmmRssBytes".to_string(), vmm_rss_bytes.to_string()].join(",")
+            }),
+            self.guest_memory_bytes.as_ref().map(|guest_memory_bytes| {
+                [
+                    "guestMemoryBytes".to_string(),
+                    guest_memory_bytes.to_string(),
+                ]
+                .join(",")
+            }),
         ];
 
         write!(
@@ -7512,6 +7534,8 @@ impl std::str::FromStr for SandboxDetail {
             pub lifecycle: Vec<models::SandboxLifecycle>,
             pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
             pub operation: Vec<models::SandboxOperation>,
+            pub vmm_rss_bytes: Vec<i64>,
+            pub guest_memory_bytes: Vec<i64>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -7619,6 +7643,14 @@ impl std::str::FromStr for SandboxDetail {
                         <models::SandboxOperation as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "vmmRssBytes" => intermediate_rep.vmm_rss_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "guestMemoryBytes" => intermediate_rep.guest_memory_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SandboxDetail".to_string(),
@@ -7696,6 +7728,8 @@ impl std::str::FromStr for SandboxDetail {
             lifecycle: intermediate_rep.lifecycle.into_iter().next(),
             volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
             operation: intermediate_rep.operation.into_iter().next(),
+            vmm_rss_bytes: intermediate_rep.vmm_rss_bytes.into_iter().next(),
+            guest_memory_bytes: intermediate_rep.guest_memory_bytes.into_iter().next(),
         })
     }
 }

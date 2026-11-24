@@ -25,6 +25,7 @@ use tracing::{debug, trace, warn};
 
 use super::mmds::MmdsMetadata;
 use super::socket::UnixSocketClient;
+use super::usage_meter::ProcSource;
 
 /// Maximum size (in bytes) of the MMDS data store. The Firecracker default is
 /// 51200 (50 KiB); we raise it to 1 MiB to accommodate raw image configs
@@ -118,6 +119,32 @@ impl FirecrackerInstance {
             .context("firecracker process is not running")?;
         let raw_pid = i32::try_from(raw_pid).context("firecracker pid does not fit in i32")?;
         Ok(Pid::from_raw(raw_pid))
+    }
+
+    /// Resident set size (`VmRSS`) of this instance's VMM process, read
+    /// host-side from `/proc`, or `None` when there is no live, positively
+    /// identified process to attribute.
+    ///
+    /// The pid comes from the spawned child handle, never a process-table
+    /// scan. Before its memory is reported, `/proc/<pid>/cmdline` must show
+    /// the child was launched with this instance's own `--api-sock` path:
+    /// that check pins the reading to this sandbox even if the kernel has
+    /// recycled the pid for an unrelated process.
+    pub(crate) fn vmm_rss_bytes(&self) -> Option<u64> {
+        let pid = self.pid().ok()?;
+        let cmdline = fs::read(format!("/proc/{}/cmdline", pid.as_raw())).ok()?;
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+        let socket = self.socket_path.as_os_str().as_encoded_bytes();
+        let ours = args
+            .windows(2)
+            .any(|pair| pair[0] == b"--api-sock" && pair[1] == socket);
+        if !ours {
+            return None;
+        }
+        let status = super::usage_meter::RealProcSource.read_status(pid).ok()?;
+        super::usage_meter::parse_proc_status_memory(&status)
+            .ok()
+            .map(|memory| memory.vm_rss_bytes)
     }
 
     pub async fn spawn_with_netns(
@@ -828,6 +855,77 @@ mod tests {
             );
         }
         assert!(parse_cpu_affinity("0").is_ok());
+    }
+
+    fn kernel_vmrss(pid: u32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read status");
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmRSS:")
+                    .and_then(|rest| rest.trim().trim_end_matches(" kB").parse::<u64>().ok())
+            })
+            .expect("VmRSS in status")
+            * 1024
+    }
+
+    /// The RSS is attributed only when the child's own command line carries
+    /// this instance's `--api-sock` path.
+    #[tokio::test]
+    async fn vmm_rss_reads_the_identified_process() -> Result<()> {
+        let temp = tempdir()?;
+        let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60")
+            .arg("--api-sock")
+            .arg(&instance.socket_path)
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().expect("child pid");
+        instance.attach_test_child(child);
+
+        // The child's RSS keeps growing while `sh` finishes forking `sleep`;
+        // attribution is what is asserted, so keep sampling until the two
+        // reads of the same pid agree instead of racing startup pages.
+        for _ in 0..20 {
+            let reported = instance
+                .vmm_rss_bytes()
+                .expect("an api-sock-identified child reports its RSS");
+            assert!(reported > 0);
+            if reported.abs_diff(kernel_vmrss(pid)) <= 64 * 1024 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "the instance's RSS read never converged with the kernel's on {}",
+            kernel_vmrss(pid)
+        );
+    }
+
+    /// A child that shares the pid's slot but not this instance's socket
+    /// (no --api-sock at all, or a different path) must never be reported:
+    /// that is what keeps two sandboxes' readings untangled under pid reuse.
+    #[tokio::test]
+    async fn vmm_rss_rejects_a_process_without_our_socket() -> Result<()> {
+        let temp = tempdir()?;
+        let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
+        let child = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+        instance.attach_test_child(child);
+        assert!(instance.vmm_rss_bytes().is_none());
+
+        let mut other = FirecrackerInstance::new(temp.path().to_path_buf());
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60")
+            .arg("--api-sock")
+            .arg(temp.path().join("a-different-instance.sock"))
+            .kill_on_drop(true)
+            .spawn()?;
+        other.attach_test_child(child);
+        assert!(other.vmm_rss_bytes().is_none());
+        Ok(())
     }
 
     #[tokio::test]

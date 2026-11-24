@@ -103,6 +103,24 @@ guest-untrusted by construction. Host fields come from the same sampler that
 feeds `/usage`; a node that disables `[usage_metering]` has no host fields to
 report, so it emits no metrics samples either.
 
+## Per-sandbox VMM memory on the detail route
+
+`GET /sandboxes/{sandboxID}` additionally reports two live gauges for a
+running sandbox: `vmmRssBytes`, the `VmRSS` of that sandbox's Firecracker VMM
+process measured from `/proc`, and `guestMemoryBytes`, the guest memory the
+VM was configured with. Both are absent for paused, stopped, or deleted
+sandboxes, so a consumer never mistakes a dead process's footprint for a live
+one.
+
+`vmmRssBytes` includes the resident pages backing guest RAM, so
+`vmmRssBytes - guestMemoryBytes` lower-bounds the VMM's own (non-guest)
+overhead once the guest has touched most of its memory. Attribution is
+deterministic — the node's pid for the sandbox's own VMM, verified against
+the `--api-sock` argument in `/proc/<pid>/cmdline` — never a process-table
+scan, so two sandboxes can never report each other's memory. For billing use
+`/usage`; these gauges exist so a detail read alone can attribute real VMM
+memory to a sandbox instead of assuming a constant.
+
 ## Lifecycle rules
 
 - The meter starts when the sandbox starts and takes its CPU baseline at that

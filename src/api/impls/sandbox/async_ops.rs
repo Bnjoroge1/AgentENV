@@ -172,6 +172,8 @@ pub(super) fn detail_for_operation(record: &OperationRecord) -> models::SandboxD
         lifecycle: None,
         volume_mounts: None,
         operation: Some(operation_model(record)),
+        vmm_rss_bytes: None,
+        guest_memory_bytes: None,
     }
 }
 

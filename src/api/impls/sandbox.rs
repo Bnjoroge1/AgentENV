@@ -891,6 +891,8 @@ impl From<SandboxMetadata> for models::SandboxDetail {
             }),
             volume_mounts: Some(volume_mounts_model(&m.volume_mounts)),
             operation: None,
+            vmm_rss_bytes: None,
+            guest_memory_bytes: None,
         }
     }
 }
@@ -2544,6 +2546,13 @@ impl Sandboxes<()> for ApiImpl {
         };
         let mut detail = self.sandbox_detail_model(metadata);
         detail.operation = operation.as_ref().map(async_ops::operation_model);
+        if detail.state == models::SandboxState::Running {
+            if let Some(vmm) = self.orchestrator.sandbox_vmm_memory(sandbox_id).await {
+                detail.vmm_rss_bytes = Some(i64::try_from(vmm.vmm_rss_bytes).unwrap_or(i64::MAX));
+                detail.guest_memory_bytes =
+                    Some(i64::try_from(vmm.guest_memory_bytes).unwrap_or(i64::MAX));
+            }
+        }
         Ok(SandboxesSandboxIdGetResponse::Status200_SuccessfullyReturnedTheSandbox(detail))
     }
 
@@ -5049,6 +5058,138 @@ mod async_operation_tests {
         // The count stays readable after the publication ends.
         api.snapshot_manager.finish_publication_tracking(&record.id);
         assert_eq!(api.snapshot_info(record).bytes_uploaded, Some(400));
+        Ok(())
+    }
+
+    fn kernel_vmrss(pid: u32) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read status");
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmRSS:")
+                    .and_then(|rest| rest.trim().trim_end_matches(" kB").parse::<u64>().ok())
+            })
+            .expect("VmRSS in status")
+            * 1024
+    }
+
+    /// A test child that is always reaped, on every return path: clippy's
+    /// zombie-process rule is right that an early `?` would otherwise leak
+    /// one.
+    struct ReapedChild(std::process::Child);
+
+    impl Drop for ReapedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_sleeper() -> ReapedChild {
+        ReapedChild(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg("sleep 30")
+                .spawn()
+                .expect("spawn sleeper"),
+        )
+    }
+
+    /// Two concurrently running sandboxes each report the RSS of their own
+    /// VMM process — never each other's — along with the configured guest
+    /// memory, and neither field survives pause or delete.
+    #[tokio::test]
+    async fn a_running_sandbox_reports_its_own_vmm_memory() -> Result<()> {
+        use crate::sandbox::{
+            register_usage_source, MeterStart, SandboxUsageMeter, UsageReadSource,
+        };
+
+        let (_root, api) = api_with(Arc::new(MockBehavior::new())).await?;
+        let first = accepted(create_async(&api, &template_body(None)).await);
+        let second = accepted(create_async(&api, &template_body(None)).await);
+        let first = until_finished(&api, &first.sandbox_id).await;
+        let second = until_finished(&api, &second.sandbox_id).await;
+        let id_a = SandboxId::parse_str(&first.sandbox_id)?;
+        let id_b = SandboxId::parse_str(&second.sandbox_id)?;
+
+        // Mock backends spawn no process; give each sandbox a live meter over
+        // a real /proc-readable child, the way the Firecracker backend does
+        // when it registers its VMM at start.
+        let child_a = spawn_sleeper();
+        let child_b = spawn_sleeper();
+        assert_ne!(child_a.0.id(), child_b.0.id());
+        let registrations = [
+            (id_a, &child_a, first.memory_mb),
+            (id_b, &child_b, second.memory_mb),
+        ]
+        .into_iter()
+        .map(|(id, child, memory_mb)| {
+            let pid = nix::unistd::Pid::from_raw(child.0.id() as i32);
+            let meter =
+                SandboxUsageMeter::spawn(id, pid, Duration::from_millis(100), MeterStart::Fresh)
+                    .expect("meter starts on the test process");
+            let source = Arc::new(UsageReadSource::new(id, 1, memory_mb));
+            source.set_meter(Some(meter.host_handle()));
+            register_usage_source(id, source)
+        })
+        .collect::<Vec<_>>();
+
+        // Each detail read takes a fresh /proc sample through the meter, so
+        // poll until the child's post-fork RSS settles and both readings
+        // agree with the kernel's view of each sandbox's own pid.
+        let jitter: u64 = 64 * 1024;
+        let (detail_a, detail_b) = 'poll: {
+            for _ in 0..40 {
+                let a = detail(&api, &first.sandbox_id)
+                    .await
+                    .expect("first sandbox runs");
+                let b = detail(&api, &second.sandbox_id)
+                    .await
+                    .expect("second sandbox runs");
+                let a_ok = a
+                    .vmm_rss_bytes
+                    .is_some_and(|rss| rss.abs_diff(kernel_vmrss(child_a.0.id()) as i64) <= jitter);
+                let b_ok = b
+                    .vmm_rss_bytes
+                    .is_some_and(|rss| rss.abs_diff(kernel_vmrss(child_b.0.id()) as i64) <= jitter);
+                if a_ok && b_ok {
+                    break 'poll (a, b);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("a sandbox's vmmRssBytes never matched its own pid's VmRSS");
+        };
+        assert!(
+            detail_a.vmm_rss_bytes.is_some_and(|rss| rss > 0),
+            "a running sandbox reports a nonzero VMM RSS"
+        );
+        assert_eq!(
+            detail_a.guest_memory_bytes,
+            Some(i64::from(first.memory_mb) * 1024 * 1024)
+        );
+        assert_eq!(
+            detail_b.guest_memory_bytes,
+            Some(i64::from(second.memory_mb) * 1024 * 1024)
+        );
+
+        // Paused: no live VMM, so both fields disappear from the detail.
+        api.orchestrator.pause_sandbox(id_a).await?;
+        let paused = detail(&api, &first.sandbox_id)
+            .await
+            .expect("a paused sandbox is still listed");
+        assert_eq!(paused.state, models::SandboxState::Paused);
+        assert!(paused.vmm_rss_bytes.is_none());
+        assert!(paused.guest_memory_bytes.is_none());
+
+        // Deleted: the sandbox itself is gone.
+        let deleted = delete(&api, &second.sandbox_id).await;
+        assert!(matches!(
+            deleted,
+            SandboxesSandboxIdDeleteResponse::Status204_TheSandboxWasKilledSuccessfully
+        ));
+        assert!(detail(&api, &second.sandbox_id).await.is_none());
+
+        drop(registrations);
         Ok(())
     }
 

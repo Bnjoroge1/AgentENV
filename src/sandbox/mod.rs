@@ -37,6 +37,7 @@ pub use backend::{
     SandboxBackend, SandboxBackendFactory, SandboxCaptureError, SandboxCaptureResult,
     SandboxExecutor, SandboxForkResult, SandboxForkSpec, SandboxMemoryPolicy, SandboxMemoryStatus,
     SandboxRuntimeInfo, SandboxUsage, SandboxUsageCpu, SandboxUsageMemory, SandboxUsageSampling,
+    SandboxVmmMemory,
 };
 pub use envd::EnvdApi;
 pub(crate) use firecracker::{record_startup_pack, usage_source};
