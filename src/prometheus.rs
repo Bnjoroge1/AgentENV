@@ -80,8 +80,8 @@ impl SandboxStageTimer {
     /// the request's span alive.
     pub fn detached_stage_span(&self, stage: &'static str) -> tracing::Span {
         let span = tracing::info_span!(
-            "sandbox_stage",
             parent: None,
+            "sandbox_stage",
             otel.name = stage,
             operation = self.operation,
             stage,
