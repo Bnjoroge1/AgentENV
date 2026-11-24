@@ -870,6 +870,19 @@ impl SandboxBackend for FirecrackerSandbox {
             self.memory_status(),
         ))
     }
+
+    /// Fallback for the detail route when no usage meter is attached
+    /// (metering disabled, or an attach that failed). The registered usage
+    /// source answers first whenever it has a live meter; this path exists
+    /// so a build with metering off still reports the real VMM footprint.
+    fn vmm_memory_stats(&self) -> Option<crate::sandbox::SandboxVmmMemory> {
+        self.fc_instance
+            .vmm_rss_bytes()
+            .map(|rss| crate::sandbox::SandboxVmmMemory {
+                vmm_rss_bytes: rss,
+                guest_memory_bytes: u64::from(self.mem_size_mib) * 1024 * 1024,
+            })
+    }
 }
 
 // ── SandboxExecutor impl ──────────────────────────────────────────────────────

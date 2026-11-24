@@ -21,7 +21,7 @@ use crate::sandbox::{
     FirecrackerSandboxFactory, FreshSandboxBuildSpec, PausedSandboxState, RuntimeArtifactSet,
     SandboxAccessTokenGenerator, SandboxBackend, SandboxBackendFactory, SandboxCaptureError,
     SandboxForkSpec, SandboxLaunchConfig, SandboxLogEntry, SandboxNetworkPolicy,
-    SandboxRuntimeInfo, SandboxUsage,
+    SandboxRuntimeInfo, SandboxUsage, SandboxVmmMemory,
 };
 use crate::snapshot::{SnapshotRuntimeVersions, SnapshotSource};
 use crate::types::{bytes_to_mib_ceil, ImageConfigs, SandboxId, SandboxResources};
@@ -1957,6 +1957,28 @@ where
             return Err(UsageReadFailure::NotRunning(state));
         }
         Err(UsageReadFailure::Unmetered)
+    }
+
+    /// Live VMM-process memory for the sandbox-detail route, or `None` when
+    /// the sandbox has no measurable host process (paused, stopped, or a
+    /// backend without one).
+    ///
+    /// Two deterministic mappings, preferred in order: the usage meter this
+    /// sandbox itself registered (fresh sample, pid pinned by `/proc` start
+    /// time) and, when no meter is attached, the backend's own VMM reading —
+    /// the Firecracker child pid, positively identified through the
+    /// `--api-sock` path in `/proc/<pid>/cmdline`. Nothing here scans the
+    /// process table, so two sandboxes can never attribute each other's
+    /// memory.
+    pub async fn sandbox_vmm_memory(&self, sandbox_id: SandboxId) -> Option<SandboxVmmMemory> {
+        if let Some(source) = usage_source(sandbox_id) {
+            if let Some(reading) = source.vmm_memory() {
+                return Some(reading);
+            }
+        }
+        let handle = self.sandboxes.read().await.get(&sandbox_id).cloned()?;
+        let sandbox = handle.lock().await;
+        sandbox.vmm_memory_stats()
     }
 
     async fn pause_sandbox_impl(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {

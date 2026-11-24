@@ -315,6 +315,21 @@ pub struct SandboxUsageSampling {
     /// may undercount the sandbox's real usage.
     pub degraded: bool,
 }
+/// Live VMM-process memory reading for `GET /sandboxes/{sandboxID}`.
+///
+/// Unlike [`SandboxUsage`], this is a point-in-time gauge, not a billing
+/// counter: it exists so a consumer holding a sandbox detail can see the
+/// Firecracker process's real resident footprint without a second request.
+/// `vmm_rss_bytes` includes the pages backing guest RAM, so
+/// `vmm_rss_bytes - guest_memory_bytes` lower-bounds the VMM's own
+/// (non-guest) overhead once the guest has touched most of its memory.
+#[derive(Clone, Copy, Debug)]
+pub struct SandboxVmmMemory {
+    /// `VmRSS` of the VMM process, in bytes.
+    pub vmm_rss_bytes: u64,
+    /// Guest memory configured for the VM, in bytes.
+    pub guest_memory_bytes: u64,
+}
 
 /// Opaque captured snapshot artifacts produced from a running sandbox.
 ///
@@ -562,6 +577,16 @@ pub trait SandboxBackend: Send + 'static {
     /// bracket a period exactly. Only host-observed counters may be returned
     /// here; metering never trusts the guest.
     fn usage_snapshot(&self) -> Option<SandboxUsage> {
+        None
+    }
+
+    /// Point-in-time VMM-process memory reading for the sandbox-detail
+    /// route. `None` when the sandbox has no measurable host process right
+    /// now (paused, stopped, or a backend without a host-process mapping).
+    ///
+    /// Implementations read `/proc` for the same process [`Self::host_pid`]
+    /// reports; metering and billing never consult this path.
+    fn vmm_memory_stats(&self) -> Option<SandboxVmmMemory> {
         None
     }
 }

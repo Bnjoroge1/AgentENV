@@ -144,6 +144,24 @@ impl UsageReadSource {
             memory.as_ref().map(MemoryStatusHandle::status),
         ))
     }
+
+    /// Live VMM memory reading for the sandbox-detail route, or `None` when
+    /// no live meter is attached (paused, unmetered, or a failed attach).
+    /// Takes a fresh sample through the meter's own mutex like `snapshot`.
+    pub(crate) fn vmm_memory(&self) -> Option<crate::sandbox::SandboxVmmMemory> {
+        let (meter, mem_size_mib) = {
+            let state = self.lock();
+            (state.meter.clone(), state.mem_size_mib)
+        };
+        let snapshot = meter?.snapshot();
+        Some(crate::sandbox::SandboxVmmMemory {
+            vmm_rss_bytes: snapshot
+                .memory
+                .resident_bytes
+                .saturating_sub(snapshot.memory.swap_bytes),
+            guest_memory_bytes: u64::from(mem_size_mib) * 1024 * 1024,
+        })
+    }
 }
 
 struct RegisteredSource {
@@ -892,5 +910,84 @@ mod tests {
             "counters must restart at zero, got {}us",
             snapshot.cpu.usage_usec
         );
+    }
+    fn kernel_vmrss(pid: Pid) -> u64 {
+        let status =
+            std::fs::read_to_string(format!("/proc/{}/status", pid.as_raw())).expect("read status");
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmRSS:")
+                    .and_then(|rest| rest.trim().trim_end_matches(" kB").parse::<u64>().ok())
+            })
+            .expect("VmRSS in status")
+            * 1024
+    }
+
+    /// Two concurrently registered sandboxes with different live processes
+    /// each report their own pid's RSS — attribution never crosses.
+    #[test]
+    fn vmm_memory_reports_each_sandbox_its_own_process() {
+        let mut child_a = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .expect("spawn first sleeper");
+        let mut child_b = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .expect("spawn second sleeper");
+        let id_a = SandboxId::new();
+        let id_b = SandboxId::new();
+        let meter_a = spawn_for(&child_a, MeterStart::Fresh);
+        let meter_b = spawn_for(&child_b, MeterStart::Fresh);
+        let source_a = UsageReadSource::new(id_a, 2, 512);
+        source_a.set_meter(Some(meter_a.host_handle()));
+        let source_b = UsageReadSource::new(id_b, 2, 2048);
+        source_b.set_meter(Some(meter_b.host_handle()));
+
+        // `sh` is still forking `sleep` at spawn, so its RSS moves once; each
+        // vmm_memory() call takes a fresh /proc sample, so keep sampling
+        // until each sandbox's reading agrees with the kernel's view of its
+        // own pid. Attribution, not a byte-exact clock.
+        let jitter = 64 * 1024;
+        let mut reading_a = None;
+        let mut reading_b = None;
+        for _ in 0..20 {
+            let a = source_a.vmm_memory().expect("sandbox A reports");
+            let b = source_b.vmm_memory().expect("sandbox B reports");
+            if a.vmm_rss_bytes.abs_diff(kernel_vmrss(pid_of(&child_a))) <= jitter {
+                reading_a = Some(a);
+            }
+            if b.vmm_rss_bytes.abs_diff(kernel_vmrss(pid_of(&child_b))) <= jitter {
+                reading_b = Some(b);
+            }
+            if reading_a.is_some() && reading_b.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let reading_a = reading_a.expect("sandbox A's reading matches its own pid's RSS");
+        let reading_b = reading_b.expect("sandbox B's reading matches its own pid's RSS");
+        let _ = child_a.kill();
+        let _ = child_a.wait();
+        let _ = child_b.kill();
+        let _ = child_b.wait();
+
+        assert_eq!(reading_a.guest_memory_bytes, 512 * 1024 * 1024);
+        assert_eq!(reading_b.guest_memory_bytes, 2048 * 1024 * 1024);
+        assert!(
+            reading_a.vmm_rss_bytes > 0 && reading_b.vmm_rss_bytes > 0,
+            "a running sandbox reports a nonzero VMM RSS"
+        );
+    }
+
+    /// A registered source with no live meter (paused, or a failed attach)
+    /// reports no reading rather than a stale one.
+    #[test]
+    fn vmm_memory_is_none_without_a_live_meter() {
+        let source = UsageReadSource::new(SandboxId::new(), 2, 512);
+        assert!(source.vmm_memory().is_none());
     }
 }

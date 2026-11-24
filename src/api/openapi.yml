@@ -1098,6 +1098,25 @@ components:
             $ref: "#/components/schemas/SandboxVolumeMount"
         operation:
           $ref: "#/components/schemas/SandboxOperation"
+        vmmRssBytes:
+          type: integer
+          format: int64
+          description: >-
+            Resident set size (VmRSS) of the sandbox's Firecracker VMM process,
+            in bytes, measured host-side from /proc. Present only while the
+            sandbox is running and a live VMM process can be measured; absent
+            for paused, stopped, or deleted sandboxes and for backends without
+            a host process mapping.
+        guestMemoryBytes:
+          type: integer
+          format: int64
+          description: >-
+            Guest memory configured for the VM, in bytes. Reported alongside
+            vmmRssBytes so a consumer can reason about the VMM's own resident
+            footprint: vmmRssBytes includes the guest-occupied pages backing
+            this region, so it is a lower bound on the VMM's non-guest
+            overhead once the guest is fully resident. Present only when
+            vmmRssBytes is present.
 
     ListedSandbox:
       required:
