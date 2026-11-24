@@ -37,6 +37,18 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// building attribute values nobody will read.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Escapes literal `%` as `%25` in a TOML-configured header value.
+///
+/// `opentelemetry_otlp`'s `WithHttpConfig::with_headers` percent-decodes
+/// every value it is given (it calls `url_decode` and falls back to the
+/// original string only when decoding fails), so a header written in TOML as
+/// `key%2Fsuffix` would otherwise reach the collector as `key/suffix`. This
+/// escapes any `%` first so a round trip through that decoder reproduces the
+/// value as written in `[observability.tracing]`.
+fn escape_header_value(value: &str) -> String {
+    value.replace('%', "%25")
+}
+
 /// What the exporter needs from `[observability.tracing]`.
 #[derive(Debug, Clone)]
 pub struct TracingSettings {
@@ -96,7 +108,13 @@ impl TraceExporter {
             builder = builder.with_endpoint(endpoint);
         }
         if !settings.headers.is_empty() {
-            builder = builder.with_headers(settings.headers.clone().into_iter().collect());
+            builder = builder.with_headers(
+                settings
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), escape_header_value(value)))
+                    .collect(),
+            );
         }
         let exporter = builder.build().context("build the OTLP span exporter")?;
         Ok(Self::with_provider(
@@ -366,5 +384,70 @@ mod tests {
             host_id: None,
         };
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn escape_header_value_escapes_literal_percent_signs() {
+        assert_eq!(escape_header_value("key/suffix"), "key/suffix");
+        assert_eq!(escape_header_value("key%2Fsuffix"), "key%252Fsuffix");
+        assert_eq!(escape_header_value("%"), "%25");
+        assert_eq!(escape_header_value("%25"), "%2525");
+    }
+
+    #[test]
+    fn a_percent_escaped_header_reaches_the_collector_literally() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        // A minimal collector: accept one connection, capture its header
+        // block, then answer with an empty success body.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind collector socket");
+        let addr = listener.local_addr().expect("collector socket address");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set collector read timeout");
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&received).into_owned());
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert("x-collector-key".to_owned(), "value%2Fsuffix".to_owned());
+        let settings = TracingSettings {
+            otlp_endpoint: Some(format!("http://{addr}/v1/traces")),
+            headers,
+            root_ratio: 1.0,
+            service_name: "agentenv-test".to_owned(),
+            host_id: None,
+        };
+        let exporter = TraceExporter::otlp(&settings).expect("build the OTLP exporter");
+        let subscriber = tracing_subscriber::registry().with(exporter.layer());
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = tracing::info_span!(target: "agentenv::test", "request").entered();
+        });
+        exporter.shutdown().expect("flush the exporter");
+
+        let request = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the collector received a request");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("x-collector-key: value%2Fsuffix")),
+            "collector request did not carry the literal header value: {request}"
+        );
     }
 }

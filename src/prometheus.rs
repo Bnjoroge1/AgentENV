@@ -227,7 +227,9 @@ impl MetricGuard {
             return;
         }
         self.recorded = true;
-        if let Some(span) = &self.span {
+        // Take the span so it closes (and exports) here, when the measured
+        // work ends, rather than whenever the guard itself is later dropped.
+        if let Some(span) = self.span.take() {
             span.record("status", self.status);
             if self.status == "error" {
                 span.record("otel.status_code", "ERROR");
