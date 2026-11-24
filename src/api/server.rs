@@ -1,6 +1,6 @@
 use axum::{
     body::{Body, Bytes},
-    extract::{FromRequest, MatchedPath, Request},
+    extract::{FromRequest, MatchedPath, RawPathParams, Request},
     http::{header, HeaderValue, Method},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -12,6 +12,7 @@ use super::{impls::auth, proxy, ApiImpl};
 use crate::prometheus;
 use agentenv_http_server::apis;
 use agentenv_observability::metrics_handler;
+use tracing::Instrument;
 
 pub fn new<I, A, E, C>(api_impl: I) -> Router
 where
@@ -38,6 +39,7 @@ where
     agentenv_http_server::server::new::<I, A, E, C>(api_impl.clone())
         .route_layer(middleware::from_fn(optional_connect_body))
         .route_layer(middleware::from_fn(sandbox_logs_cursor))
+        .route_layer(middleware::from_fn(trace_request))
         .merge(proxy::router(api_impl.clone()))
         .merge(super::impls::image_build::router(api_impl.clone()))
         .route("/metrics", get(metrics_handler))
@@ -50,6 +52,56 @@ where
             auth::require_auth::<I>,
         ))
         .layer(middleware::from_fn(prometheus::http_metrics_middleware))
+}
+
+/// Continues the trace a caller sent in `traceparent`/`tracestate`: runs the
+/// control-plane handler inside a request span whose parent is the caller's
+/// span. The generated handler span (`sandboxes_sandbox_id_timeout_post` and
+/// the like) becomes its child.
+///
+/// A route layer, so sandbox proxy traffic never joins a trace. Does nothing
+/// when tracing is disabled.
+async fn trace_request(
+    params: Result<RawPathParams, axum::extract::rejection::RawPathParamsRejection>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !agentenv_observability::otel::is_active() {
+        return next.run(request).await;
+    }
+
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("", |path| path.as_str())
+        .to_owned();
+    let span = tracing::info_span!(
+        target: "agentenv::api",
+        "http_request",
+        otel.name = %format_args!("{} {route}", request.method()),
+        otel.kind = "server",
+        otel.status_code = tracing::field::Empty,
+        http.request.method = %request.method(),
+        http.route = %route,
+        http.response.status_code = tracing::field::Empty,
+        sandbox_id = tracing::field::Empty,
+    );
+    if let Some((_, sandbox_id)) = params
+        .as_ref()
+        .ok()
+        .and_then(|params| params.iter().find(|(key, _)| *key == "sandbox_id"))
+    {
+        span.record("sandbox_id", sandbox_id);
+    }
+    agentenv_observability::otel::adopt_remote_parent(&span, request.headers());
+
+    let response = next.run(request).instrument(span.clone()).await;
+    let status = response.status();
+    span.record("http.response.status_code", status.as_u16());
+    if status.is_server_error() {
+        span.record("otel.status_code", "ERROR");
+    }
+    response
 }
 
 async fn sandbox_logs_cursor(request: Request, next: Next) -> Response {

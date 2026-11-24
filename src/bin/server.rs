@@ -67,11 +67,25 @@ struct ServerCli {
     chaos_policy: Option<std::path::PathBuf>,
 }
 
+/// The OTLP trace exporter when `[observability.tracing]` is enabled.
+fn trace_exporter(
+    config: &agentenv::cfg::AppConfig,
+) -> anyhow::Result<Option<agentenv_observability::otel::TraceExporter>> {
+    let tracing = &config.observability.tracing;
+    if !tracing.enabled {
+        return Ok(None);
+    }
+    // `/etc/machine-id` is the OpenTelemetry `host.id` on Linux.
+    let host_id = std::fs::read_to_string("/etc/machine-id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .or_else(|| config.node_identity.node_id.clone());
+    agentenv_observability::otel::TraceExporter::otlp(&tracing.settings(host_id)).map(Some)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    agentenv::logging::init();
-    agentenv_observability::init_prometheus_recorder()?;
-
     let cli = ServerCli::parse();
     let config_manager = if let Some(config_path) = cli.config.as_deref() {
         agentenv::cfg::ConfigManager::init_global_from_path(config_path)?
@@ -79,6 +93,11 @@ async fn main() -> anyhow::Result<()> {
         agentenv::cfg::ConfigManager::init_global()?
     };
     let config = config_manager.config();
+
+    // Held until the process exits so the final batch of spans is flushed.
+    let traces = trace_exporter(config)?;
+    agentenv::logging::init(traces.as_ref());
+    agentenv_observability::init_prometheus_recorder()?;
 
     if cli.setup_only {
         agentenv::setup::ensure_provisioning(config).await?;

@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::time::Instant;
+use tracing::Instrument;
 
 use axum::extract::Request;
 use axum::http::{Method, StatusCode};
@@ -70,8 +71,20 @@ impl SandboxStageTimer {
     {
         let _inflight = SandboxStageInFlight::new(self.operation, stage);
         crate::operation::stage(stage);
+        // A child span named after the stage, so a trace breaks the operation
+        // down the way the stage histogram does.
+        let span = tracing::info_span!(
+            "sandbox_stage",
+            otel.name = stage,
+            operation = self.operation,
+            stage,
+            otel.status_code = tracing::field::Empty,
+        );
         let start = Instant::now();
-        let result = future.await;
+        let result = future.instrument(span.clone()).await;
+        if result.is_err() {
+            span.record("otel.status_code", "ERROR");
+        }
         let status = result_status(result.is_ok());
         let elapsed = start.elapsed().as_secs_f64();
         metrics::histogram!(
@@ -119,6 +132,7 @@ pub struct MetricGuard {
     start: Instant,
     status: &'static str,
     recorded: bool,
+    span: Option<tracing::Span>,
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +156,7 @@ impl MetricGuard {
             start: Instant::now(),
             status: "canceled",
             recorded: false,
+            span: None,
         }
     }
 
@@ -162,6 +177,7 @@ impl MetricGuard {
             start: Instant::now(),
             status: "canceled",
             recorded: false,
+            span: None,
         }
     }
 
@@ -172,7 +188,33 @@ impl MetricGuard {
             start: Instant::now(),
             status: "canceled",
             recorded: false,
+            span: None,
         }
+    }
+
+    /// Also shows the guarded work as a span, named after the operation or
+    /// stage and open until the guard is finished or dropped, with the metric
+    /// status as its `status`. For work that matters in a trace: fetches,
+    /// ublk device operations. The guard is not entered, so work inside it
+    /// does not nest under the span.
+    #[must_use]
+    pub fn traced(mut self) -> Self {
+        let (name, artifact) = match self.label {
+            MetricGuardLabel::Operation(name) | MetricGuardLabel::Stage(name) => (name, None),
+            MetricGuardLabel::OperationArtifact {
+                operation,
+                artifact,
+            } => (operation, Some(artifact)),
+        };
+        self.span = Some(tracing::info_span!(
+            "metric_guard",
+            otel.name = name,
+            metric = self.metric,
+            artifact,
+            status = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        ));
+        self
     }
 
     pub fn finish<T, E>(&mut self, result: &Result<T, E>) {
@@ -185,6 +227,12 @@ impl MetricGuard {
             return;
         }
         self.recorded = true;
+        if let Some(span) = &self.span {
+            span.record("status", self.status);
+            if self.status == "error" {
+                span.record("otel.status_code", "ERROR");
+            }
+        }
         let elapsed = self.start.elapsed().as_secs_f64();
         match self.label {
             MetricGuardLabel::Operation(operation) => {

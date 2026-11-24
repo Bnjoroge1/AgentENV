@@ -16,7 +16,10 @@ pub use persistence::{
 };
 pub use proxy::{ProxyLookupResult, ProxyTarget};
 pub use service::Orchestrator;
-pub(crate) use service::{preloop_attrs_log_value, validate_user_metadata, without_preloop_attrs};
+pub(crate) use service::{
+    preloop_attrs_log_value, record_template_id, trace_preloop_attrs, validate_user_metadata,
+    without_preloop_attrs,
+};
 pub use store::{
     InMemoryMetadataStore, MetadataStore, NewTimeout, SandboxListFilter, SandboxMetadata,
     SandboxTimeoutAction,

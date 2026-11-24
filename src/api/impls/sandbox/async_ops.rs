@@ -195,23 +195,37 @@ impl ApiImpl {
         Fut: Future<Output = Outcome> + Send + 'static,
     {
         let api = self.clone();
-        let work = tokio::spawn(operation::scope(handle.clone(), work(self.clone())));
-        tokio::spawn(async move {
-            let outcome = match work.await {
-                Ok(outcome) => outcome,
-                Err(error) => Err(ApiImpl::error(
-                    500,
-                    format!("the operation task failed: {error}"),
-                )),
-            };
-            let outcome = outcome
-                .map(drop)
-                .map_err(|error| (u16::try_from(error.code).unwrap_or(500), error.message));
-            if let Err((_, message)) = &outcome {
-                warn!(sandbox_id = %handle.sandbox_id(), error = %message, "asynchronous operation failed");
+        // The work outlives the request, so it runs under its own span, a
+        // child of the request's: the stages nest in the request's trace
+        // while the request span itself ends when the 202 is answered.
+        let span = tracing::info_span!(
+            "async_operation",
+            sandbox_id = %handle.sandbox_id(),
+            operation = ?handle.record().kind,
+        );
+        let work = tokio::spawn(operation::scope(
+            handle.clone(),
+            work(self.clone()).instrument(span.clone()),
+        ));
+        tokio::spawn(
+            async move {
+                let outcome = match work.await {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(ApiImpl::error(
+                        500,
+                        format!("the operation task failed: {error}"),
+                    )),
+                };
+                let outcome = outcome
+                    .map(drop)
+                    .map_err(|error| (u16::try_from(error.code).unwrap_or(500), error.message));
+                if let Err((_, message)) = &outcome {
+                    warn!(sandbox_id = %handle.sandbox_id(), error = %message, "asynchronous operation failed");
+                }
+                api.operations.finish(&handle, outcome).await;
             }
-            api.operations.finish(&handle, outcome).await;
-        });
+            .instrument(span),
+        );
     }
 
     /// Accepts a create: claims the sandbox id, records the operation and

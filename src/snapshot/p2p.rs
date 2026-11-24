@@ -224,6 +224,7 @@ pub(crate) fn fixed_artifact_key(
     )
 }
 
+#[tracing::instrument(name = "artifact_fetch_p2p", skip_all, fields(key = %key))]
 pub(crate) async fn fetch_artifact(
     transport: &Arc<dyn P2pTransport>,
     key: &P2pArtifactKey,
@@ -240,6 +241,7 @@ pub(crate) async fn fetch_artifact(
     Ok(size)
 }
 
+#[tracing::instrument(name = "artifact_fetch_p2p", skip_all, fields(key = %key))]
 pub(crate) async fn fetch_artifact_bytes(
     transport: &Arc<dyn P2pTransport>,
     key: &P2pArtifactKey,

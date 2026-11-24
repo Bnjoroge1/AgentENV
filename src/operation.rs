@@ -40,6 +40,7 @@ use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tracing::Instrument;
 use tracing::{debug, warn};
 
 use crate::local_store::{LocalKvStore, LocalStoreDurability};
@@ -246,12 +247,14 @@ pub async fn scope<F: Future>(handle: OperationHandle, future: F) -> F::Output {
     CURRENT.scope(handle, future).await
 }
 
-/// `tokio::spawn` that keeps the caller's operation.
+/// `tokio::spawn` that keeps the caller's operation and tracing span, so the
+/// task's stages nest under the caller's in a trace.
 pub fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let future = future.in_current_span();
     match current() {
         Some(handle) => tokio::spawn(scope(handle, future)),
         None => tokio::spawn(future),
@@ -263,6 +266,39 @@ pub fn stage(name: &str) {
     if let Some(handle) = current() {
         handle.stage(name);
     }
+}
+
+/// A span named after stage `name`, for work that is part of a stage the
+/// operation record already reports (or none). Run the work inside it
+/// (`Instrument::instrument`, or `Span::in_scope` for synchronous work) so it
+/// shows as a child span in a trace.
+pub fn trace_stage(name: &'static str) -> tracing::Span {
+    tracing::info_span!(
+        "stage",
+        otel.name = name,
+        stage = name,
+        otel.status_code = tracing::field::Empty
+    )
+}
+
+/// Enters stage `name` and returns its span; see [`trace_stage`].
+pub fn stage_span(name: &'static str) -> tracing::Span {
+    stage(name);
+    trace_stage(name)
+}
+
+/// Runs `work` as stage `name`: [`stage`] plus a span named after it, marked
+/// as an error when `work` fails.
+pub async fn staged<T, E>(
+    name: &'static str,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let span = stage_span(name);
+    let result = work.instrument(span.clone()).await;
+    if result.is_err() {
+        span.record("otel.status_code", "ERROR");
+    }
+    result
 }
 
 /// See [`OperationHandle::add_bytes_total`].

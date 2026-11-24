@@ -8,16 +8,16 @@ use axum_extra::extract::CookieJar;
 use headers::Host;
 use http::Method;
 
-use tracing::{info, warn};
+use tracing::{info, warn, Instrument};
 use uuid::Uuid;
 
 use crate::cfg::ConfigManager;
 use crate::image::ResolvedBlockImage;
 use crate::orchestrator::{
-    preloop_attrs_log_value, validate_user_metadata, without_preloop_attrs, CreateSandboxRequest,
-    NewTimeout, OrchestratorError, ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource,
-    SandboxListFilter, SandboxMetadata, SandboxOperation, SandboxState, SandboxTimeoutAction,
-    UsageReadFailure,
+    preloop_attrs_log_value, record_template_id, trace_preloop_attrs, validate_user_metadata,
+    without_preloop_attrs, CreateSandboxRequest, NewTimeout, OrchestratorError, ResumeVolumeMounts,
+    SandboxForkChildSpec, SandboxLaunchSource, SandboxListFilter, SandboxMetadata,
+    SandboxOperation, SandboxState, SandboxTimeoutAction, UsageReadFailure,
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::sandbox::custom_extension::HookStatusError;
@@ -36,6 +36,8 @@ use agentenv_http_server::models;
 use agentenv_http_server::types::Nullable;
 
 mod async_ops;
+#[cfg(test)]
+mod otel_tests;
 
 use async_ops::{unless_cancelled, Accepted, CreateRoute};
 
@@ -48,6 +50,31 @@ use super::ApiImpl;
 
 fn sandbox_not_found(id: impl Into<String>) -> models::Error {
     ApiImpl::error(404, format!("sandbox {} not found", id.into()))
+}
+
+/// Labels the current API span with the template a create launches and the
+/// job-identity labels the caller attached. Span attributes only.
+fn trace_create_request(template_id: &str, metadata: Option<&HashMap<String, String>>) {
+    record_template_id(template_id);
+    if let Some(metadata) = metadata {
+        trace_preloop_attrs(
+            &tracing::Span::current(),
+            metadata
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+    }
+}
+
+/// Labels the current API span with the sandbox a request acts on.
+fn trace_sandbox_id(sandbox_id: impl std::fmt::Display) {
+    if agentenv_observability::otel::is_active() {
+        agentenv_observability::otel::set_attribute(
+            &tracing::Span::current(),
+            "sandbox_id",
+            sandbox_id.to_string(),
+        );
+    }
 }
 
 /// Find the [`HookStatusError`] in an orchestrator error chain, present when
@@ -1130,6 +1157,7 @@ impl ApiImpl {
         if let Err(error) = validate_create_metadata(body.metadata.as_ref()) {
             return Ok(SandboxesPostResponse::Status400_BadRequest(error));
         }
+        trace_create_request(&body.template_id, body.metadata.as_ref());
         let timer = SandboxStageTimer::new("create_warm");
         let snapshot = match timer
             .time(
@@ -1359,6 +1387,7 @@ impl ApiImpl {
                     )));
                 }
                 let sandbox_id = metadata.id.to_string();
+                trace_sandbox_id(&sandbox_id);
                 Ok(
                     SandboxesPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
                         body: self.sandbox_model(metadata),
@@ -1423,6 +1452,7 @@ impl ApiImpl {
         if let Err(error) = validate_create_metadata(body.metadata.as_ref()) {
             return Ok(SandboxesColdPostResponse::Status400_BadRequest(error));
         }
+        trace_create_request(&body.image, body.metadata.as_ref());
         let image_resolver = self.image_resolver();
         let timer = SandboxStageTimer::new("create_cold");
         let resolved_rootfs = match unless_cancelled!(
@@ -1588,6 +1618,7 @@ impl ApiImpl {
                     ));
                 }
                 let sandbox_id = metadata.id.to_string();
+                trace_sandbox_id(&sandbox_id);
                 Ok(
                     SandboxesColdPostResponse::Status201_TheSandboxWasCreatedSuccessfully {
                         body: self.sandbox_model(metadata),
@@ -1677,7 +1708,7 @@ impl ApiImpl {
                 }
             }
             snapshot_manager.finish_publication_tracking(&snapshot_id);
-        })
+        }.in_current_span())
     }
 }
 
@@ -2622,6 +2653,13 @@ impl Sandboxes<()> for ApiImpl {
             ));
         };
 
+        trace_sandbox_id(sandbox_id);
+        trace_preloop_attrs(
+            &tracing::Span::current(),
+            body.metadata
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
         let remove = body.remove.as_deref().unwrap_or_default();
         let attrs = preloop_attrs_log_value(
             body.metadata
@@ -2647,21 +2685,20 @@ impl Sandboxes<()> for ApiImpl {
             Err(OrchestratorError::SandboxNotFound(id)) => Ok(
                 SandboxesSandboxIdMetadataPatchResponse::Status404_NotFound(sandbox_not_found(id)),
             ),
-            Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => Ok(
-                SandboxesSandboxIdMetadataPatchResponse::Status409_Conflict(Self::error(
-                    409,
-                    err.to_string(),
-                )),
-            ),
+            Err(err @ OrchestratorError::SandboxOperationConflict { .. }) => {
+                Ok(SandboxesSandboxIdMetadataPatchResponse::Status409_Conflict(
+                    Self::error(409, err.to_string()),
+                ))
+            }
             Err(err @ OrchestratorError::InvalidMetadata { .. }) => Ok(
                 SandboxesSandboxIdMetadataPatchResponse::Status400_BadRequest(Self::error(
                     400,
                     err.to_string(),
                 )),
             ),
-            Err(err) => Ok(
-                SandboxesSandboxIdMetadataPatchResponse::Status500_ServerError(err.into()),
-            ),
+            Err(err) => {
+                Ok(SandboxesSandboxIdMetadataPatchResponse::Status500_ServerError(err.into()))
+            }
         }
     }
 

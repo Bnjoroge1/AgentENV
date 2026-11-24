@@ -1,3 +1,5 @@
+pub mod otel;
+
 use std::future::Future;
 use std::sync::OnceLock;
 use std::time::Duration;

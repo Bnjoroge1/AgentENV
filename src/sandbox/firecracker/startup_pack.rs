@@ -505,21 +505,24 @@ async fn local_startup_prefetch_inner(
     if leader {
         let worker = Arc::clone(&shared);
         let completion = LocalPrefetchCompletion(Arc::clone(&worker));
-        tokio::spawn(async move {
-            let _completion = completion;
-            let result = execute_device_prefetch(
-                prepared,
-                device.device_path().to_path_buf(),
-                Arc::clone(&worker),
-                Some(device.clone()),
-                deadline,
-            )
-            .await;
-            let released = device.release().await;
-            if let Err(error) = result.and(released) {
-                warn!(%error, "local startup manifest prefetch failed");
+        tokio::spawn(
+            async move {
+                let _completion = completion;
+                let result = execute_device_prefetch(
+                    prepared,
+                    device.device_path().to_path_buf(),
+                    Arc::clone(&worker),
+                    Some(device.clone()),
+                    deadline,
+                )
+                .await;
+                let released = device.release().await;
+                if let Err(error) = result.and(released) {
+                    warn!(%error, "local startup manifest prefetch failed");
+                }
             }
-        });
+            .in_current_span(),
+        );
     } else {
         device.release().await?;
     }

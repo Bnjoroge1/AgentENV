@@ -508,6 +508,22 @@ enabled = false
 # Scheduler report interval in seconds.
 interval_secs = 5
 
+[observability.tracing]
+# Export sandbox lifecycle spans over OTLP/HTTP protobuf. Off installs no
+# tracing layer at all.
+enabled = false
+# Full traces URL; OTEL_EXPORTER_OTLP_TRACES_ENDPOINT overrides it. The
+# preloop host agent's loopback relay adds auth and forwards.
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+# Share of root traces recorded when a request has no sampled traceparent.
+# Requests with a sampled parent are always exported, unsampled never.
+root_ratio = 0.0
+# Resource service.name on exported spans.
+service_name = "agentenv"
+# Extra export request headers, for example:
+# [observability.tracing.headers]
+# "X-Axiom-Dataset" = "preloop"
+
 [node_identity]
 # Stable node identifier returned by node APIs and scheduler heartbeats.
 node_id = "node-a"

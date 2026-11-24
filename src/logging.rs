@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
+use agentenv_observability::otel::TraceExporter;
 use tracing::{
     field::{Field, Visit},
     span::{Attributes, Id},
@@ -104,9 +105,11 @@ impl SpanEvents {
 /// - Span lifecycle events come from `AENV_LOG_SPAN_EVENTS`: `off` (default), `new`, `enter`,
 ///   `exit`, `close`, `active`, or `full`.
 ///
+/// With `traces` the OTLP span layer joins the subscriber; without it no tracing layer exists.
+///
 /// Repeated calls are no-ops. If another global subscriber has already been installed,
 /// the initialization error is ignored.
-pub fn init() {
+pub fn init(traces: Option<&TraceExporter>) {
     INIT_LOGGING.call_once(|| {
         let filter =
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
@@ -125,10 +128,13 @@ pub fn init() {
             metadata.target().starts_with("agentenv::")
                 && *metadata.level() <= tracing::Level::DEBUG
         });
-        let _ = tracing_subscriber::registry()
+        let registry = tracing_subscriber::registry()
             .with(fmt_layer.with_filter(filter))
-            .with(BuildLogLayer.with_filter(build_filter))
-            .try_init();
+            .with(BuildLogLayer.with_filter(build_filter));
+        let _ = match traces {
+            Some(exporter) => registry.with(exporter.layer()).try_init(),
+            None => registry.try_init(),
+        };
     });
 }
 

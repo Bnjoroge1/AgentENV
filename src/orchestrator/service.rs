@@ -820,6 +820,7 @@ where
         let result = match source {
             SandboxLaunchSource::Snapshot(snapshot) => {
                 let record = snapshot.record();
+                record_template_id(&record.id);
                 let committed = snapshot.committed();
                 let configured_mode = ConfigManager::global_config().virtualization_mode;
                 if committed.virtualization_mode != configured_mode {
@@ -907,6 +908,7 @@ where
                         "a fresh image launch cannot mark extra drives as captured".to_string(),
                     ));
                 }
+                record_template_id(&image_ref);
                 let context = *context;
                 extra_drives.extend(launch_extra_drives);
                 let resources = resources.unwrap_or_else(default_fresh_sandbox_resources);
@@ -1087,7 +1089,7 @@ where
                 err => OrchestratorError::from(err),
             })?
             .previous;
-        record_preloop_attrs(source_metadata.user_metadata.as_ref());
+        record_lifecycle_attrs(&source_metadata);
 
         let backend_specs = child_specs
             .iter()
@@ -1791,7 +1793,7 @@ where
     async fn remove_deleted_sandbox(&self, sandbox_id: SandboxId) -> Result<()> {
         let metadata = self.store.remove(&sandbox_id).await?;
         if let Some(metadata) = metadata {
-            record_preloop_attrs(metadata.user_metadata.as_ref());
+            record_lifecycle_attrs(&metadata);
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Delete,
                 metadata.id,
@@ -2105,7 +2107,7 @@ where
             metadata.paused_state = Some(paused_state.clone());
             metadata
         };
-        record_preloop_attrs(persisted_metadata.user_metadata.as_ref());
+        record_lifecycle_attrs(&persisted_metadata);
         if let Err(err) = self
             .persister
             .persist_paused(
@@ -2233,7 +2235,7 @@ where
             .get(&sandbox_id)
             .await?
             .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
-        record_preloop_attrs(metadata.user_metadata.as_ref());
+        record_lifecycle_attrs(&metadata);
 
         // If another resume is in progress, wait for it to complete and
         // re-evaluate the resulting stable state.
@@ -2624,7 +2626,7 @@ where
                 return Err(OrchestratorError::SandboxNotFound(sandbox_id));
             }
         };
-        record_preloop_attrs(metadata.user_metadata.as_ref());
+        record_lifecycle_attrs(&metadata);
 
         info!("snapshot captured");
         Ok(SnapshotCaptureResult {
@@ -4188,8 +4190,9 @@ pub(crate) fn preloop_attrs_log_value<'a>(
 }
 
 /// Records the job-identity labels of `metadata` on the current lifecycle
-/// span, so the log lines the operation emits carry them. Spans without a
-/// `preloop_attrs` field ignore the record.
+/// span, so the log lines the operation emits carry them, and as one
+/// `preloop.attr.*` attribute each on the exported span. Spans without a
+/// `preloop_attrs` field ignore the log record.
 fn record_preloop_attrs(metadata: Option<&HashMap<String, String>>) {
     let attrs = metadata.and_then(|metadata| {
         preloop_attrs_log_value(
@@ -4201,6 +4204,46 @@ fn record_preloop_attrs(metadata: Option<&HashMap<String, String>>) {
     if let Some(attrs) = attrs {
         tracing::Span::current().record("preloop_attrs", attrs.as_str());
     }
+    if let Some(metadata) = metadata {
+        trace_preloop_attrs(
+            &tracing::Span::current(),
+            metadata
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+    }
+}
+
+/// Sets each `preloop.attr.*` label in `labels` as an attribute on `span`.
+/// These are span attributes only, never metric labels.
+pub(crate) fn trace_preloop_attrs<'a>(
+    span: &tracing::Span,
+    labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    if !agentenv_observability::otel::is_active() {
+        return;
+    }
+    for (key, value) in labels.into_iter().filter(|(key, _)| is_preloop_attr(key)) {
+        agentenv_observability::otel::set_attribute(span, key.to_owned(), value.to_owned());
+    }
+}
+
+/// Records the sandbox's template on the current lifecycle span.
+pub(crate) fn record_template_id(template_id: impl std::fmt::Display) {
+    if agentenv_observability::otel::is_active() {
+        agentenv_observability::otel::set_attribute(
+            &tracing::Span::current(),
+            "template_id",
+            template_id.to_string(),
+        );
+    }
+}
+
+/// Records the template and job-identity labels of `metadata` on the current
+/// lifecycle span.
+fn record_lifecycle_attrs(metadata: &SandboxMetadata) {
+    record_template_id(&metadata.snapshot_id);
+    record_preloop_attrs(metadata.user_metadata.as_ref());
 }
 
 /// Maps a store rejection of a metadata merge. A sandbox that left the

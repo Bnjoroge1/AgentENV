@@ -407,7 +407,8 @@ impl ImageResolver {
             // The manifest fetch is the only "wrong registry, try the next one"
             // stage. Once a manifest is fetched, any later failure is fatal and
             // aborts the whole resolve.
-            let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "manifest_fetch");
+            let mut metric =
+                MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "manifest_fetch").traced();
             crate::operation::stage("fetch_manifest");
             let fetched =
                 oci_image::fetch_oci_manifest(&self.regctl_binary, &candidate, &arch, config_path)
@@ -590,7 +591,7 @@ impl ImageResolver {
 
         let mut conversion = source.begin_conversion().await?;
 
-        let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch");
+        let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "config_fetch").traced();
         crate::operation::stage("fetch_image_config");
         let image_config_metadata = oci_image::fetch_oci_image_config_metadata(
             &self.regctl_binary,
@@ -603,7 +604,7 @@ impl ImageResolver {
         metric.finish(&image_config_metadata);
         let image_config_metadata = image_config_metadata?;
 
-        let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "layer_convert");
+        let mut metric = MetricGuard::stage(IMAGE_RESOLVE_STAGE_DURATION, "layer_convert").traced();
         let resolved = oci_image::convert_fetched_oci_image_to_overlaybd(
             &overlaybd_image_ref,
             fetched,

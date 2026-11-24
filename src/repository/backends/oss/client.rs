@@ -551,7 +551,7 @@ impl OssClient {
 
     /// Read a small object entirely into memory.
     pub(crate) async fn get_bytes(&self, key: &str) -> Result<Bytes> {
-        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_bytes");
+        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_bytes").traced();
         let result = self
             .run_read(key, classify_key(key), |operator, target| async move {
                 operator
@@ -595,7 +595,7 @@ impl OssClient {
 
     /// Download an object directly to a local file (atomic: temp + rename).
     pub(crate) async fn get_to_file(&self, key: &str, dest: &Path) -> Result<u64> {
-        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_to_file");
+        let mut metric = MetricGuard::operation(OSS_OPERATION_DURATION, "get_to_file").traced();
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -750,7 +750,8 @@ impl OssClient {
         let size = data.len() as u64;
         let oss_key = self.full_key(key);
         let mut metric =
-            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_bytes", artifact.as_str());
+            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_bytes", artifact.as_str())
+                .traced();
         let result = self
             .run_with_operator(|operator| {
                 let data = data.clone();
@@ -929,7 +930,8 @@ impl OssClient {
         let oss_key = self.full_key(key);
         let path = path.to_path_buf();
         let mut metric =
-            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_file", artifact.as_str());
+            MetricGuard::operation_artifact(OSS_OPERATION_DURATION, "put_file", artifact.as_str())
+                .traced();
         let start = Instant::now();
         let result: Result<u64> = async {
             let size = tokio::fs::metadata(&path)

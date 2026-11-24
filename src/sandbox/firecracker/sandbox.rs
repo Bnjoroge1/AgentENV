@@ -1650,14 +1650,15 @@ impl FirecrackerSandbox {
         let Some(envd_instance) = self.envd_instance.as_ref() else {
             return Err(anyhow::anyhow!("envd instance not initialized"));
         };
-        crate::operation::stage("wait_guest_agent");
         let envd_ready_started = Instant::now();
-        envd_instance
-            .wait_for_ready(
+        crate::operation::staged(
+            "wait_guest_agent",
+            envd_instance.wait_for_ready(
                 self.runtime_policy.envd_timeout,
                 self.runtime_policy.envd_poll_interval,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let envd_ready = envd_ready_started.elapsed();
         if let Some(tools) = &self.resources.tools_ublk_device {
             let _ = UblkDeviceManager::global()
@@ -1850,6 +1851,7 @@ impl FirecrackerSandbox {
         }
     }
 
+    #[tracing::instrument(skip_all)]
     async fn snapshot_to_dir(
         &self,
         snapshot_dir: &Path,
@@ -2020,6 +2022,7 @@ impl FirecrackerSandbox {
         Ok((snapshot, manifest))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn snapshot_memory_to_overlaybd(
         &self,
         vm_state_path: &Path,
@@ -2423,12 +2426,14 @@ impl FirecrackerSandbox {
             .rootfs_image_config
             .as_ref()
             .context("fresh sandbox rootfs image config is missing")?;
-        crate::operation::stage("attach_rootfs");
-        self.attach_user_rootfs(
-            rootfs_image_config,
-            config.common.rootfs_virtual_size,
-            None,
-            config.common.rootfs_allow_shrink,
+        crate::operation::staged(
+            "attach_rootfs",
+            self.attach_user_rootfs(
+                rootfs_image_config,
+                config.common.rootfs_virtual_size,
+                None,
+                config.common.rootfs_allow_shrink,
+            ),
         )
         .await?;
 
@@ -2451,17 +2456,19 @@ impl FirecrackerSandbox {
                 let overlaybd_global = global_config.ublk.overlaybd.global_config_path.clone();
                 let runtime_upper_mode = global_config.ublk.overlaybd.runtime_upper_mode;
                 let allow_shrink = global_config.ublk.overlaybd.allow_shrink;
-                crate::operation::stage("prepare_drives");
-                prepare_extra_drives(
-                    &config.common.extra_drives,
-                    &self.id.to_string(),
-                    &overlaybd_global,
-                    self.work_dir.path(),
-                    runtime_upper_mode,
-                    |_| ExtraDrivePrepareMode::Fresh { allow_shrink },
-                )
-                .await
-                .context("prepare extra drives")?
+                crate::operation::staged("prepare_drives", async {
+                    prepare_extra_drives(
+                        &config.common.extra_drives,
+                        &self.id.to_string(),
+                        &overlaybd_global,
+                        self.work_dir.path(),
+                        runtime_upper_mode,
+                        |_| ExtraDrivePrepareMode::Fresh { allow_shrink },
+                    )
+                    .await
+                    .context("prepare extra drives")
+                })
+                .await?
                 .into_parts()
             };
         self.resources.extra_drive_runtimes = extra_drive_runtimes;
@@ -2472,7 +2479,7 @@ impl FirecrackerSandbox {
         }
 
         // ── Allocate network slot and create network infrastructure ──
-        crate::operation::stage("setup_network");
+        let network_stage = crate::operation::stage_span("setup_network").entered();
         let slot = self.allocate_network_slot()?;
         slot.set_egress_policy(config.common.network_policy.as_ref())
             .context("Failed to configure sandbox egress policy")?;
@@ -2483,6 +2490,7 @@ impl FirecrackerSandbox {
         // valid DNS server IP in the 8th field. See that method for format details.
         append_boot_arg(&mut boot_args, &slot.build_ip_boot_arg());
         append_boot_arg(&mut boot_args, GUEST_ARP_NOTIFY_BOOT_ARG);
+        drop(network_stage);
 
         // ── Custom extension hook: start-fresh (may contribute extra boot args) ──
         if let Some(client) = CustomExtensionClient::global() {
@@ -2503,22 +2511,26 @@ impl FirecrackerSandbox {
         boot_args =
             add_damon_monitor_region(boot_args, config.mem_size_mib, std::env::consts::ARCH);
 
-        crate::operation::stage("start_firecracker");
-        self.spawn_firecracker(&config.common, &netns).await?;
-        self.init_envd_instance(interaction_ip, &config.common);
+        crate::operation::staged("start_firecracker", async {
+            self.spawn_firecracker(&config.common, &netns).await?;
+            self.init_envd_instance(interaction_ip, &config.common);
 
-        // ── Configure microVM: tools drive as rootfs + user image + extras ──
-        self.fc_instance
-            .wait_for_ready(
-                self.runtime_policy.socket_timeout,
-                self.runtime_policy.socket_poll_interval,
-            )
-            .await?;
-        crate::operation::stage("configure_vm");
-        self.configure_microvm(&config, boot_args.as_deref(), &extra_drive_attachments)
-            .await?;
-        crate::operation::stage("boot");
-        self.fc_instance.start().await?;
+            // ── Configure microVM: tools drive as rootfs + user image + extras ──
+            self.fc_instance
+                .wait_for_ready(
+                    self.runtime_policy.socket_timeout,
+                    self.runtime_policy.socket_poll_interval,
+                )
+                .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?;
+        crate::operation::staged(
+            "configure_vm",
+            self.configure_microvm(&config, boot_args.as_deref(), &extra_drive_attachments),
+        )
+        .await?;
+        crate::operation::staged("boot", self.fc_instance.start()).await?;
         if let Err(error) = self.activate_managed_drives().await {
             // The VM is already running. Stop it before the caller releases
             // the reservations so the backing device is never detached from
@@ -2579,26 +2591,32 @@ impl FirecrackerSandbox {
 
         // ── User image: restore overlaybd via ublk ──
         if config.common.ublk_config.is_some() {
-            crate::operation::stage("attach_rootfs");
-            self.attach_user_rootfs(
-                rootfs_image_config,
-                Some(rootfs_virtual_size),
-                Some(rootfs_virtual_size),
-                false,
+            crate::operation::staged(
+                "attach_rootfs",
+                self.attach_user_rootfs(
+                    rootfs_image_config,
+                    Some(rootfs_virtual_size),
+                    Some(rootfs_virtual_size),
+                    false,
+                ),
             )
             .await?;
         }
 
         // ── Extra drives and reserved volume slots ──
-        crate::operation::stage("prepare_drives");
-        let new_volume_binds = self.prepare_resume_drives(&config.common).await?;
+        let new_volume_binds =
+            crate::operation::staged("prepare_drives", self.prepare_resume_drives(&config.common))
+                .await?;
 
         // ── Network + Firecracker spawn (a warm Firecracker already has both) ──
         let needs_socket_wait = self.resources.network_slot.is_none();
         if needs_socket_wait {
-            crate::operation::stage("start_firecracker");
-            let netns = self.allocate_network_slot()?.namespace_path();
-            self.spawn_firecracker(&config.common, &netns).await?;
+            crate::operation::staged("start_firecracker", async {
+                let netns = self.allocate_network_slot()?.namespace_path();
+                self.spawn_firecracker(&config.common, &netns).await?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
         }
         let slot = self
             .resources
@@ -2630,12 +2648,14 @@ impl FirecrackerSandbox {
         self.init_envd_instance(interaction_ip, &config.common);
 
         // ── Memory device ──
-        crate::operation::stage("attach_memory");
-        let mem_device_path = if config.pack_recording {
-            self.create_pack_recording_mem_device(&config).await?
-        } else {
-            self.acquire_shared_mem_device(&config).await?
-        };
+        let mem_device_path = crate::operation::staged("attach_memory", async {
+            if config.pack_recording {
+                self.create_pack_recording_mem_device(&config).await
+            } else {
+                self.acquire_shared_mem_device(&config).await
+            }
+        })
+        .await?;
 
         // ── Load snapshot and resume ──
         if needs_socket_wait {
@@ -2651,16 +2671,17 @@ impl FirecrackerSandbox {
 
         // Override the network interface to use the new tap0 in our namespace
         let network_overrides = [("eth0", "tap0")];
-        crate::operation::stage("load_vm_state");
-        self.fc_instance
-            .load_snapshot_file(
+        crate::operation::staged(
+            "load_vm_state",
+            self.fc_instance.load_snapshot_file(
                 &vm_state_src,
                 &mem_device_path,
                 &network_overrides,
                 false,
                 config.common.track_dirty_pages,
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         self.attach_new_volume_drives(&new_volume_binds).await?;
         let mmds_metadata = self.mmds_metadata(&config.common);
@@ -2678,8 +2699,7 @@ impl FirecrackerSandbox {
             .await
             .context("reconcile disk rate limiter on snapshot resume")?;
 
-        crate::operation::stage("resume_vcpus");
-        self.fc_instance.resume().await?;
+        crate::operation::staged("resume_vcpus", self.fc_instance.resume()).await?;
         // Reservations survive pause; this is an idempotent reserved->attached
         // transition so the drive backend can report the drive as in use.
         self.activate_managed_drives().await?;
@@ -3729,9 +3749,11 @@ impl LaunchMode {
 async fn copy_cow(src: &Path, dst: &Path) -> Result<()> {
     let src = src.to_path_buf();
     let dst = dst.to_path_buf();
+    let span = tracing::Span::current();
     // File copying can be multi-GB on snapshot paths, so keep the whole
     // reflink-or-copy fallback on a blocking thread.
     tokio::task::spawn_blocking(move || {
+        let _entered = span.entered();
         let mut cmd = std::process::Command::new("cp");
         if cfg!(target_os = "linux") {
             cmd.arg("--reflink=auto");

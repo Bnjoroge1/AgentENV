@@ -477,6 +477,35 @@ Environment variable overrides:
 
 `AENV_OBSERVABILITY_SCHEDULER_ENDPOINT` overrides `[cluster].scheduler_endpoint` for the reporter process only.
 
+## `[observability.tracing]`
+
+OTLP trace export of sandbox lifecycle spans. Callers such as a job driver send a W3C `traceparent` (and optionally `tracestate`) with each create, resume, pause, snapshot, delete or metadata request. The node continues that trace, so one job's trace shows this node's stage breakdown: image and layer fetch (P2P or object storage), overlaybd stack, ublk attach, network slot, Firecracker spawn and restore, memory restore, and guest agent readiness. Disabled by default; when disabled no tracing layer is installed.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Export lifecycle spans over OTLP/HTTP protobuf |
+| `otlp_endpoint` | string | `"http://127.0.0.1:4318/v1/traces"` | Full OTLP/HTTP traces URL. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` overrides it. The node never holds a backend token: point it at a local relay that adds authentication and forwards |
+| `root_ratio` | float | `0.0` | Share of root traces recorded when a request has no `traceparent`, from `0` to `1` |
+| `service_name` | string | `"agentenv"` | Resource `service.name` on exported spans |
+| `headers` | table | unset | Extra HTTP headers on every export request. `OTEL_EXPORTER_OTLP_HEADERS` adds to them, which keeps tokens out of the config file |
+
+Sampling is `ParentBased(root = TraceIdRatio(root_ratio))`: a request whose `traceparent` has the sampled flag is exported, one whose parent is unsampled is not, and one with no parent follows `root_ratio`. The caller decides sampling, so the default `0.0` exports only traces a caller already sampled.
+
+Only spans from `agentenv*` targets at INFO and above are exported (events at WARN and above attach to their span as span events). Spans carry `sandbox_id`, `template_id` and the sandbox's `preloop.attr.*` metadata labels as attributes, never as metric labels. The resource carries `service.name`, `host.id` (from `/etc/machine-id` when readable, otherwise the node id), and anything in `OTEL_RESOURCE_ATTRIBUTES`.
+
+A lifecycle request produces an HTTP request span named `METHOD /route`, the generated handler span below it, the orchestrator's lifecycle span (`create_sandbox`, `resume_sandbox`, `pause_sandbox`, `capture_snapshot`, ...) and a child span per stage with the stage's name, for example `load_snapshot`, `attach_rootfs`, `setup_network`, `start_firecracker`, `load_vm_state` and `resume_vcpus`.
+
+For real Firecracker create/resume/snapshot lifecycles, the ublk daemon must have its warm-device pool enabled. Set `[pool.block].enabled = true` and `[pool.block].startup_prewarm = true` explicitly when tracing or restoring snapshots in a deployment-specific configuration; otherwise a resume can fail with `daemon: acquire overlaybd failed: warm pool not enabled` before the lifecycle stages run. This is not needed by `--backend mock`.
+
+Environment variable overrides:
+
+- `AENV_OBSERVABILITY_TRACING_ENABLED`
+- `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+- `AENV_OBSERVABILITY_TRACING_ROOT_RATIO`
+- `AENV_OBSERVABILITY_TRACING_SERVICE_NAME`
+
+The exporter also honors the standard `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_BSP_*` variables. Export failures are logged by the OpenTelemetry SDK at the `opentelemetry` log target and never affect requests; spans queue in a bounded buffer and drop when it is full.
+
 ## `[cluster]`
 
 Shared cluster-level service endpoints.

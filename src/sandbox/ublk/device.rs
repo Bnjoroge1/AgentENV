@@ -321,7 +321,7 @@ impl UblkDeviceManager {
             return self.delete_device(device).await;
         }
 
-        let mut metric = MetricGuard::operation(UBLK_OPERATION_DURATION, "release");
+        let mut metric = MetricGuard::operation(UBLK_OPERATION_DURATION, "release").traced();
         let result = client
             .release_overlaybd(dev_id)
             .await
@@ -344,7 +344,8 @@ impl UblkDeviceManager {
 
         debug!(?spec, "creating ublk device via daemon");
 
-        let mut metric = MetricGuard::operation(UBLK_OPERATION_DURATION, "create_raw_overlaybd");
+        let mut metric =
+            MetricGuard::operation(UBLK_OPERATION_DURATION, "create_raw_overlaybd").traced();
         let created = match spec {
             UblkCreateSpec::Overlaybd {
                 image_config,
@@ -459,7 +460,7 @@ impl UblkDeviceManager {
     ) -> Result<OverlaybdRuntimeDevice> {
         let client = self.require_client()?;
         let mut metric =
-            MetricGuard::operation(UBLK_OPERATION_DURATION, "create_runtime_overlaybd");
+            MetricGuard::operation(UBLK_OPERATION_DURATION, "create_runtime_overlaybd").traced();
         let created = client
             .create_overlaybd_runtime_device(request)
             .await
@@ -488,7 +489,7 @@ impl UblkDeviceManager {
         let dev_id = device.dev_id;
         debug!(dev_id, "deleting ublk device via daemon");
 
-        let mut metric = MetricGuard::operation(UBLK_OPERATION_DURATION, "delete");
+        let mut metric = MetricGuard::operation(UBLK_OPERATION_DURATION, "delete").traced();
         let result = client.delete(dev_id).await;
         metric.finish(&result);
         if let Err(e) = result {
@@ -513,7 +514,8 @@ impl UblkDeviceManager {
             output = %output_layer_path.display(),
             "requesting overlaybd restack snapshot"
         );
-        let mut metric = MetricGuard::operation(UBLK_OPERATION_DURATION, "restack_snapshot");
+        let mut metric =
+            MetricGuard::operation(UBLK_OPERATION_DURATION, "restack_snapshot").traced();
         let result = client
             .restack_snapshot(device.dev_id, output_layer_path)
             .await;
@@ -656,7 +658,7 @@ impl UblkDeviceManager {
         let device = if self.pool_enabled {
             let client = self.require_client()?;
             let mut metric =
-                MetricGuard::operation(UBLK_OPERATION_DURATION, "acquire_shared_memory");
+                MetricGuard::operation(UBLK_OPERATION_DURATION, "acquire_shared_memory").traced();
             let acquired = client
                 .acquire_overlaybd(
                     image_config,

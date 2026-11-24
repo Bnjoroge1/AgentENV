@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info, warn, Instrument};
 
 use super::catalog;
 use super::recontainerize::PreparedLayerUpload;
@@ -150,13 +150,16 @@ pub(crate) fn spawn_startup_manifest(
     }
     match StartupManifestTaskGuard::try_register() {
         Some(guard) => {
-            tokio::spawn(finish_startup_manifest(
-                repository,
-                id,
-                recording,
-                guard,
-                startup_manifest_abort_requested,
-            ));
+            tokio::spawn(
+                finish_startup_manifest(
+                    repository,
+                    id,
+                    recording,
+                    guard,
+                    startup_manifest_abort_requested,
+                )
+                .in_current_span(),
+            );
         }
         // Cleanup retains the capture lease without delaying publication.
         None => recording.detach(),

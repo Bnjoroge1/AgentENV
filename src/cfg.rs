@@ -1010,6 +1010,8 @@ pub struct ObservabilityConfig {
     pub enabled: bool,
     #[config(nested)]
     pub scheduler_report: ObservabilitySchedulerReportConfig,
+    #[config(nested)]
+    pub tracing: ObservabilityTracingConfig,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -1020,6 +1022,67 @@ pub struct ObservabilitySchedulerReportConfig {
     pub enabled: bool,
     #[config(default = 5u64, env = "AENV_OBSERVABILITY_REPORT_INTERVAL_SECS")]
     pub interval_secs: u64,
+}
+
+/// OTLP trace export of sandbox lifecycle spans.
+///
+/// Spans continue the W3C `traceparent` the caller sends, so one job's trace
+/// shows this node's stage breakdown. Off by default; when off no tracing
+/// layer is installed.
+#[derive(Debug, Config, Clone)]
+pub struct ObservabilityTracingConfig {
+    /// Exports lifecycle spans over OTLP/HTTP protobuf.
+    #[config(default = false, env = "AENV_OBSERVABILITY_TRACING_ENABLED")]
+    pub enabled: bool,
+    /// Full OTLP/HTTP traces URL, for example `http://127.0.0.1:4318/v1/traces`.
+    /// The standard `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` overrides it. Unset
+    /// falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`, then the OTLP default.
+    #[config(env = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", parse_env = parse_trimmed_string)]
+    pub otlp_endpoint: Option<String>,
+    /// Share of root traces recorded when a request carries no sampled
+    /// `traceparent`, from 0 to 1. A request with a sampled parent is always
+    /// exported and one with an unsampled parent never is.
+    #[config(default = 0.0f64, env = "AENV_OBSERVABILITY_TRACING_ROOT_RATIO")]
+    pub root_ratio: f64,
+    /// Resource `service.name` on exported spans.
+    #[config(default = "agentenv", env = "AENV_OBSERVABILITY_TRACING_SERVICE_NAME")]
+    pub service_name: String,
+    /// Extra HTTP headers on every export request. The standard
+    /// `OTEL_EXPORTER_OTLP_HEADERS` adds to them, which keeps tokens out of
+    /// the config file.
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl ObservabilityTracingConfig {
+    /// What the exporter needs, with `host_id` as the resource `host.id`.
+    pub fn settings(
+        &self,
+        host_id: Option<String>,
+    ) -> agentenv_observability::otel::TracingSettings {
+        agentenv_observability::otel::TracingSettings {
+            otlp_endpoint: self
+                .otlp_endpoint
+                .clone()
+                .filter(|endpoint| !endpoint.is_empty()),
+            headers: self.headers.clone().unwrap_or_default(),
+            root_ratio: self.root_ratio,
+            service_name: self.service_name.clone(),
+            host_id,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(0.0..=1.0).contains(&self.root_ratio) {
+            bail!(
+                "invalid observability.tracing config: root_ratio must be between 0 and 1, got {}",
+                self.root_ratio
+            );
+        }
+        if self.service_name.trim().is_empty() {
+            bail!("invalid observability.tracing config: service_name must not be empty");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Config, Clone)]
@@ -1488,6 +1551,7 @@ impl AppConfig {
         self.validate_volume_limits()?;
         self.validate_drive_limits()?;
         self.validate_template_builder()?;
+        self.observability.tracing.validate()?;
         if self.sandbox.clone_reseal_timeout_secs == 0 {
             bail!("sandbox.clone_reseal_timeout_secs must be greater than 0");
         }

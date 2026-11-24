@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{stream, StreamExt, TryStreamExt};
-use tracing::debug;
+use tracing::{debug, Instrument};
 
 use super::artifact_cache::{CacheArtifactLease, CacheHandle, LocalArtifactCache};
 use super::p2p;
@@ -209,7 +209,13 @@ impl RepositoryRuntimeResolver {
                             }
                         }
                     }
-                    Ok(self.repository.fetch_blob(key, &dest).await?)
+                    Ok(self
+                        .repository
+                        .fetch_blob(key, &dest)
+                        .instrument(
+                            tracing::info_span!("artifact_fetch_repository", artifact = %name),
+                        )
+                        .await?)
                 }
             })
             .await
@@ -252,7 +258,11 @@ impl RepositoryRuntimeResolver {
                 }
             }
         }
-        let bytes = self.repository.read_blob(&key).await?;
+        let bytes = self
+            .repository
+            .read_blob(&key)
+            .instrument(tracing::info_span!("artifact_fetch_repository", artifact = %name))
+            .await?;
         parse_firecracker_manifest(&bytes, format!("{name} of snapshot '{id}'"))
     }
 
@@ -383,6 +393,7 @@ impl RepositoryRuntimeResolver {
     }
 
     /// Checks that every managed layer is stored, then writes the config.
+    #[tracing::instrument(name = "materialize_image_config", skip_all, fields(label = %label))]
     async fn materialize_image_config(
         &self,
         layers: &[OverlaybdLayerRef],
