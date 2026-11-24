@@ -439,6 +439,22 @@ Validation rules:
 - `low_watermark <= high_watermark`
 - `[pool.firecracker].fill_concurrency > 0`
 
+### Warm pool metrics
+
+Each warm pool exports Prometheus metrics labelled `pool="network"`, `pool="firecracker"`, or `pool="block"`. The network and Firecracker pools run in the main server process and appear on its `/metrics` endpoint; the block pool runs in `uvm-ublk-daemon` and appears on its metrics listener (`[ublk].daemon_metrics_listen_addr`, default `0.0.0.0:9103`).
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `agentenv_warm_pool_ready` | gauge | `pool` | Idle entries ready to hand out |
+| `agentenv_warm_pool_target` | gauge | `pool` | Current refill target: starts at `low_watermark` and grows toward `high_watermark` under acquisition pressure, never shrinking within a process lifetime |
+| `agentenv_warm_pool_inflight_refills` | gauge | `pool` | Refill attempts currently creating an entry |
+| `agentenv_warm_pool_acquire_total` | counter | `pool`, `result` (`hit`, `miss`) | Acquire attempts. `hit` returned a warm entry; `miss` found none usable and the caller fell back to the cold path (including a Firecracker request whose runtime identity or log capture differs from the pooled processes) |
+| `agentenv_warm_pool_refill_total` | counter | `pool`, `outcome` (`ok`, `failed`) | Refill attempts, one per entry created. `failed` covers any error creating the entry, including a block-pool placeholder build failure |
+| `agentenv_warm_pool_refill_duration_seconds` | histogram | `pool` | Time to create one entry, for both outcomes |
+| `agentenv_warm_pool_entry_age_seconds` | histogram | `pool` | Time the handed-out entry spent idle in the pool, recorded on each hit (buckets from 1s to 1 day) |
+
+The network pool is also drawn on by Firecracker pool refills, so Firecracker warm-up shows up in `pool="network"` acquire counts. Fill ratio is `ready / target`; sustained `miss` growth with `ready` at 0 means the pool is undersized for the launch rate.
+
 ## `[node_identity]`
 
 Stable identity fields for this node. These values appear in node API responses

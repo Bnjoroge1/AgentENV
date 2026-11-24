@@ -10,8 +10,22 @@
 //! Resource-specific create/reset/delete logic is provided via trait hooks.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+
+use metrics::{counter, gauge, histogram};
+
+// Operator metrics, labelled by the pool's `&'static str` name (a bounded set:
+// network, firecracker, block). Keep the entry-age name in sync with the
+// bucket override in `crates/observability`.
+const READY_GAUGE: &str = "agentenv_warm_pool_ready";
+const TARGET_GAUGE: &str = "agentenv_warm_pool_target";
+const INFLIGHT_REFILLS_GAUGE: &str = "agentenv_warm_pool_inflight_refills";
+const ACQUIRE_COUNTER: &str = "agentenv_warm_pool_acquire_total";
+const REFILL_COUNTER: &str = "agentenv_warm_pool_refill_total";
+const REFILL_DURATION_HISTOGRAM: &str = "agentenv_warm_pool_refill_duration_seconds";
+const ENTRY_AGE_HISTOGRAM: &str = "agentenv_warm_pool_entry_age_seconds";
 
 /// Action computed by watermark logic for the maintenance worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +97,10 @@ impl PoolConfig {
 /// strict insertion cap. Release paths may temporarily exceed it, and the
 /// maintenance worker is expected to drain excess resources.
 pub struct WarmPool<T: Send> {
-    /// Idle resources ready for reuse.
-    pool: Mutex<VecDeque<T>>,
+    /// Bounded `pool` metric label identifying this pool.
+    name: &'static str,
+    /// Idle resources ready for reuse, oldest first.
+    pool: Mutex<VecDeque<IdleEntry<T>>>,
     /// Watermark config.
     config: PoolConfig,
     /// Current refill target. Starts at the low watermark and grows toward the
@@ -103,14 +119,64 @@ pub struct WarmPool<T: Send> {
     maintenance_started: AtomicBool,
     /// Rejects new allocations once shutdown cleanup starts.
     shutting_down: AtomicBool,
+    /// Refills currently creating a resource (see [`WarmPool::begin_refill`]).
+    inflight_refills: AtomicUsize,
+}
+
+/// An idle resource and when it entered the pool.
+struct IdleEntry<T> {
+    resource: T,
+    idle_since: Instant,
+}
+
+impl<T> IdleEntry<T> {
+    fn new(resource: T) -> Self {
+        Self {
+            resource,
+            idle_since: Instant::now(),
+        }
+    }
+}
+
+/// Tracks one in-flight refill attempt for metrics.
+///
+/// Created by [`WarmPool::begin_refill`] before a resource is created. Call
+/// [`RefillGuard::succeeded`] once the resource exists; dropping the guard
+/// any other way (error return, panic, cancellation) records a failed refill.
+pub struct RefillGuard<'a, T: Send> {
+    pool: &'a WarmPool<T>,
+    started: Instant,
+    succeeded: bool,
+}
+
+impl<T: Send> RefillGuard<'_, T> {
+    /// Record the refill as successful and release the in-flight slot.
+    pub fn succeeded(mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl<T: Send> Drop for RefillGuard<'_, T> {
+    fn drop(&mut self) {
+        let name = self.pool.name;
+        let outcome = if self.succeeded { "ok" } else { "failed" };
+        counter!(REFILL_COUNTER, "pool" => name, "outcome" => outcome).increment(1);
+        histogram!(REFILL_DURATION_HISTOGRAM, "pool" => name)
+            .record(self.started.elapsed().as_secs_f64());
+        let inflight = self.pool.inflight_refills.fetch_sub(1, Ordering::AcqRel) - 1;
+        gauge!(INFLIGHT_REFILLS_GAUGE, "pool" => name).set(inflight as f64);
+    }
 }
 
 impl<T: Send> WarmPool<T> {
     /// Create a new warm pool with the given config.
-    pub fn new(config: PoolConfig) -> Self {
+    ///
+    /// `name` is the bounded `pool` label on the pool's metrics.
+    pub fn new(name: &'static str, config: PoolConfig) -> Self {
         let config = config.validate();
         let fill_target = config.low_watermark.min(config.high_watermark);
-        Self {
+        let pool = Self {
+            name,
             pool: Mutex::new(VecDeque::new()),
             fill_target: Mutex::new(fill_target),
             config,
@@ -119,6 +185,63 @@ impl<T: Send> WarmPool<T> {
             maintenance_worker: Mutex::new(None),
             maintenance_started: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            inflight_refills: AtomicUsize::new(0),
+        };
+        // Create every counter series up front so `rate()` sees them from zero.
+        for result in ["hit", "miss"] {
+            counter!(ACQUIRE_COUNTER, "pool" => name, "result" => result).increment(0);
+        }
+        for outcome in ["ok", "failed"] {
+            counter!(REFILL_COUNTER, "pool" => name, "outcome" => outcome).increment(0);
+        }
+        pool.publish_gauges(0);
+        pool
+    }
+
+    /// Set the ready, target and in-flight gauges. Callers that mutate the idle
+    /// queue pass its new length while still holding the queue lock so the
+    /// gauge cannot be overwritten with an older length.
+    fn publish_gauges(&self, ready: usize) {
+        gauge!(READY_GAUGE, "pool" => self.name).set(ready as f64);
+        gauge!(TARGET_GAUGE, "pool" => self.name).set(self.current_fill_target() as f64);
+        gauge!(INFLIGHT_REFILLS_GAUGE, "pool" => self.name)
+            .set(self.inflight_refills.load(Ordering::Acquire) as f64);
+    }
+
+    /// Count one acquire attempt and, on a hit, record how long the entry sat idle.
+    fn finish_acquire(&self, entry: Option<IdleEntry<T>>) -> Option<T> {
+        match entry {
+            Some(entry) => {
+                counter!(ACQUIRE_COUNTER, "pool" => self.name, "result" => "hit").increment(1);
+                histogram!(ENTRY_AGE_HISTOGRAM, "pool" => self.name)
+                    .record(entry.idle_since.elapsed().as_secs_f64());
+                Some(entry.resource)
+            }
+            None => {
+                self.record_acquire_miss();
+                None
+            }
+        }
+    }
+
+    /// Count an acquire attempt that found no usable warm resource.
+    ///
+    /// `try_acquire` and `try_acquire_where` do this themselves; callers use it
+    /// only for requests they turn away before consulting the pool (for example
+    /// a request shape the pool's resources can never satisfy).
+    pub fn record_acquire_miss(&self) {
+        counter!(ACQUIRE_COUNTER, "pool" => self.name, "result" => "miss").increment(1);
+    }
+
+    /// Start tracking a refill attempt. Hold the guard while the replacement
+    /// resource is created and mark it with [`RefillGuard::succeeded`].
+    pub fn begin_refill(&self) -> RefillGuard<'_, T> {
+        let inflight = self.inflight_refills.fetch_add(1, Ordering::AcqRel) + 1;
+        gauge!(INFLIGHT_REFILLS_GAUGE, "pool" => self.name).set(inflight as f64);
+        RefillGuard {
+            pool: self,
+            started: Instant::now(),
+            succeeded: false,
         }
     }
 
@@ -180,6 +303,7 @@ impl<T: Send> WarmPool<T> {
             .saturating_mul(2)
             .min(self.config.high_watermark);
         *target = next;
+        gauge!(TARGET_GAUGE, "pool" => self.name).set(next.min(self.config.high_watermark) as f64);
     }
 
     fn record_acquisition_pressure(&self, pool_len: usize) {
@@ -214,14 +338,15 @@ impl<T: Send> WarmPool<T> {
     /// future warm capacity.
     pub fn try_acquire(&self) -> Option<T> {
         if self.is_shutting_down() {
-            return None;
+            return self.finish_acquire(None);
         }
         let mut pool = self.pool.lock().unwrap();
-        let resource = pool.pop_front();
+        let entry = pool.pop_front();
         let next_pool_len = pool.len();
+        self.publish_gauges(next_pool_len);
         drop(pool);
         self.record_acquisition_pressure(next_pool_len);
-        resource
+        self.finish_acquire(entry)
     }
 
     /// Try to acquire the first resource matching `predicate`.
@@ -229,17 +354,18 @@ impl<T: Send> WarmPool<T> {
     /// This is useful when only some idle resources are reusable for a request.
     pub fn try_acquire_where(&self, mut predicate: impl FnMut(&T) -> bool) -> Option<T> {
         if self.is_shutting_down() {
-            return None;
+            return self.finish_acquire(None);
         }
         let mut pool = self.pool.lock().unwrap();
-        let resource = pool
+        let entry = pool
             .iter()
-            .position(&mut predicate)
+            .position(|entry| predicate(&entry.resource))
             .and_then(|idx| pool.remove(idx));
         let next_pool_len = pool.len();
+        self.publish_gauges(next_pool_len);
         drop(pool);
         self.record_acquisition_pressure(next_pool_len);
-        resource
+        self.finish_acquire(entry)
     }
 
     /// Try to enqueue an idle resource only if the pool is below the high watermark.
@@ -250,7 +376,8 @@ impl<T: Send> WarmPool<T> {
         if !self.is_shutting_down() {
             let mut pool = self.pool.lock().unwrap();
             if !self.is_shutting_down() && pool.len() < self.config.high_watermark {
-                pool.push_back(resource);
+                pool.push_back(IdleEntry::new(resource));
+                self.publish_gauges(pool.len());
                 return Ok(());
             }
         }
@@ -260,7 +387,9 @@ impl<T: Send> WarmPool<T> {
     /// Drain one idle resource from the back of the pool.
     pub fn try_drain_one(&self) -> Option<T> {
         let mut pool = self.pool.lock().unwrap();
-        pool.pop_back()
+        let entry = pool.pop_back();
+        self.publish_gauges(pool.len());
+        entry.map(|entry| entry.resource)
     }
 
     /// Return a resource to the pool.
@@ -277,7 +406,8 @@ impl<T: Send> WarmPool<T> {
                 && (self.config.maintenance_enabled || pool.len() < self.config.high_watermark)
             {
                 let next_pool_len = pool.len() + 1;
-                pool.push_back(resource);
+                pool.push_back(IdleEntry::new(resource));
+                self.publish_gauges(next_pool_len);
                 drop(pool);
                 if next_pool_len < self.config.low_watermark
                     || next_pool_len > self.config.high_watermark
@@ -300,7 +430,9 @@ impl<T: Send> WarmPool<T> {
         self.stop_maintenance_worker();
 
         let mut pool = self.pool.lock().unwrap();
-        pool.drain(..).collect()
+        let drained = pool.drain(..).map(|entry| entry.resource).collect();
+        self.publish_gauges(0);
+        drained
     }
 
     /// Start the background maintenance worker if not already started.
@@ -355,6 +487,7 @@ impl<T: Send> WarmPool<T> {
                 break;
             }
 
+            self.publish_gauges(self.pool.lock().unwrap().len());
             run_cycle();
 
             if self.is_shutting_down() {
@@ -410,12 +543,15 @@ mod tests {
 
     #[test]
     fn compute_maintenance_action_fills_to_initial_low_watermark() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 4,
-            high_watermark: 10,
-            maintenance_enabled: true,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 4,
+                high_watermark: 10,
+                maintenance_enabled: true,
+                startup_prewarm: false,
+            },
+        );
         assert_eq!(
             pool.compute_maintenance_action(2),
             PoolMaintenanceAction::Fill(2)
@@ -428,12 +564,15 @@ mod tests {
 
     #[test]
     fn acquisition_pressure_grows_fill_target_geometrically() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 2,
-            high_watermark: 10,
-            maintenance_enabled: true,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 2,
+                high_watermark: 10,
+                maintenance_enabled: true,
+                startup_prewarm: false,
+            },
+        );
 
         assert_eq!(
             pool.compute_maintenance_action(0),
@@ -457,12 +596,15 @@ mod tests {
 
     #[test]
     fn acquisition_misses_grow_fill_target_geometrically() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 2,
-            high_watermark: 10,
-            maintenance_enabled: false,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 2,
+                high_watermark: 10,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        );
 
         assert_eq!(pool.try_acquire(), None);
         assert_eq!(
@@ -485,12 +627,15 @@ mod tests {
 
     #[test]
     fn acquisition_miss_requests_maintenance() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 2,
-            high_watermark: 10,
-            maintenance_enabled: true,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 2,
+                high_watermark: 10,
+                maintenance_enabled: true,
+                startup_prewarm: false,
+            },
+        );
 
         assert!(!pool.maintenance_signal.lock().unwrap().pending);
         assert_eq!(pool.try_acquire(), None);
@@ -499,12 +644,15 @@ mod tests {
 
     #[test]
     fn compute_maintenance_action_drains_above_high() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 2,
-            high_watermark: 4,
-            maintenance_enabled: true,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 2,
+                high_watermark: 4,
+                maintenance_enabled: true,
+                startup_prewarm: false,
+            },
+        );
         assert_eq!(
             pool.compute_maintenance_action(8),
             PoolMaintenanceAction::Drain(4)
@@ -517,35 +665,44 @@ mod tests {
 
     #[test]
     fn try_acquire_returns_none_when_empty() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 0,
-            high_watermark: 10,
-            maintenance_enabled: false,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 10,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        );
         assert!(pool.try_acquire().is_none());
     }
 
     #[test]
     fn try_acquire_returns_resource_when_available() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 0,
-            high_watermark: 10,
-            maintenance_enabled: false,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 10,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        );
         pool.release(42).unwrap();
         assert_eq!(pool.try_acquire(), Some(42));
     }
 
     #[test]
     fn release_respects_high_watermark_when_maintenance_disabled() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 0,
-            high_watermark: 2,
-            maintenance_enabled: false,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 2,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        );
         assert!(pool.release(1).is_ok());
         assert!(pool.release(2).is_ok());
         assert_eq!(pool.release(3), Err(3));
@@ -553,12 +710,15 @@ mod tests {
 
     #[test]
     fn release_allows_maintenance_worker_to_drain_above_high_watermark() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 0,
-            high_watermark: 2,
-            maintenance_enabled: true,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 2,
+                maintenance_enabled: true,
+                startup_prewarm: false,
+            },
+        );
         assert!(pool.release(1).is_ok());
         assert!(pool.release(2).is_ok());
         assert!(pool.release(3).is_ok());
@@ -567,12 +727,15 @@ mod tests {
 
     #[test]
     fn drain_all_empties_pool_and_sets_shutting_down() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 0,
-            high_watermark: 10,
-            maintenance_enabled: false,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 10,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        );
         pool.release(1).unwrap();
         pool.release(2).unwrap();
         let drained = pool.drain_all();
@@ -583,12 +746,15 @@ mod tests {
 
     #[test]
     fn try_acquire_returns_none_after_shutdown() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 0,
-            high_watermark: 10,
-            maintenance_enabled: false,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 10,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        );
         pool.release(42).unwrap();
         pool.drain_all();
         assert!(pool.try_acquire().is_none());
@@ -596,13 +762,222 @@ mod tests {
 
     #[test]
     fn release_rejects_after_shutdown() {
-        let pool = WarmPool::<u32>::new(PoolConfig {
-            low_watermark: 0,
-            high_watermark: 10,
-            maintenance_enabled: false,
-            startup_prewarm: false,
-        });
+        let pool = WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 10,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        );
         pool.drain_all();
         assert_eq!(pool.release(42), Err(42));
+    }
+
+    /// Metric capture through a thread-local [`DebuggingRecorder`], so the tests
+    /// never install a global recorder and stay safe under parallel test threads.
+    ///
+    /// `Snapshotter::snapshot` resets what it reads, so [`Recorded::observe`]
+    /// folds each snapshot into running totals: counters and histogram sample
+    /// counts accumulate, while gauges hold the values of the latest snapshot
+    /// (take one `observe` per group of gauge assertions).
+    mod recorded {
+        use std::collections::HashMap;
+
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+
+        type Series = (String, Vec<(String, String)>);
+
+        pub(super) struct Recorded {
+            snapshotter: Snapshotter,
+            counters: HashMap<Series, u64>,
+            gauges: HashMap<Series, f64>,
+            histogram_samples: HashMap<Series, usize>,
+        }
+
+        pub(super) fn with_recorder<R>(f: impl FnOnce(&mut Recorded) -> R) -> R {
+            let recorder = DebuggingRecorder::new();
+            let mut recorded = Recorded {
+                snapshotter: recorder.snapshotter(),
+                counters: HashMap::new(),
+                gauges: HashMap::new(),
+                histogram_samples: HashMap::new(),
+            };
+            ::metrics::with_local_recorder(&recorder, || f(&mut recorded))
+        }
+
+        fn series(name: &str, labels: &[(&str, &str)]) -> Series {
+            let mut labels: Vec<(String, String)> = labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            labels.sort();
+            (name.to_owned(), labels)
+        }
+
+        impl Recorded {
+            pub(super) fn observe(&mut self) {
+                self.gauges.clear();
+                for (key, _unit, _description, value) in self.snapshotter.snapshot().into_vec() {
+                    let key = key.key();
+                    let labels: Vec<(&str, &str)> =
+                        key.labels().map(|l| (l.key(), l.value())).collect();
+                    let series = series(key.name(), &labels);
+                    match value {
+                        DebugValue::Counter(value) => {
+                            *self.counters.entry(series).or_default() += value
+                        }
+                        DebugValue::Gauge(value) => {
+                            self.gauges.insert(series, value.into_inner());
+                        }
+                        DebugValue::Histogram(values) => {
+                            *self.histogram_samples.entry(series).or_default() += values.len()
+                        }
+                    }
+                }
+            }
+
+            pub(super) fn counter(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
+                *self
+                    .counters
+                    .get(&series(name, labels))
+                    .unwrap_or_else(|| panic!("counter {name} {labels:?} was not recorded"))
+            }
+
+            pub(super) fn gauge(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
+                *self
+                    .gauges
+                    .get(&series(name, labels))
+                    .unwrap_or_else(|| panic!("gauge {name} {labels:?} was not recorded"))
+            }
+
+            pub(super) fn histogram_samples(&self, name: &str, labels: &[(&str, &str)]) -> usize {
+                *self
+                    .histogram_samples
+                    .get(&series(name, labels))
+                    .unwrap_or_else(|| panic!("histogram {name} {labels:?} was not recorded"))
+            }
+        }
+    }
+
+    const POOL: &[(&str, &str)] = &[("pool", "test")];
+    const HIT: &[(&str, &str)] = &[("pool", "test"), ("result", "hit")];
+    const MISS: &[(&str, &str)] = &[("pool", "test"), ("result", "miss")];
+    const REFILL_OK: &[(&str, &str)] = &[("pool", "test"), ("outcome", "ok")];
+    const REFILL_FAILED: &[(&str, &str)] = &[("pool", "test"), ("outcome", "failed")];
+
+    fn test_pool(low_watermark: usize, high_watermark: usize) -> WarmPool<u32> {
+        WarmPool::<u32>::new(
+            "test",
+            PoolConfig {
+                low_watermark,
+                high_watermark,
+                maintenance_enabled: false,
+                startup_prewarm: false,
+            },
+        )
+    }
+
+    #[test]
+    fn acquire_counts_hits_misses_and_entry_age() {
+        recorded::with_recorder(|rec| {
+            let pool = test_pool(0, 10);
+
+            // Series exist at zero before any traffic so rate() works.
+            rec.observe();
+            assert_eq!(rec.counter(ACQUIRE_COUNTER, HIT), 0);
+            assert_eq!(rec.counter(ACQUIRE_COUNTER, MISS), 0);
+
+            assert_eq!(pool.try_acquire(), None);
+            assert_eq!(pool.try_acquire_where(|_| true), None);
+            pool.release(1).unwrap();
+            pool.release(2).unwrap();
+            assert_eq!(pool.try_acquire_where(|n| *n == 3), None);
+            assert_eq!(pool.try_acquire(), Some(1));
+            assert_eq!(pool.try_acquire_where(|n| *n == 2), Some(2));
+            pool.record_acquire_miss();
+
+            rec.observe();
+            assert_eq!(rec.counter(ACQUIRE_COUNTER, HIT), 2);
+            assert_eq!(rec.counter(ACQUIRE_COUNTER, MISS), 4);
+            // One age sample per handed-out entry, none for misses.
+            assert_eq!(rec.histogram_samples(ENTRY_AGE_HISTOGRAM, POOL), 2);
+        });
+    }
+
+    #[test]
+    fn acquire_after_shutdown_counts_a_miss() {
+        recorded::with_recorder(|rec| {
+            let pool = test_pool(0, 10);
+            pool.release(1).unwrap();
+            pool.drain_all();
+            assert_eq!(pool.try_acquire(), None);
+
+            rec.observe();
+            assert_eq!(rec.counter(ACQUIRE_COUNTER, MISS), 1);
+            assert_eq!(rec.counter(ACQUIRE_COUNTER, HIT), 0);
+        });
+    }
+
+    #[test]
+    fn gauges_track_ready_and_target() {
+        recorded::with_recorder(|rec| {
+            let pool = test_pool(2, 8);
+            let mut ready_and_target = || {
+                rec.observe();
+                (rec.gauge(READY_GAUGE, POOL), rec.gauge(TARGET_GAUGE, POOL))
+            };
+
+            assert_eq!(ready_and_target(), (0.0, 2.0));
+
+            pool.release(1).unwrap();
+            pool.release(2).unwrap();
+            assert_eq!(ready_and_target(), (2.0, 2.0));
+
+            // Dropping below the low watermark grows the refill target.
+            assert_eq!(pool.try_acquire(), Some(1));
+            assert_eq!(ready_and_target(), (1.0, 4.0));
+            assert_eq!(pool.try_acquire(), Some(2));
+            assert_eq!(ready_and_target(), (0.0, 8.0));
+
+            pool.try_push_bounded(3).unwrap();
+            pool.try_push_bounded(4).unwrap();
+            assert_eq!(ready_and_target(), (2.0, 8.0));
+            assert_eq!(pool.try_drain_one(), Some(4));
+            assert_eq!(ready_and_target(), (1.0, 8.0));
+
+            pool.drain_all();
+            assert_eq!(ready_and_target(), (0.0, 8.0));
+        });
+    }
+
+    #[test]
+    fn refill_guard_tracks_inflight_outcome_and_duration() {
+        recorded::with_recorder(|rec| {
+            let pool = test_pool(2, 4);
+            let mut inflight_and_outcomes = || {
+                rec.observe();
+                (
+                    rec.gauge(INFLIGHT_REFILLS_GAUGE, POOL),
+                    rec.counter(REFILL_COUNTER, REFILL_OK),
+                    rec.counter(REFILL_COUNTER, REFILL_FAILED),
+                )
+            };
+
+            assert_eq!(inflight_and_outcomes(), (0.0, 0, 0));
+
+            let first = pool.begin_refill();
+            let second = pool.begin_refill();
+            assert_eq!(inflight_and_outcomes(), (2.0, 0, 0));
+
+            first.succeeded();
+            assert_eq!(inflight_and_outcomes(), (1.0, 1, 0));
+
+            // A guard dropped without `succeeded` (error path) is a failed refill.
+            drop(second);
+            assert_eq!(inflight_and_outcomes(), (0.0, 1, 1));
+            assert_eq!(rec.histogram_samples(REFILL_DURATION_HISTOGRAM, POOL), 2);
+        });
     }
 }

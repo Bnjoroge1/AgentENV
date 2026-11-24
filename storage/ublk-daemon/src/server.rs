@@ -174,7 +174,7 @@ impl PoolState {
         placeholder_dir: PathBuf,
     ) -> Self {
         Self {
-            idle: WarmPool::new(config.clone()),
+            idle: WarmPool::new("block", config.clone()),
             active_exclusive: DashMap::new(),
             active_shared: DashMap::new(),
             shared_by_dev_id: DashMap::new(),
@@ -1949,15 +1949,21 @@ async fn refill_idle_pool(
         return Ok(());
     };
 
-    let (placeholder_config, placeholder_image) = pool
-        .placeholder_for(virtual_size)
-        .await
-        .context("build pool placeholder for prewarm")?;
+    let (placeholder_config, placeholder_image) = match pool.placeholder_for(virtual_size).await {
+        Ok(placeholder) => placeholder,
+        Err(err) => {
+            // No device was attempted, but this refill still failed.
+            drop(pool.idle.begin_refill());
+            return Err(err).context("build pool placeholder for prewarm");
+        }
+    };
 
     for _ in 0..to_create {
+        let refill = pool.idle.begin_refill();
         let dev = create_new_device(ctrl_ring.clone(), &placeholder_config, &placeholder_image)
             .await
             .context("prewarm overlaybd pool device")?;
+        refill.succeeded();
         let pooled = PooledDevice {
             dev,
             dev_sectors: placeholder_image.num_lbas(),

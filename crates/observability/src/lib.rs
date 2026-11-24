@@ -30,6 +30,14 @@ const ZFILE_FINE_DURATION_BUCKETS: &[f64] = &[
     30.0,
 ];
 
+/// Warm pool entries can sit idle for hours, well past the 30 minute top of
+/// `DURATION_BUCKETS`: 1s up to 1 day. Attached to
+/// `agentenv_warm_pool_entry_age_seconds` (emitted by `crates/warm-pool`).
+const WARM_POOL_ENTRY_AGE_BUCKETS: &[f64] = &[
+    1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0, 14400.0, 43200.0,
+    86400.0,
+];
+
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 
 pub fn init_prometheus_recorder() -> anyhow::Result<()> {
@@ -51,6 +59,10 @@ pub fn init_prometheus_recorder() -> anyhow::Result<()> {
         .set_buckets_for_metric(
             Matcher::Full("agentenv_overlaybd_zfile_decompress_duration_seconds".to_owned()),
             ZFILE_FINE_DURATION_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("agentenv_warm_pool_entry_age_seconds".to_owned()),
+            WARM_POOL_ENTRY_AGE_BUCKETS,
         )?
         .install_recorder()?;
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {

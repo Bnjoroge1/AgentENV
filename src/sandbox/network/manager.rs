@@ -126,7 +126,7 @@ impl NetworkManager {
         let egress_proxy = EgressProxy::new();
         let manager = Self {
             allocated: AtomicBitSet::new(),
-            pool: WarmPool::new(config.pool),
+            pool: WarmPool::new("network", config.pool),
             address_plan: config.address_plan,
             netns_dir: config.netns_dir,
             egress_proxy,
@@ -314,8 +314,12 @@ impl NetworkManager {
                         break;
                     }
 
+                    let refill = self.pool.begin_refill();
                     let maybe_slot = match self.allocate_fresh_slot() {
-                        Ok(slot) => Some(slot),
+                        Ok(slot) => {
+                            refill.succeeded();
+                            Some(slot)
+                        }
                         Err(err) => {
                             debug!(error = %err, "skipping pool refill attempt");
                             break;

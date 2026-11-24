@@ -124,7 +124,7 @@ impl FirecrackerPool {
         let firecracker_work_base_dir = app_config.firecracker.work_dir.clone();
 
         Self {
-            pool: WarmPool::new(pool_config.pool),
+            pool: WarmPool::new("firecracker", pool_config.pool),
             binary,
             identity,
             socket_timeout,
@@ -159,6 +159,7 @@ impl FirecrackerPool {
     ) -> Option<WarmFirecracker> {
         // Stdio destinations are fixed when the warm process is spawned.
         if !self.accepts(capture_output, identity) {
+            self.pool.record_acquire_miss();
             return None;
         }
         let warm = self.pool.try_acquire()?;
@@ -280,7 +281,15 @@ impl FirecrackerPool {
             // stop launching additional batches to preserve the old serial
             // refill behavior.
             let batch_size = remaining.min(self.fill_concurrency);
-            let results = join_all((0..batch_size).map(|_| self.create_warm_async())).await;
+            let results = join_all((0..batch_size).map(|_| async {
+                let refill = self.pool.begin_refill();
+                let result = self.create_warm_async().await;
+                if result.is_ok() {
+                    refill.succeeded();
+                }
+                result
+            }))
+            .await;
             let mut saw_failure = false;
 
             for result in results {
@@ -461,12 +470,15 @@ mod tests {
         };
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let pool = FirecrackerPool {
-            pool: WarmPool::new(warm_pool::PoolConfig {
-                low_watermark: 0,
-                high_watermark: 0,
-                maintenance_enabled: false,
-                startup_prewarm: false,
-            }),
+            pool: WarmPool::new(
+                "firecracker",
+                warm_pool::PoolConfig {
+                    low_watermark: 0,
+                    high_watermark: 0,
+                    maintenance_enabled: false,
+                    startup_prewarm: false,
+                },
+            ),
             binary: "/unused".into(),
             identity: identity.clone(),
             socket_timeout: Duration::from_secs(1),
