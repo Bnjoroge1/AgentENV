@@ -713,6 +713,74 @@ func TestSandboxControlPlaneRequestWithE2BHeadersUsesPathRoute(t *testing.T) {
 	}
 }
 
+func TestSandboxMetadataPatchWithoutRoutingHeadersUsesPathRoute(t *testing.T) {
+	const sandboxID = "sbx-metadata"
+	const body = `{"metadata":{"team":"alpha"},"remove":["old"]}`
+
+	type upstreamRequestSnapshot struct {
+		method string
+		path   string
+		body   string
+	}
+
+	requests := make(chan upstreamRequestSnapshot, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read upstream request body failed: %v", err)
+		}
+		requests <- upstreamRequestSnapshot{method: r.Method, path: r.URL.Path, body: string(payload)}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	lookups := 0
+	server := newTestServer(t, stubSchedulerClient{
+		lookupNodeFunc: func(_ context.Context, req *schedulerv1.LookupNodeRequest, _ ...grpc.CallOption) (*schedulerv1.LookupNodeResponse, error) {
+			lookups++
+			if req.GetSandboxId() != sandboxID {
+				return nil, fmt.Errorf("lookup sandbox id = %q, want %q", req.GetSandboxId(), sandboxID)
+			}
+			return &schedulerv1.LookupNodeResponse{
+				Node: &schedulerv1.Node{NodeId: "node-1", Endpoint: upstream.URL},
+			}, nil
+		},
+	}, time.Second, 1024)
+
+	gatewayServer := httptest.NewServer(authenticatedTestHandler(server))
+	defer gatewayServer.Close()
+
+	req, err := http.NewRequest(http.MethodPatch, gatewayServer.URL+"/sandboxes/"+sandboxID+"/metadata", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build metadata patch request failed: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("metadata patch request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("metadata patch status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+	}
+
+	upstreamReq := <-requests
+	if upstreamReq.method != http.MethodPatch {
+		t.Fatalf("upstream method = %q, want %q", upstreamReq.method, http.MethodPatch)
+	}
+	if want := "/sandboxes/" + sandboxID + "/metadata"; upstreamReq.path != want {
+		t.Fatalf("upstream path = %q, want %q", upstreamReq.path, want)
+	}
+	if upstreamReq.body != body {
+		t.Fatalf("upstream body = %q, want %q", upstreamReq.body, body)
+	}
+	if lookups != 1 {
+		t.Fatalf("lookup calls = %d, want 1", lookups)
+	}
+}
+
 func TestShouldRecordAssignment(t *testing.T) {
 	tests := []struct {
 		name       string

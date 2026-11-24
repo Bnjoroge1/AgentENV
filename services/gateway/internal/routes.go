@@ -50,6 +50,8 @@ var pathRoutes = []pathRoute{
 	{http.MethodPut, "/sandboxes/{id}/network", ownerSandbox},
 	{http.MethodGet, "/sandboxes/{id}/custom-extension-params", ownerSandbox},
 	{http.MethodPatch, "/sandboxes/{id}/custom-extension-params", ownerSandbox},
+	{http.MethodGet, "/sandboxes/{id}/usage", ownerSandbox},
+	{http.MethodPatch, "/sandboxes/{id}/metadata", ownerSandbox},
 	{http.MethodGet, "/v2/sandboxes/{id}/logs", ownerSandbox},
 	{http.MethodPost, "/v2/sandboxes/{id}/connect", ownerSandbox},
 
@@ -74,6 +76,12 @@ func (m pathRouteMatch) allocatesBuild() bool {
 // matchPathRoute returns the first route in pathRoutes that matches the
 // request, with the owner ID taken from its path.
 func matchPathRoute(method, path string) (pathRouteMatch, bool) {
+	// The batch usage endpoint shares the /sandboxes/{id} shape but names no
+	// sandbox: it is served by the scheduled node like the other ID-less
+	// sandbox routes, never by an owner lookup.
+	if method == http.MethodGet && path == "/sandboxes/usage" {
+		return pathRouteMatch{}, false
+	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	for _, route := range pathRoutes {
 		if route.method != "" && route.method != method {
