@@ -8539,7 +8539,7 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxLogsV
     }
 }
 
-/// Metadata keys to set on a sandbox. The keys are merged into the sandbox's existing metadata; keys that are not listed keep their current values and none are removed. The merged map must satisfy the SandboxMetadata limits (64 entries, 128-byte keys, 1024-byte values) or the request is rejected with 400.
+/// Metadata changes for a sandbox. The keys in `remove` are deleted first, then the keys in `metadata` are set or overwritten, so a key listed in both ends up set. Keys listed in neither keep their current values. Removing a key that is not set is a no-op. Each key in `metadata` must be at most 128 bytes and each value at most 1024 bytes. Each key in `remove` must be non-empty and at most 4096 bytes, and the `remove` list holds at most 64 keys. The merged map holds at most 64 entries. Otherwise the request is rejected with 400.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxMetadataUpdate {
@@ -8547,12 +8547,21 @@ pub struct SandboxMetadataUpdate {
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     pub metadata: std::collections::HashMap<String, String>,
+
+    /// Keys to delete from the sandbox's metadata before metadata is applied.
+    #[serde(rename = "remove")]
+    #[validate(length(max = 64), custom(function = "check_xss_vec_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove: Option<Vec<String>>,
 }
 
 impl SandboxMetadataUpdate {
     #[allow(clippy::new_without_default, clippy::too_many_arguments)]
     pub fn new(metadata: std::collections::HashMap<String, String>) -> SandboxMetadataUpdate {
-        SandboxMetadataUpdate { metadata }
+        SandboxMetadataUpdate {
+            metadata,
+            remove: None,
+        }
     }
 }
 
@@ -8563,7 +8572,17 @@ impl std::fmt::Display for SandboxMetadataUpdate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params: Vec<Option<String>> = vec![
             // Skipping metadata in query parameter serialization
-
+            self.remove.as_ref().map(|remove| {
+                [
+                    "remove".to_string(),
+                    remove
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ]
+                .join(",")
+            }),
         ];
 
         write!(
@@ -8586,6 +8605,7 @@ impl std::str::FromStr for SandboxMetadataUpdate {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub metadata: Vec<std::collections::HashMap<String, String>>,
+            pub remove: Vec<Vec<String>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -8608,6 +8628,7 @@ impl std::str::FromStr for SandboxMetadataUpdate {
                 #[allow(clippy::match_single_binding)]
                 match key {
                     "metadata" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxMetadataUpdate".to_string()),
+                    "remove" => return std::result::Result::Err("Parsing a container in this style is not supported in SandboxMetadataUpdate".to_string()),
                     _ => return std::result::Result::Err("Unexpected key while parsing SandboxMetadataUpdate".to_string())
                 }
             }
@@ -8623,6 +8644,7 @@ impl std::str::FromStr for SandboxMetadataUpdate {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "metadata missing in SandboxMetadataUpdate".to_string())?,
+            remove: intermediate_rep.remove.into_iter().next(),
         })
     }
 }

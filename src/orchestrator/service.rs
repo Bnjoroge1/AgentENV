@@ -784,7 +784,7 @@ where
     #[tracing::instrument(
         name = "create_sandbox",
         skip(self, request),
-        fields(sandbox_id = %sandbox_id)
+        fields(sandbox_id = %sandbox_id, preloop_attrs = tracing::field::Empty)
     )]
     async fn create_sandbox_inner(
         self: Arc<Self>,
@@ -816,6 +816,7 @@ where
         let envd_access_token = secure.then(|| self.access_tokens.generate(sandbox_id));
         info!(timeout = ?timeout, "creating sandbox");
 
+        record_preloop_attrs(user_metadata.as_ref());
         let result = match source {
             SandboxLaunchSource::Snapshot(snapshot) => {
                 let record = snapshot.record();
@@ -1027,7 +1028,11 @@ where
     #[tracing::instrument(
         name = "fork_sandbox",
         skip(self, child_specs),
-        fields(source_sandbox_id = %source_sandbox_id, count = child_specs.len())
+        fields(
+            source_sandbox_id = %source_sandbox_id,
+            count = child_specs.len(),
+            preloop_attrs = tracing::field::Empty
+        )
     )]
     async fn fork_sandbox_inner(
         self: Arc<Self>,
@@ -1082,6 +1087,7 @@ where
                 err => OrchestratorError::from(err),
             })?
             .previous;
+        record_preloop_attrs(source_metadata.user_metadata.as_ref());
 
         let backend_specs = child_specs
             .iter()
@@ -1169,6 +1175,8 @@ where
             metadata.paused_state = None;
             metadata.volume_mounts = child.volume_mounts;
             metadata.update_timeout(new_timeout);
+            // A fork child gets the job-identity labels of its own claim, not the source's.
+            metadata.user_metadata = without_preloop_attrs(metadata.user_metadata.as_ref());
 
             let proxy_target = match Self::proxy_target_from_sandbox(backend.as_ref()) {
                 Ok(proxy_target) => proxy_target,
@@ -1507,7 +1515,7 @@ where
     #[tracing::instrument(
         name = "delete_sandbox",
         skip(self),
-        fields(sandbox_id = %sandbox_id)
+        fields(sandbox_id = %sandbox_id, preloop_attrs = tracing::field::Empty)
     )]
     async fn delete_sandbox_inner(
         self: &Arc<Self>,
@@ -1783,6 +1791,7 @@ where
     async fn remove_deleted_sandbox(&self, sandbox_id: SandboxId) -> Result<()> {
         let metadata = self.store.remove(&sandbox_id).await?;
         if let Some(metadata) = metadata {
+            record_preloop_attrs(metadata.user_metadata.as_ref());
             self.publish_sandbox_event(
                 SandboxLifecycleEventType::Delete,
                 metadata.id,
@@ -1853,7 +1862,7 @@ where
     #[tracing::instrument(
         name = "pause_sandbox",
         skip(self),
-        fields(sandbox_id = %sandbox_id)
+        fields(sandbox_id = %sandbox_id, preloop_attrs = tracing::field::Empty)
     )]
     async fn pause_sandbox_inner(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
         info!("pausing sandbox");
@@ -2074,6 +2083,7 @@ where
             metadata.paused_state = Some(paused_state.clone());
             metadata
         };
+        record_preloop_attrs(persisted_metadata.user_metadata.as_ref());
         if let Err(err) = self
             .persister
             .persist_paused(
@@ -2180,7 +2190,11 @@ where
     #[tracing::instrument(
         name = "resume_sandbox",
         skip(self, volumes),
-        fields(sandbox_id = %sandbox_id, timeout = ?timeout)
+        fields(
+            sandbox_id = %sandbox_id,
+            timeout = ?timeout,
+            preloop_attrs = tracing::field::Empty
+        )
     )]
     async fn resume_sandbox_inner(
         self: Arc<Self>,
@@ -2197,6 +2211,7 @@ where
             .get(&sandbox_id)
             .await?
             .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
+        record_preloop_attrs(metadata.user_metadata.as_ref());
 
         // If another resume is in progress, wait for it to complete and
         // re-evaluate the resulting stable state.
@@ -2558,7 +2573,7 @@ where
     #[tracing::instrument(
         name = "capture_snapshot",
         skip(self),
-        fields(sandbox_id = %sandbox_id)
+        fields(sandbox_id = %sandbox_id, preloop_attrs = tracing::field::Empty)
     )]
     async fn capture_snapshot_inner(
         self: Arc<Self>,
@@ -2587,6 +2602,7 @@ where
                 return Err(OrchestratorError::SandboxNotFound(sandbox_id));
             }
         };
+        record_preloop_attrs(metadata.user_metadata.as_ref());
 
         info!("snapshot captured");
         Ok(SnapshotCaptureResult {
@@ -2662,12 +2678,11 @@ where
         Ok(())
     }
 
-    /// Merge user metadata into a sandbox, setting or overwriting the given
-    /// keys.
-    ///
-    /// No key is ever removed, so the same request applied twice leaves the
-    /// sandbox with the same metadata. The in-memory store is updated first so
-    /// listings reflect the change immediately. A sandbox with a persisted
+    /// Merge user metadata into a sandbox. The keys in `remove` are deleted
+    /// first, then the keys in `metadata` are set or overwritten, so a key in
+    /// both ends up set. Keys in neither keep their values, so repeating the
+    /// same request leaves the sandbox unchanged. The in-memory store is updated
+    /// first so listings reflect the change immediately. A sandbox with a persisted
     /// record (that is, a paused one) then has that record rewritten with the
     /// persister's configured durability; if the write fails the in-memory
     /// change is rolled back, so a caller that sees an error never observes the
@@ -2680,7 +2695,10 @@ where
         &self,
         sandbox_id: SandboxId,
         metadata: &HashMap<String, String>,
+        remove: &[String],
     ) -> Result<SandboxMetadata> {
+        validate_remove_keys(remove)
+            .map_err(|reason| OrchestratorError::InvalidMetadata { sandbox_id, reason })?;
         let _merge = self.metadata_merge.lock().await;
         // `update_if_state` cannot fail the closure, so a rejected merge leaves
         // the stored metadata untouched and records why.
@@ -2689,6 +2707,9 @@ where
             .store
             .update_if_state(&sandbox_id, METADATA_UPDATABLE_STATES, |stored| {
                 let mut merged = stored.user_metadata.clone().unwrap_or_default();
+                for key in remove {
+                    merged.remove(key);
+                }
                 merged.extend(
                     metadata
                         .iter()
@@ -4042,6 +4063,11 @@ const MAX_USER_METADATA_ENTRIES: usize = 64;
 const MAX_USER_METADATA_KEY_BYTES: usize = 128;
 const MAX_USER_METADATA_VALUE_BYTES: usize = 1024;
 
+/// Upper bound on a key in a merge's `remove` list. Removal adds nothing to the
+/// metadata, so it accepts keys over the 128-byte key limit: a key stored before
+/// the limits existed can still be deleted.
+const MAX_REMOVE_KEY_BYTES: usize = 4096;
+
 pub(crate) fn validate_user_metadata(
     metadata: &HashMap<String, String>,
 ) -> std::result::Result<(), String> {
@@ -4066,6 +4092,93 @@ pub(crate) fn validate_user_metadata(
         }
     }
     Ok(())
+}
+
+/// Key prefix of the job-identity labels a claiming service stamps onto a
+/// sandbox. They describe one claim, so fork children and snapshot records never
+/// carry them; the lifecycle logs carry them for operator correlation.
+const PRELOOP_ATTR_PREFIX: &str = "preloop.attr.";
+
+fn is_preloop_attr(key: &str) -> bool {
+    key.starts_with(PRELOOP_ATTR_PREFIX)
+}
+
+/// Checks the keys of a merge's `remove` list: at most
+/// `MAX_USER_METADATA_ENTRIES` keys, each non-empty and at most
+/// `MAX_REMOVE_KEY_BYTES` bytes.
+fn validate_remove_keys(remove: &[String]) -> std::result::Result<(), String> {
+    if remove.len() > MAX_USER_METADATA_ENTRIES {
+        return Err(format!(
+            "remove lists {} keys, the limit is {MAX_USER_METADATA_ENTRIES}",
+            remove.len()
+        ));
+    }
+    for key in remove {
+        if key.is_empty() {
+            return Err("remove key is empty".to_string());
+        }
+        if key.len() > MAX_REMOVE_KEY_BYTES {
+            return Err(format!(
+                "remove key is {} bytes, the limit is {MAX_REMOVE_KEY_BYTES}",
+                key.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `metadata` without its job-identity labels. Fork children and snapshot
+/// records use this: each describes a different claim than the one that set
+/// the labels.
+pub(crate) fn without_preloop_attrs(
+    metadata: Option<&HashMap<String, String>>,
+) -> Option<HashMap<String, String>> {
+    metadata.map(|metadata| {
+        metadata
+            .iter()
+            .filter(|(key, _)| !is_preloop_attr(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    })
+}
+
+/// Renders the job-identity labels among `entries` as space-separated
+/// `key=value` pairs sorted by key, or `None` when there are none. Other keys
+/// never reach the logs.
+pub(crate) fn preloop_attrs_log_value<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let mut attrs: Vec<(&str, &str)> = entries
+        .into_iter()
+        .filter(|(key, _)| is_preloop_attr(key))
+        .collect();
+    if attrs.is_empty() {
+        return None;
+    }
+    attrs.sort_unstable();
+    Some(
+        attrs
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// Records the job-identity labels of `metadata` on the current lifecycle
+/// span, so the log lines the operation emits carry them. Spans without a
+/// `preloop_attrs` field ignore the record.
+fn record_preloop_attrs(metadata: Option<&HashMap<String, String>>) {
+    let attrs = metadata.and_then(|metadata| {
+        preloop_attrs_log_value(
+            metadata
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+    });
+    if let Some(attrs) = attrs {
+        tracing::Span::current().record("preloop_attrs", attrs.as_str());
+    }
 }
 
 /// Maps a store rejection of a metadata merge. A sandbox that left the

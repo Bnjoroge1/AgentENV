@@ -2268,7 +2268,7 @@ async fn merge_metadata_sets_overwrites_and_is_idempotent() -> Result<()> {
     ]);
 
     let merged = orchestrator
-        .merge_sandbox_metadata(created.id, &patch)
+        .merge_sandbox_metadata(created.id, &patch, &[])
         .await?;
 
     let expected = HashMap::from([
@@ -2280,7 +2280,7 @@ async fn merge_metadata_sets_overwrites_and_is_idempotent() -> Result<()> {
 
     // Replaying the same body changes nothing.
     let repeated = orchestrator
-        .merge_sandbox_metadata(created.id, &patch)
+        .merge_sandbox_metadata(created.id, &patch, &[])
         .await?;
     assert_eq!(repeated.user_metadata, Some(expected.clone()));
 
@@ -2327,6 +2327,7 @@ async fn merge_metadata_on_a_paused_sandbox_survives_a_restart() -> Result<()> {
             .merge_sandbox_metadata(
                 created.id,
                 &HashMap::from([("owner".to_string(), "preloop".to_string())]),
+                &[],
             )
             .await?;
         created.id
@@ -2368,6 +2369,7 @@ async fn merge_metadata_rolls_back_when_persistence_fails() -> Result<()> {
         .merge_sandbox_metadata(
             created.id,
             &HashMap::from([("owner".to_string(), "preloop".to_string())]),
+            &[],
         )
         .await
         .expect_err("a metadata merge must fail when it cannot be persisted");
@@ -2409,7 +2411,7 @@ async fn merge_metadata_rejects_unknown_and_transitional_sandboxes() -> Result<(
 
     let missing = SandboxId::new();
     let error = orchestrator
-        .merge_sandbox_metadata(missing, &patch)
+        .merge_sandbox_metadata(missing, &patch, &[])
         .await
         .expect_err("an unknown sandbox cannot take metadata");
     assert!(matches!(error, OrchestratorError::SandboxNotFound(id) if id == missing));
@@ -2424,7 +2426,7 @@ async fn merge_metadata_rejects_unknown_and_transitional_sandboxes() -> Result<(
             .update_state_if_state(&created.id, state, &[SandboxState::Running])
             .await?;
         let error = orchestrator
-            .merge_sandbox_metadata(created.id, &patch)
+            .merge_sandbox_metadata(created.id, &patch, &[])
             .await
             .expect_err("a transitional sandbox cannot take metadata");
         assert!(
@@ -2457,7 +2459,11 @@ async fn merge_metadata_enforces_the_metadata_limits() -> Result<()> {
     // Boundary values are accepted: a 128-byte key with a 1024-byte value.
     let long_key = "k".repeat(128);
     orchestrator
-        .merge_sandbox_metadata(created.id, &HashMap::from([(long_key, "v".repeat(1024))]))
+        .merge_sandbox_metadata(
+            created.id,
+            &HashMap::from([(long_key, "v".repeat(1024))]),
+            &[],
+        )
         .await?;
 
     for (patch, expected) in [
@@ -2471,7 +2477,7 @@ async fn merge_metadata_enforces_the_metadata_limits() -> Result<()> {
         ),
     ] {
         let error = orchestrator
-            .merge_sandbox_metadata(created.id, &patch)
+            .merge_sandbox_metadata(created.id, &patch, &[])
             .await
             .expect_err("an over-limit metadata merge must be rejected");
         assert!(
@@ -2486,7 +2492,7 @@ async fn merge_metadata_enforces_the_metadata_limits() -> Result<()> {
         .map(|index| (format!("key-{index}"), "value".to_string()))
         .collect();
     orchestrator
-        .merge_sandbox_metadata(created.id, &fills_the_limit)
+        .merge_sandbox_metadata(created.id, &fills_the_limit, &[])
         .await?;
     let stored = orchestrator
         .get_sandbox(&created.id)
@@ -2501,12 +2507,355 @@ async fn merge_metadata_enforces_the_metadata_limits() -> Result<()> {
         .merge_sandbox_metadata(
             created.id,
             &HashMap::from([("overflow".to_string(), "value".to_string())]),
+            &[],
         )
         .await
         .expect_err("a metadata merge past the entry limit must be rejected");
     assert!(matches!(error, OrchestratorError::InvalidMetadata { .. }));
     assert!(error.to_string().contains("65 entries"), "{error}");
     Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_removes_keys_before_setting_them() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        RecordingPersister::default(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "pool"), ("owner", "old")],
+        ))
+        .await?;
+
+    // A key listed in both `remove` and `metadata` ends up set.
+    let merged = orchestrator
+        .merge_sandbox_metadata(
+            created.id,
+            &HashMap::from([("owner".to_string(), "new".to_string())]),
+            &["owner".to_string(), "team".to_string()],
+        )
+        .await?;
+
+    assert_eq!(
+        merged.user_metadata,
+        Some(HashMap::from([("owner".to_string(), "new".to_string())]))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_ignores_removing_keys_that_are_not_set() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        RecordingPersister::default(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "pool")]))
+        .await?;
+    let expected = HashMap::from([("team".to_string(), "pool".to_string())]);
+
+    for _ in 0..2 {
+        let merged = orchestrator
+            .merge_sandbox_metadata(created.id, &HashMap::new(), &["never-set".to_string()])
+            .await?;
+        assert_eq!(merged.user_metadata, Some(expected.clone()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_validates_remove_keys() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    persister.clear_calls();
+
+    // Removal keys must be non-empty and at most 4096 bytes. They are not held
+    // to the 128-byte limit of stored keys, so an oversized key can be deleted.
+    for (remove, expected) in [
+        (vec![String::new()], "remove key is empty"),
+        (
+            vec!["k".repeat(4097)],
+            "remove key is 4097 bytes, the limit is 4096",
+        ),
+    ] {
+        let error = orchestrator
+            .merge_sandbox_metadata(created.id, &HashMap::new(), &remove)
+            .await
+            .expect_err("an invalid remove key must be rejected");
+        assert!(
+            matches!(error, OrchestratorError::InvalidMetadata { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    assert!(
+        persister.calls().is_empty(),
+        "rejected removals must not persist"
+    );
+
+    // The bound itself is accepted, and a key that is not set is a no-op.
+    orchestrator
+        .merge_sandbox_metadata(created.id, &HashMap::new(), &["k".repeat(4096)])
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_caps_the_remove_list_at_the_entry_limit() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        RecordingPersister::default(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let removals: Vec<String> = (0..65).map(|index| format!("key-{index}")).collect();
+
+    let error = orchestrator
+        .merge_sandbox_metadata(created.id, &HashMap::new(), &removals)
+        .await
+        .expect_err("a remove list past the entry limit must be rejected");
+    assert!(matches!(error, OrchestratorError::InvalidMetadata { .. }));
+    assert!(
+        error.to_string().contains("remove lists 65 keys"),
+        "{error}"
+    );
+
+    orchestrator
+        .merge_sandbox_metadata(created.id, &HashMap::new(), &removals[..64])
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_removes_a_legacy_oversized_key_so_later_merges_succeed() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        RecordingPersister::default(),
+    );
+    // Orchestrator create does not limit metadata; the API does. This sandbox
+    // stands in for one created before the limits were enforced.
+    let legacy_key = "legacy-".repeat(20);
+    assert!(legacy_key.len() > 128);
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[(legacy_key.as_str(), "old"), ("team", "pool")],
+        ))
+        .await?;
+    let owner = HashMap::from([("owner".to_string(), "preloop".to_string())]);
+
+    let error = orchestrator
+        .merge_sandbox_metadata(created.id, &owner, &[])
+        .await
+        .expect_err("merges fail while the oversized key is stored");
+    assert!(
+        matches!(error, OrchestratorError::InvalidMetadata { .. }),
+        "unexpected error: {error}"
+    );
+
+    orchestrator
+        .merge_sandbox_metadata(
+            created.id,
+            &HashMap::new(),
+            std::slice::from_ref(&legacy_key),
+        )
+        .await?;
+
+    let merged = orchestrator
+        .merge_sandbox_metadata(created.id, &owner, &[])
+        .await?;
+    assert_eq!(
+        merged.user_metadata,
+        Some(HashMap::from([
+            ("owner".to_string(), "preloop".to_string()),
+            ("team".to_string(), "pool".to_string()),
+        ]))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_removal_survives_a_pause_and_restart() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+
+    let sandbox_id = {
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::new(),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        let created = orchestrator
+            .create_sandbox(create_request(
+                Some(60),
+                &[("team", "pool"), ("preloop.attr.run", "run-1")],
+            ))
+            .await?;
+        orchestrator.pause_sandbox(created.id).await?;
+        orchestrator
+            .merge_sandbox_metadata(
+                created.id,
+                &HashMap::new(),
+                &["preloop.attr.run".to_string()],
+            )
+            .await?;
+        created.id
+    };
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let restored = restarted
+        .get_sandbox(&sandbox_id)
+        .await?
+        .expect("paused sandbox should be restored after a restart");
+    assert_eq!(
+        restored.user_metadata,
+        Some(HashMap::from([("team".to_string(), "pool".to_string())]))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_metadata_counts_the_merged_map_after_removals() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        RecordingPersister::default(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let fills_the_limit: HashMap<String, String> = (0..64)
+        .map(|index| (format!("key-{index}"), "value".to_string()))
+        .collect();
+    orchestrator
+        .merge_sandbox_metadata(created.id, &fills_the_limit, &[])
+        .await?;
+
+    let one_more = HashMap::from([("extra".to_string(), "value".to_string())]);
+    let error = orchestrator
+        .merge_sandbox_metadata(created.id, &one_more, &[])
+        .await
+        .expect_err("a 65th entry must be rejected");
+    assert!(matches!(error, OrchestratorError::InvalidMetadata { .. }));
+
+    // Removing a key in the same request makes room for the new one.
+    let merged = orchestrator
+        .merge_sandbox_metadata(created.id, &one_more, &["key-0".to_string()])
+        .await?;
+    assert_eq!(
+        merged.user_metadata.map(|metadata| metadata.len()),
+        Some(64)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_children_do_not_inherit_preloop_attr_labels() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(MockOperation::Build, MockAction::Succeed);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(Arc::clone(&behavior)))
+            .await;
+    let source = orchestrator
+        .create_sandbox(create_request(Some(60), &[("team", "batch")]))
+        .await?;
+    orchestrator
+        .merge_sandbox_metadata(
+            source.id,
+            &HashMap::from([
+                ("preloop.attr.run".to_string(), "run-1".to_string()),
+                ("preloop.attr.job".to_string(), "job-1".to_string()),
+            ]),
+            &[],
+        )
+        .await?;
+
+    let outcomes = orchestrator
+        .fork_sandbox(source.id, 2, NewTimeout::UseExisting)
+        .await?;
+    let children = outcomes.into_iter().collect::<StdResult<Vec<_>, _>>()?;
+    assert_eq!(children.len(), 2);
+    for child in &children {
+        // Ordinary labels still follow the fork; the claim's labels do not.
+        assert_eq!(
+            child.user_metadata,
+            Some(HashMap::from([("team".to_string(), "batch".to_string())]))
+        );
+    }
+
+    let source_after = orchestrator
+        .get_sandbox(&source.id)
+        .await?
+        .expect("source sandbox should remain after the fork");
+    assert_eq!(
+        source_after
+            .user_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("preloop.attr.run"))
+            .map(String::as_str),
+        Some("run-1")
+    );
+    Ok(())
+}
+
+#[test]
+fn preloop_attr_labels_are_selected_by_prefix() {
+    let metadata = HashMap::from([
+        ("preloop.attr.run".to_string(), "run-1".to_string()),
+        ("preloop.attr.attempt".to_string(), "2".to_string()),
+        // Shares a stem with the prefix but is not under it.
+        ("preloop.attributes".to_string(), "kept".to_string()),
+        ("team".to_string(), "pool".to_string()),
+    ]);
+
+    assert_eq!(
+        preloop_attrs_log_value(
+            metadata
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+        )
+        .as_deref(),
+        Some("preloop.attr.attempt=2 preloop.attr.run=run-1")
+    );
+    assert_eq!(
+        preloop_attrs_log_value(std::iter::empty::<(&str, &str)>()),
+        None
+    );
+    assert_eq!(
+        without_preloop_attrs(Some(&metadata)),
+        Some(HashMap::from([
+            ("preloop.attributes".to_string(), "kept".to_string()),
+            ("team".to_string(), "pool".to_string()),
+        ]))
+    );
+    assert_eq!(without_preloop_attrs(None), None);
 }
 
 #[tokio::test]
@@ -2534,7 +2883,7 @@ async fn merge_metadata_concurrent_merges_all_survive_a_restart() -> Result<()> 
             let orchestrator = &orchestrator;
             async move {
                 orchestrator
-                    .merge_sandbox_metadata(created.id, &patch)
+                    .merge_sandbox_metadata(created.id, &patch, &[])
                     .await
             }
         });
@@ -2590,6 +2939,7 @@ async fn merge_metadata_on_a_running_sandbox_is_persisted_by_a_shutdown_pause() 
             .merge_sandbox_metadata(
                 created.id,
                 &HashMap::from([("owner".to_string(), "preloop".to_string())]),
+                &[],
             )
             .await?;
         // A running sandbox has no persisted record of its own. Shutdown pauses

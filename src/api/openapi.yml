@@ -222,12 +222,26 @@ components:
 
     SandboxMetadataUpdate:
       type: object
-      description: Metadata keys to set on a sandbox. The keys are merged into the sandbox's existing metadata; keys that are not listed keep their current values and none are removed. The merged map must satisfy the SandboxMetadata limits (64 entries, 128-byte keys, 1024-byte values) or the request is rejected with 400.
+      description: >
+        Metadata changes for a sandbox. The keys in `remove` are deleted first,
+        then the keys in `metadata` are set or overwritten, so a key listed in
+        both ends up set. Keys listed in neither keep their current values.
+        Removing a key that is not set is a no-op. Each key in `metadata` must be
+        at most 128 bytes and each value at most 1024 bytes. Each key in `remove`
+        must be non-empty and at most 4096 bytes, and the `remove` list holds at
+        most 64 keys. The merged map holds at most 64 entries. Otherwise the
+        request is rejected with 400.
       required:
         - metadata
       properties:
         metadata:
           $ref: "#/components/schemas/SandboxMetadata"
+        remove:
+          type: array
+          maxItems: 64
+          description: Keys to delete from the sandbox's metadata before metadata is applied.
+          items:
+            type: string
 
     SandboxState:
       type: string
@@ -3546,10 +3560,11 @@ paths:
     patch:
       summary: Merge sandbox metadata
       description: >
-        Set or overwrite the given metadata keys on a running or paused
-        sandbox. Keys that are not in the request keep their current values and
-        no key is ever removed, so repeating the same request leaves the
-        sandbox unchanged. For a paused sandbox the merged metadata is written
+        Apply the request to a running or paused sandbox: the keys in `remove`
+        are deleted, then the keys in `metadata` are set or overwritten. Keys
+        that are not in the request keep their current values, so repeating the
+        same request leaves the sandbox unchanged. For a paused sandbox the
+        merged metadata is written
         to its persisted record, and synced, before the response is returned.
         A running sandbox has no persisted record until it is paused; the pause
         persists its merged metadata, including the pause that server shutdown

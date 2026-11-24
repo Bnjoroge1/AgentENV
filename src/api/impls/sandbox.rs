@@ -8,15 +8,16 @@ use axum_extra::extract::CookieJar;
 use headers::Host;
 use http::Method;
 
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::cfg::ConfigManager;
 use crate::image::ResolvedBlockImage;
 use crate::orchestrator::{
-    validate_user_metadata, CreateSandboxRequest, NewTimeout, OrchestratorError,
-    ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource, SandboxListFilter,
-    SandboxMetadata, SandboxOperation, SandboxState, SandboxTimeoutAction, UsageReadFailure,
+    preloop_attrs_log_value, validate_user_metadata, without_preloop_attrs, CreateSandboxRequest,
+    NewTimeout, OrchestratorError, ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource,
+    SandboxListFilter, SandboxMetadata, SandboxOperation, SandboxState, SandboxTimeoutAction,
+    UsageReadFailure,
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::sandbox::custom_extension::HookStatusError;
@@ -2612,14 +2613,28 @@ impl Sandboxes<()> for ApiImpl {
             ));
         };
 
+        let remove = body.remove.as_deref().unwrap_or_default();
+        let attrs = preloop_attrs_log_value(
+            body.metadata
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .chain(
+                    remove
+                        .iter()
+                        .filter(|key| !body.metadata.contains_key(*key))
+                        .map(|key| (key.as_str(), "<removed>")),
+                ),
+        )
+        .unwrap_or_default();
         match self
             .orchestrator
-            .merge_sandbox_metadata(sandbox_id, &body.metadata)
+            .merge_sandbox_metadata(sandbox_id, &body.metadata, remove)
             .await
         {
-            Ok(_) => Ok(
-                SandboxesSandboxIdMetadataPatchResponse::Status204_SuccessfullyMergedTheSandboxMetadata,
-            ),
+            Ok(_) => {
+                info!(sandbox_id = %sandbox_id, preloop_attrs = %attrs, "sandbox metadata merged");
+                Ok(SandboxesSandboxIdMetadataPatchResponse::Status204_SuccessfullyMergedTheSandboxMetadata)
+            }
             Err(OrchestratorError::SandboxNotFound(id)) => Ok(
                 SandboxesSandboxIdMetadataPatchResponse::Status404_NotFound(sandbox_not_found(id)),
             ),
@@ -2860,7 +2875,9 @@ impl Sandboxes<()> for ApiImpl {
             alias,
             source: SnapshotPublishSource::Sandbox {
                 source_sandbox_id: capture.metadata.id.to_string(),
-                source_sandbox_metadata: capture.metadata.user_metadata.clone(),
+                source_sandbox_metadata: without_preloop_attrs(
+                    capture.metadata.user_metadata.as_ref(),
+                ),
             },
             context: capture.metadata.context.clone(),
             startup: capture.metadata.startup.clone(),
@@ -4699,6 +4716,80 @@ mod async_operation_tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("operation did not finish");
+    }
+
+    #[tokio::test]
+    async fn sandbox_snapshots_omit_preloop_attr_labels() -> Result<()> {
+        let (_root, api) = api_with(Arc::new(MockBehavior::new())).await?;
+        let operation = accepted(create_async(&api, &template_body(None)).await);
+        until_finished(&api, &operation.sandbox_id).await;
+        let sandbox_id =
+            SandboxId::parse_str(&operation.sandbox_id).expect("sandbox ids are UUIDs");
+        api.orchestrator()
+            .merge_sandbox_metadata(
+                sandbox_id,
+                &std::collections::HashMap::from([
+                    ("team".to_string(), "pool".to_string()),
+                    ("preloop.attr.run".to_string(), "run-1".to_string()),
+                ]),
+                &[],
+            )
+            .await?;
+
+        let response = api
+            .sandboxes_sandbox_id_snapshots_post(
+                &Method::POST,
+                &host(),
+                &CookieJar::new(),
+                &Claims,
+                &models::SandboxesSandboxIdSnapshotsPostPathParams {
+                    sandbox_id: operation.sandbox_id.clone(),
+                },
+                &models::SandboxSnapshotRequest { name: None },
+            )
+            .await
+            .expect("handler");
+        let SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotRecordCreated(info) =
+            response
+        else {
+            panic!("expected the snapshot record to be created");
+        };
+
+        // The pending record is written before the 201 answers, so it is readable now.
+        let record = api
+            .snapshot_manager
+            .get(&info.snapshot_id)
+            .await?
+            .expect("the snapshot record exists once the request answers");
+        let crate::snapshot::SnapshotSource::Sandbox {
+            source_sandbox_metadata,
+            ..
+        } = &record.source
+        else {
+            panic!("a sandbox snapshot records its source sandbox");
+        };
+        assert_eq!(
+            source_sandbox_metadata,
+            &Some(std::collections::HashMap::from([(
+                "team".to_string(),
+                "pool".to_string()
+            )]))
+        );
+
+        // The sandbox keeps its labels: only the snapshot record omits them.
+        let kept = api
+            .orchestrator()
+            .get_sandbox(&sandbox_id)
+            .await?
+            .expect("the sandbox survives its snapshot");
+        assert_eq!(
+            kept.user_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("preloop.attr.run"))
+                .map(String::as_str),
+            Some("run-1")
+        );
+        Ok(())
     }
 
     #[tokio::test]

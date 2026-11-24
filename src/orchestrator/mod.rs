@@ -15,8 +15,8 @@ pub use persistence::{
     SandboxPersistenceError, SandboxPersister,
 };
 pub use proxy::{ProxyLookupResult, ProxyTarget};
-pub(crate) use service::validate_user_metadata;
 pub use service::Orchestrator;
+pub(crate) use service::{preloop_attrs_log_value, validate_user_metadata, without_preloop_attrs};
 pub use store::{
     InMemoryMetadataStore, MetadataStore, NewTimeout, SandboxListFilter, SandboxMetadata,
     SandboxTimeoutAction,

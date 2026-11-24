@@ -3357,6 +3357,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sandbox_metadata_patch_removes_keys_before_setting_them() {
+        let sandbox_id = SandboxId::new();
+        let api = build_api().await;
+        api.orchestrator()
+            .set_proxy_target_for_test(
+                sandbox_id,
+                ProxyTarget::new(Ipv4Addr::LOCALHOST),
+                crate::orchestrator::SandboxState::Running,
+            )
+            .await;
+        api.orchestrator()
+            .merge_sandbox_metadata(
+                sandbox_id,
+                &std::collections::HashMap::from([
+                    ("team".to_string(), "pool".to_string()),
+                    ("preloop.attr.run".to_string(), "run-1".to_string()),
+                ]),
+                &[],
+            )
+            .await
+            .unwrap();
+        let app = server::new(api.clone());
+
+        // `owner` is in both lists, so it ends up set.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/sandboxes/{sandbox_id}/metadata"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header(API_KEY_HEADER, TEST_API_KEY)
+                    .body(Body::from(
+                        r#"{"metadata": {"owner": "preloop"}, "remove": ["team", "preloop.attr.run", "owner"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let stored = api
+            .orchestrator()
+            .get_sandbox(&sandbox_id)
+            .await
+            .unwrap()
+            .expect("sandbox should remain after the merge");
+        assert_eq!(
+            stored.user_metadata,
+            Some(std::collections::HashMap::from([(
+                "owner".to_string(),
+                "preloop".to_string()
+            )]))
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_metadata_patch_answers_bad_bodies_and_unknown_sandboxes() {
+        let sandbox_id = SandboxId::new();
+        let api = build_api().await;
+        api.orchestrator()
+            .set_proxy_target_for_test(
+                sandbox_id,
+                ProxyTarget::new(Ipv4Addr::LOCALHOST),
+                crate::orchestrator::SandboxState::Running,
+            )
+            .await;
+        let app = server::new(api);
+        let patch = |sandbox: SandboxId, body: String| {
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/sandboxes/{sandbox}/metadata"))
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header(API_KEY_HEADER, TEST_API_KEY)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let too_many_removals = (0..65)
+            .map(|index| format!("\"key-{index}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let cases = [
+            // A JSON null is not a removal; it is rejected as it was before `remove` existed.
+            (
+                sandbox_id,
+                r#"{"metadata": {"team": null}}"#.to_string(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                sandbox_id,
+                format!(r#"{{"metadata": {{}}, "remove": [{too_many_removals}]}}"#),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                sandbox_id,
+                r#"{"metadata": {}, "remove": [""]}"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                SandboxId::new(),
+                r#"{"metadata": {"team": "pool"}}"#.to_string(),
+                StatusCode::NOT_FOUND,
+            ),
+        ];
+        for (sandbox, body, expected) in cases {
+            let response = app.clone().oneshot(patch(sandbox, body)).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn creates_reject_metadata_over_the_merge_limits() {
         let app = server::new(build_api().await);
         let metadata: serde_json::Map<String, Value> = (0..65)

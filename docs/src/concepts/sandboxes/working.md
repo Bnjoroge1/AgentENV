@@ -247,10 +247,18 @@ curl -X PATCH http://127.0.0.1:8000/sandboxes/<sandbox-id>/metadata \
   -d '{"metadata": {"owner": "preloop", "pool": "batch-7"}}'
 ```
 
-The body merges. The listed keys are set or overwritten, every other key keeps
-its value, and no key is ever removed. Replaying the same body leaves the
-sandbox unchanged. Listings and the `?metadata=key=value` filter reflect the
-new values immediately.
+The body merges. The keys in `remove` are deleted first, then the keys in
+`metadata` are set or overwritten, so a key listed in both ends up set. Every
+other key keeps its value. Replaying the same body leaves the sandbox unchanged.
+Listings and the `?metadata=key=value` filter reflect the new values immediately.
+
+Keys with the `preloop.attr.` prefix are job-identity labels, such as the run,
+job and attempt that claimed a sandbox. They persist through pause and resume
+like any other key, and the create, pause, resume, fork, snapshot and delete
+lifecycle spans record them in a `preloop_attrs` log field, and the PATCH handler
+logs the labels it applies, showing a removed label as `<removed>`. A fork child
+does not inherit them, and a snapshot does not record them, because each
+describes a different claim.
 
 Durability depends on the sandbox state. For a paused sandbox, the merged
 metadata is written to its persisted record before the `204` returns. The write
@@ -268,9 +276,10 @@ merge is rolled back and the request answers `500`.
 
 The metadata map is limited to 64 entries, with keys of at most 128 bytes and
 values of at most 1024 bytes. A create request that exceeds any of them answers
-`400`, as does a merge whose result would. Sandboxes created before the limits
-were enforced may already hold larger metadata, and metadata cannot be removed,
-so such a sandbox answers `400` to every merge.
+`400`, and so does a merge whose result would exceed them. The `remove` list holds
+at most 64 keys, each non-empty and at most 4096 bytes. Sandboxes created before
+the limits were enforced may already hold larger metadata; until their oversized
+keys are removed with `remove`, every merge that leaves them in place answers `400`.
 
 This route requires the normal control-plane API key and is never proxied to
 the sandbox.
