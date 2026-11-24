@@ -3264,7 +3264,7 @@ pub struct ListedSandbox {
     #[validate(range(min = 0u32))]
     pub disk_size_mb: u32,
 
-    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400. Keys with the `preloop.attr.` prefix are the reserved attribution namespace: they identify the claim, such as the run, job and attempt, that holds the sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale instead of merging them, so labels of a previous claim never outlive it.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4079,7 +4079,7 @@ pub struct NewColdSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<models::SandboxNetworkConfig>,
 
-    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400. Keys with the `preloop.attr.` prefix are the reserved attribution namespace: they identify the claim, such as the run, job and attempt, that holds the sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale instead of merging them, so labels of a previous claim never outlive it.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4675,7 +4675,7 @@ pub struct NewSandbox {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<models::SandboxNetworkConfig>,
 
-    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400. Keys with the `preloop.attr.` prefix are the reserved attribution namespace: they identify the claim, such as the run, job and attempt, that holds the sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale instead of merging them, so labels of a previous claim never outlive it.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5043,7 +5043,7 @@ pub struct NewSandboxV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<models::SandboxNetworkConfig>,
 
-    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400. Keys with the `preloop.attr.` prefix are the reserved attribution namespace: they identify the claim, such as the run, job and attempt, that holds the sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale instead of merging them, so labels of a previous claim never outlive it.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6678,6 +6678,12 @@ pub struct ResumedSandbox {
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
+
+    /// Attribution labels for the claim this resume starts. Only keys in the reserved `preloop.attr.` namespace are accepted; any other key is rejected with 400. The stored keys under that prefix are replaced wholesale by this map, so labels of a previous claim never carry into the new one, while stored keys outside the prefix keep their values. The labels are written in the resume's own record update, before the sandbox starts, so the acquire path makes one durable write instead of a resume followed by a metadata update. Omit this field to resume with the sandbox's stored metadata unchanged. The resulting map obeys the `SandboxMetadata` limits, and the response carries the stored metadata.
+    #[serde(rename = "metadata")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<std::collections::HashMap<String, String>>,
 }
 
 impl ResumedSandbox {
@@ -6686,6 +6692,7 @@ impl ResumedSandbox {
         ResumedSandbox {
             timeout: Some(15),
             volume_mounts: None,
+            metadata: None,
         }
     }
 }
@@ -6700,6 +6707,8 @@ impl std::fmt::Display for ResumedSandbox {
                 .as_ref()
                 .map(|timeout| ["timeout".to_string(), timeout.to_string()].join(",")),
             // Skipping volumeMounts in query parameter serialization
+
+            // Skipping metadata in query parameter serialization
         ];
 
         write!(
@@ -6723,6 +6732,7 @@ impl std::str::FromStr for ResumedSandbox {
         struct IntermediateRep {
             pub timeout: Vec<u32>,
             pub volume_mounts: Vec<Vec<models::SandboxVolumeMount>>,
+            pub metadata: Vec<std::collections::HashMap<String, String>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -6754,6 +6764,12 @@ impl std::str::FromStr for ResumedSandbox {
                                 .to_string(),
                         );
                     }
+                    "metadata" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in ResumedSandbox"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing ResumedSandbox".to_string(),
@@ -6770,6 +6786,7 @@ impl std::str::FromStr for ResumedSandbox {
         std::result::Result::Ok(ResumedSandbox {
             timeout: intermediate_rep.timeout.into_iter().next(),
             volume_mounts: intermediate_rep.volume_mounts.into_iter().next(),
+            metadata: intermediate_rep.metadata.into_iter().next(),
         })
     }
 }
@@ -6864,6 +6881,12 @@ pub struct Sandbox {
     #[serde(default = "default_optional_nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<Nullable<String>>,
+
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400. Keys with the `preloop.attr.` prefix are the reserved attribution namespace: they identify the claim, such as the run, job and attempt, that holds the sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale instead of merging them, so labels of a previous claim never outlive it.
+    #[serde(rename = "metadata")]
+    #[validate(custom(function = "check_xss_map_string"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<std::collections::HashMap<String, String>>,
 }
 
 impl Sandbox {
@@ -6883,6 +6906,7 @@ impl Sandbox {
             envd_access_token: None,
             traffic_access_token: None,
             domain: None,
+            metadata: None,
         }
     }
 }
@@ -6927,6 +6951,7 @@ impl std::fmt::Display for Sandbox {
                 ]
                 .join(",")
             }),
+            // Skipping metadata in query parameter serialization
         ];
 
         write!(
@@ -6956,6 +6981,7 @@ impl std::str::FromStr for Sandbox {
             pub envd_access_token: Vec<String>,
             pub traffic_access_token: Vec<String>,
             pub domain: Vec<String>,
+            pub metadata: Vec<std::collections::HashMap<String, String>>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -7013,6 +7039,12 @@ impl std::str::FromStr for Sandbox {
                                 .to_string(),
                         );
                     }
+                    "metadata" => {
+                        return std::result::Result::Err(
+                            "Parsing a container in this style is not supported in Sandbox"
+                                .to_string(),
+                        );
+                    }
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing Sandbox".to_string(),
@@ -7055,6 +7087,7 @@ impl std::str::FromStr for Sandbox {
             domain: std::result::Result::Err(
                 "Nullable types not supported in Sandbox".to_string(),
             )?,
+            metadata: intermediate_rep.metadata.into_iter().next(),
         })
     }
 }
@@ -7343,7 +7376,7 @@ pub struct SandboxDetail {
     #[validate(range(min = 0u32))]
     pub disk_size_mb: u32,
 
-    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400. Keys with the `preloop.attr.` prefix are the reserved attribution namespace: they identify the claim, such as the run, job and attempt, that holds the sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale instead of merging them, so labels of a previous claim never outlive it.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8573,11 +8606,11 @@ impl std::convert::TryFrom<HeaderValue> for header::IntoHeaderValue<SandboxLogsV
     }
 }
 
-/// Metadata changes for a sandbox. The keys in `remove` are deleted first, then the keys in `metadata` are set or overwritten, so a key listed in both ends up set. Keys listed in neither keep their current values. Removing a key that is not set is a no-op. Each key in `metadata` must be at most 128 bytes and each value at most 1024 bytes. Each key in `remove` must be non-empty and at most 4096 bytes, and the `remove` list holds at most 64 keys. The merged map holds at most 64 entries. Otherwise the request is rejected with 400.
+/// Metadata changes for a sandbox. The keys in `remove` are deleted first, then the keys in `metadata` are set or overwritten, so a key listed in both ends up set. Keys listed in neither keep their current values. Removing a key that is not set is a no-op. Each key in `metadata` must be at most 128 bytes and each value at most 1024 bytes. Each key in `remove` must be non-empty and at most 4096 bytes, and the `remove` list holds at most 64 keys. The merged map holds at most 64 entries, except that a request which only removes keys (an empty `metadata`) may leave the map above the limit as long as the result is smaller than the stored map: removals never add entries, so a map that predates the limits can still be shrunk batch by batch. Otherwise the request is rejected with 400.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxMetadataUpdate {
-    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400.
+    /// Metadata of the sandbox. A sandbox's metadata map is limited to 64 entries, with keys of at most 128 bytes and values of at most 1024 bytes. The limits are enforced both when the sandbox is created and when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose metadata exceeds them is rejected with 400. Keys with the `preloop.attr.` prefix are the reserved attribution namespace: they identify the claim, such as the run, job and attempt, that holds the sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale instead of merging them, so labels of a previous claim never outlive it.
     #[serde(rename = "metadata")]
     #[validate(custom(function = "check_xss_map_string"))]
     pub metadata: std::collections::HashMap<String, String>,

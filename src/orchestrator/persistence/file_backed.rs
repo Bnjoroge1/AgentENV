@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -496,11 +496,20 @@ impl SandboxPersister for FileBackedSandboxPersister {
         self.put_record(&record).await
     }
 
-    async fn mark_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()> {
+    async fn mark_resuming(
+        &self,
+        sandbox_id: &SandboxId,
+        user_metadata: Option<&HashMap<String, String>>,
+    ) -> PersistenceResult<()> {
         debug!(sandbox_id = %sandbox_id, "marking paused sandbox as resuming");
         let _writes = self.record_writes.lock().await;
         let mut record = self.get_record(sandbox_id).await?;
         record.lifecycle = PersistedPausedLifecycle::Resuming;
+        if let Some(user_metadata) = user_metadata {
+            // The label replacement rides the resuming mark's own write, so a
+            // resume with attribution labels costs one record update.
+            record.metadata.user_metadata = Some(user_metadata.clone());
+        }
         self.put_record(&record).await
     }
 
@@ -913,7 +922,7 @@ mod tests {
         persister
             .persist_paused(&metadata, Some(&snapshot_root), paused_state.as_ref())
             .await?;
-        persister.mark_resuming(&metadata.id).await?;
+        persister.mark_resuming(&metadata.id, None).await?;
 
         let loaded = persister.load_all(&MockBackendFactory::new()).await?;
 
@@ -968,7 +977,7 @@ mod tests {
         let snapshot_root = temp.path().join("artifacts");
         let (sandbox_id, _paused_state) = persist_test_record(&persister, &snapshot_root).await?;
 
-        persister.mark_resuming(&sandbox_id).await?;
+        persister.mark_resuming(&sandbox_id, None).await?;
         assert_eq!(
             persister.get_record(&sandbox_id).await?.lifecycle,
             PersistedPausedLifecycle::Resuming
@@ -1405,7 +1414,7 @@ mod tests {
         let persister = test_persister(temp.path());
         let snapshot_root = temp.path().join("artifacts");
         let (sandbox_id, _paused_state) = persist_test_record(&persister, &snapshot_root).await?;
-        persister.mark_resuming(&sandbox_id).await?;
+        persister.mark_resuming(&sandbox_id, None).await?;
 
         let mut merged = persister.get_record(&sandbox_id).await?.metadata;
         merged.user_metadata = Some(std::collections::HashMap::from([(
@@ -1424,6 +1433,91 @@ mod tests {
             .load_all(&MockBackendFactory::new())
             .await?
             .is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mark_resuming_carries_replacement_metadata_in_one_write() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let snapshot_root = temp.path().join("artifacts");
+        let paused_state = paused_state(&snapshot_root);
+        let metadata = SandboxMetadata {
+            id: SandboxId::new(),
+            virtualization_mode: persister.virtualization_mode,
+            paused_state: Some(Arc::clone(&paused_state)),
+            user_metadata: Some(HashMap::from([("team".to_string(), "infra".to_string())])),
+            ..Default::default()
+        };
+        let sandbox_id = metadata.id;
+        persister
+            .persist_paused(&metadata, Some(&snapshot_root), paused_state.as_ref())
+            .await?;
+
+        // The replacement is the record's full new user metadata, as the
+        // orchestrator computes it (foreign keys carried over).
+        let replacement = HashMap::from([
+            ("team".to_string(), "infra".to_string()),
+            ("preloop.attr.run".to_string(), "run-2".to_string()),
+        ]);
+        persister
+            .mark_resuming(&sandbox_id, Some(&replacement))
+            .await?;
+
+        // The record read back holds the resuming mark and the replacement
+        // labels: the write the resume already performs is the only one, so
+        // there is no window where one is durable without the other.
+        let record = persister.get_record(&sandbox_id).await?;
+        assert_eq!(record.lifecycle, PersistedPausedLifecycle::Resuming);
+        assert_eq!(record.metadata.user_metadata, Some(replacement));
+
+        // Rolling the resuming mark back keeps those labels and restores a
+        // loadable paused record carrying the claim that was written.
+        persister.rollback_resuming(&sandbox_id).await?;
+        let loaded = persister.load_all(&MockBackendFactory::new()).await?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0]
+                .user_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("preloop.attr.run"))
+                .map(String::as_str),
+            Some("run-2")
+        );
+        assert_eq!(
+            loaded[0]
+                .user_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("team"))
+                .map(String::as_str),
+            Some("infra")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mark_resuming_without_metadata_keeps_the_record_metadata() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let persister = test_persister(temp.path());
+        let snapshot_root = temp.path().join("artifacts");
+        let paused_state = paused_state(&snapshot_root);
+        let metadata = SandboxMetadata {
+            id: SandboxId::new(),
+            virtualization_mode: persister.virtualization_mode,
+            paused_state: Some(Arc::clone(&paused_state)),
+            user_metadata: Some(HashMap::from([("team".to_string(), "infra".to_string())])),
+            ..Default::default()
+        };
+        let sandbox_id = metadata.id;
+        persister
+            .persist_paused(&metadata, Some(&snapshot_root), paused_state.as_ref())
+            .await?;
+
+        persister.mark_resuming(&sandbox_id, None).await?;
+
+        let record = persister.get_record(&sandbox_id).await?;
+        assert_eq!(record.lifecycle, PersistedPausedLifecycle::Resuming);
+        assert_eq!(record.metadata.user_metadata, metadata.user_metadata);
         Ok(())
     }
 

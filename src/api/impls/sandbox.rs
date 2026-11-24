@@ -8,16 +8,17 @@ use axum_extra::extract::CookieJar;
 use headers::Host;
 use http::Method;
 
-use tracing::{info, warn, Instrument};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::cfg::ConfigManager;
 use crate::image::ResolvedBlockImage;
 use crate::orchestrator::{
-    preloop_attrs_log_value, record_template_id, trace_preloop_attrs, validate_user_metadata,
-    without_preloop_attrs, CreateSandboxRequest, NewTimeout, OrchestratorError, ResumeVolumeMounts,
-    SandboxForkChildSpec, SandboxLaunchSource, SandboxListFilter, SandboxMetadata,
-    SandboxOperation, SandboxState, SandboxTimeoutAction, UsageReadFailure,
+    preloop_attrs_log_value, record_template_id, trace_preloop_attrs, validate_attribution_labels,
+    validate_user_metadata, without_preloop_attrs, CreateSandboxRequest, NewTimeout,
+    OrchestratorError, ResumeVolumeMounts, SandboxForkChildSpec, SandboxLaunchSource,
+    SandboxListFilter, SandboxMetadata, SandboxOperation, SandboxState, SandboxTimeoutAction,
+    UsageReadFailure,
 };
 use crate::prometheus::SandboxStageTimer;
 use crate::sandbox::custom_extension::HookStatusError;
@@ -38,6 +39,8 @@ use agentenv_http_server::types::Nullable;
 mod async_ops;
 #[cfg(test)]
 mod otel_tests;
+#[cfg(test)]
+mod resume_metadata_tests;
 
 use async_ops::{unless_cancelled, Accepted, CreateRoute};
 
@@ -428,6 +431,7 @@ fn resume_orchestrator_error(error: crate::orchestrator::OrchestratorError) -> m
             ApiImpl::error(409, format!("sandbox cannot be resumed from {state} state"))
         }
         OrchestratorError::InvalidVolumeMounts { reason, .. } => ApiImpl::error(400, reason),
+        OrchestratorError::InvalidMetadata { .. } => ApiImpl::error(400, error.to_string()),
         OrchestratorError::VolumeMountConflict { reason, .. } => ApiImpl::error(409, reason),
         error @ (OrchestratorError::SandboxOperationConflict { .. }
         | OrchestratorError::OperationCancelled { .. }) => ApiImpl::error(409, error.to_string()),
@@ -435,7 +439,9 @@ fn resume_orchestrator_error(error: crate::orchestrator::OrchestratorError) -> m
     }
 }
 
-/// Resumes `sandbox_id`, attaching `requested` volume mounts when present.
+/// Resumes `sandbox_id`, attaching `requested` volume mounts when present and
+/// replacing the sandbox's attribution labels with `requested_metadata` when
+/// present.
 ///
 /// The volume reservation is finalized to the sandbox on success and released
 /// on any resume failure, so callers only map the returned error status.
@@ -444,11 +450,12 @@ async fn resume_sandbox_with_volume_mounts(
     sandbox_id: SandboxId,
     timeout: NewTimeout,
     requested: Option<HashMap<String, String>>,
+    requested_metadata: Option<HashMap<String, String>>,
 ) -> Result<SandboxMetadata, models::Error> {
     let Some(requested) = requested else {
         return api
             .orchestrator
-            .resume_sandbox(sandbox_id, timeout)
+            .resume_sandbox_with_volumes_and_metadata(sandbox_id, timeout, None, requested_metadata)
             .await
             .map_err(resume_orchestrator_error);
     };
@@ -477,10 +484,11 @@ async fn resume_sandbox_with_volume_mounts(
         // reserving anything.
         return api
             .orchestrator
-            .resume_sandbox_with_volumes(
+            .resume_sandbox_with_volumes_and_metadata(
                 sandbox_id,
                 timeout,
                 Some(ResumeVolumeMounts::restored(resolved)),
+                requested_metadata,
             )
             .await
             .map_err(resume_orchestrator_error);
@@ -491,10 +499,11 @@ async fn resume_sandbox_with_volume_mounts(
         // only when it repeats them exactly.
         return api
             .orchestrator
-            .resume_sandbox_with_volumes(
+            .resume_sandbox_with_volumes_and_metadata(
                 sandbox_id,
                 timeout,
                 Some(ResumeVolumeMounts::restored(resolved)),
+                requested_metadata,
             )
             .await
             .map_err(resume_orchestrator_error);
@@ -508,7 +517,12 @@ async fn resume_sandbox_with_volume_mounts(
     };
     match api
         .orchestrator
-        .resume_sandbox_with_volumes(sandbox_id, timeout, Some(volumes))
+        .resume_sandbox_with_volumes_and_metadata(
+            sandbox_id,
+            timeout,
+            Some(volumes),
+            requested_metadata,
+        )
         .await
     {
         Ok(metadata) => {
@@ -840,6 +854,7 @@ impl From<SandboxMetadata> for models::Sandbox {
             envd_access_token: None,
             traffic_access_token: None,
             domain: None,
+            metadata: m.user_metadata,
         }
     }
 }
@@ -1692,10 +1707,19 @@ impl ApiImpl {
         let snapshot_manager = Arc::clone(&self.snapshot_manager);
         let snapshot_id = metadata.id.clone();
         let upload = snapshot_manager.track_publication(&snapshot_id);
+        // The publication's stage span joins the request's trace by context,
+        // not by tracing parenting: a tracing child would hold the request's
+        // span open in the registry until the upload finishes, long after the
+        // request answered `201`.
+        let publish_span = timer.detached_stage_span("publish");
         tokio::spawn(async move {
             let result = crate::operation::scope_upload(
                 upload,
-                timer.time("publish", publish(Arc::clone(&snapshot_manager), metadata)),
+                timer.time_in_span(
+                    "publish",
+                    publish_span,
+                    publish(Arc::clone(&snapshot_manager), metadata),
+                ),
             )
             .await;
             if let Err(err) = result {
@@ -1708,7 +1732,7 @@ impl ApiImpl {
                 }
             }
             snapshot_manager.finish_publication_tracking(&snapshot_id);
-        }.in_current_span())
+        })
     }
 }
 
@@ -2124,7 +2148,7 @@ impl Sandboxes<()> for ApiImpl {
                 let timeout = NewTimeout::Set(Duration::from_secs(body.timeout as u64));
                 return Ok(
                     match self
-                        .accept_resume(sandbox_id, &metadata, timeout, requested)
+                        .accept_resume(sandbox_id, &metadata, timeout, requested, None)
                         .await
                     {
                         Accepted::Operation(record) => {
@@ -2250,6 +2274,7 @@ impl Sandboxes<()> for ApiImpl {
             sandbox_id,
             NewTimeout::Set(Duration::from_secs(body.timeout as u64)),
             requested,
+            None,
         )
         .await
         {
@@ -3040,6 +3065,17 @@ impl Sandboxes<()> for ApiImpl {
                 ));
             }
         };
+        let requested_metadata = body.metadata.clone();
+        // Reject keys outside the attribution namespace up front, so the async
+        // path below answers 400 instead of accepting an operation that only
+        // fails once it runs.
+        if let Some(requested_metadata) = requested_metadata.as_ref() {
+            if let Err(error) = validate_attribution_labels(sandbox_id, requested_metadata) {
+                return Ok(SandboxesSandboxIdResumePostResponse::Status400_BadRequest(
+                    ApiImpl::error(400, error.to_string()),
+                ));
+            }
+        }
 
         if query_params.r#async == Some(true) {
             match self.orchestrator.get_sandbox(&sandbox_id).await {
@@ -3051,7 +3087,13 @@ impl Sandboxes<()> for ApiImpl {
                 {
                     return Ok(
                         match self
-                            .accept_resume(sandbox_id, &metadata, NewTimeout::Set(timeout), requested)
+                            .accept_resume(
+                                sandbox_id,
+                                &metadata,
+                                NewTimeout::Set(timeout),
+                                requested,
+                                requested_metadata,
+                            )
                             .await
                         {
                             Accepted::Operation(record) => {
@@ -3091,6 +3133,7 @@ impl Sandboxes<()> for ApiImpl {
                     sandbox_id,
                     NewTimeout::Set(timeout),
                     requested,
+                    requested_metadata,
                 ),
             )
             .await
@@ -3556,6 +3599,14 @@ mod tests {
                 OrchestratorError::InvalidVolumeMounts {
                     sandbox_id,
                     reason: "too many volumes".to_string(),
+                },
+                400,
+            ),
+            (
+                OrchestratorError::InvalidMetadata {
+                    sandbox_id,
+                    reason: "resume metadata key 'owner' is outside the reserved preloop.attr. namespace"
+                        .to_string(),
                 },
                 400,
             ),

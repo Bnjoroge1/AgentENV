@@ -4,6 +4,7 @@ mod mock;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::orchestrator::store::SandboxMetadata;
@@ -155,7 +156,17 @@ pub trait SandboxPersister: Send + Sync {
     }
 
     /// Mark a paused sandbox as resuming.
-    async fn mark_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
+    ///
+    /// `user_metadata` is the record's full new user-metadata map when the
+    /// resume replaces it, or `None` to keep the record's own. Supplying it
+    /// here rather than through [`Self::update_metadata`] keeps a resume with
+    /// attribution labels to a single record write: the resuming mark and the
+    /// labels are persisted together.
+    async fn mark_resuming(
+        &self,
+        sandbox_id: &SandboxId,
+        user_metadata: Option<&HashMap<String, String>>,
+    ) -> PersistenceResult<()>;
 
     /// Roll back a resuming mark after a failed resume attempt.
     async fn rollback_resuming(&self, sandbox_id: &SandboxId) -> PersistenceResult<()>;
@@ -244,7 +255,11 @@ impl SandboxPersister for DisabledSandboxPersister {
         Ok(())
     }
 
-    async fn mark_resuming(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
+    async fn mark_resuming(
+        &self,
+        _sandbox_id: &SandboxId,
+        _user_metadata: Option<&HashMap<String, String>>,
+    ) -> PersistenceResult<()> {
         Ok(())
     }
 

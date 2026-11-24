@@ -205,7 +205,13 @@ pub fn context_of(span: &Span) -> Option<OtelContext> {
 }
 
 /// Makes `parent` the parent of `span`; see [`context_of`].
+///
+/// A context whose span is invalid (disabled tracing, no carrier) is ignored,
+/// so callers do not have to check before adopting.
 pub fn adopt_parent_context(span: &Span, parent: OtelContext) {
+    if !parent.span().span_context().is_valid() {
+        return;
+    }
     if let Err(error) = span.set_parent(parent) {
         tracing::debug!(target: "agentenv::observability", %error, "ignoring the parent trace context");
     }

@@ -256,9 +256,37 @@ Keys with the `preloop.attr.` prefix are job-identity labels, such as the run,
 job and attempt that claimed a sandbox. They persist through pause and resume
 like any other key, and the create, pause, resume, fork, snapshot and delete
 lifecycle spans record them in a `preloop_attrs` log field, and the PATCH handler
-logs the labels it applies, showing a removed label as `<removed>`. A fork child
-does not inherit them, and a snapshot does not record them, because each
-describes a different claim.
+logs the labels it applies, showing a removed label as `<removed>`. A label's
+separators and control characters are escaped in that field, so a caller-supplied
+label cannot read as another label or forge a log line. A fork child does not
+inherit them, and a snapshot does not record them, because each describes a
+different claim.
+
+Resuming a paused pool member can set the new claim's labels in the resume
+itself, so a warm claim costs one call and one record write instead of a resume
+followed by a PATCH:
+
+```bash
+curl -X POST http://127.0.0.1:8000/sandboxes/<sandbox-id>/resume \
+  -H 'X-API-Key: test-key' \
+  -H 'Content-Type: application/json' \
+  -d '{"timeout": 60, "metadata": {"preloop.attr.run": "run-42", "preloop.attr.job": "job-7"}}'
+```
+
+Resume metadata is attribution-only: `preloop.attr.` is the reserved
+attribution namespace, so every requested key must use that prefix or the
+request answers `400`. The stored keys under the prefix are replaced
+wholesale, so the labels of a previous claim never carry into the new one,
+while stored keys outside the prefix keep their values. The resume logs the
+labels it applies in its own `preloop_attrs` field, the same way the PATCH
+handler does. Omitting `metadata` resumes with the sandbox's stored metadata
+unchanged. The labels are written in the resume's own record update — the same
+WAL-only durability as a PATCH on a paused sandbox — before the sandbox
+starts, and the response carries the stored metadata. Resuming a sandbox that
+is already running replaces the labels in its in-memory metadata only; they
+become durable when it next pauses, like any other metadata change to a
+running sandbox. The PATCH route below remains the correction path and always
+merges.
 
 Durability depends on the sandbox state. For a paused sandbox, the merged
 metadata is written to its persisted record before the `204` returns. The write
@@ -280,6 +308,9 @@ values of at most 1024 bytes. A create request that exceeds any of them answers
 at most 64 keys, each non-empty and at most 4096 bytes. Sandboxes created before
 the limits were enforced may already hold larger metadata; until their oversized
 keys are removed with `remove`, every merge that leaves them in place answers `400`.
+A removal-only request (an empty `metadata`) may still shrink such a map while the
+result is above the limit: removals never add entries, so batch removals repair a
+legacy map one request at a time.
 
 This route requires the normal control-plane API key and is never proxied to
 the sandbox.

@@ -8,6 +8,8 @@
 use std::future::Future;
 use std::time::Duration;
 
+use tracing::Instrument;
+
 use super::*;
 use crate::operation::{
     self, Begin, NewOperation, OperationHandle, OperationKind, OperationRecord, OperationStatus,
@@ -463,6 +465,7 @@ impl ApiImpl {
         metadata: &SandboxMetadata,
         timeout: NewTimeout,
         requested: Option<HashMap<String, String>>,
+        requested_metadata: Option<HashMap<String, String>>,
     ) -> Accepted {
         let handle = match self.operations.begin(NewOperation {
             sandbox_id,
@@ -473,14 +476,43 @@ impl ApiImpl {
             memory_mib: metadata.resources.memory_mib,
             disk_size_mib: metadata.resources.disk_size_mib,
         }) {
-            Begin::Existing(handle) => return Accepted::Operation(handle.record()),
+            // A request that carries volume mounts or attribution labels is a
+            // distinct claim, not a replay: joining the in-flight operation
+            // would apply the earlier request's inputs and answer this one
+            // with a result its mounts and labels never produced. Wait for the
+            // operation, then run this request through the blocking path,
+            // which re-checks mounts and applies the labels itself.
+            Begin::Existing(handle) => {
+                if requested.is_some() || requested_metadata.is_some() {
+                    handle.finished().await;
+                    return match resume_sandbox_with_volume_mounts(
+                        self,
+                        sandbox_id,
+                        timeout,
+                        requested,
+                        requested_metadata,
+                    )
+                    .await
+                    {
+                        Ok(metadata) => Accepted::Ready(self.sandbox_model(metadata)),
+                        Err(error) => Accepted::Rejected(error),
+                    };
+                }
+                return Accepted::Operation(handle.record());
+            }
             Begin::Started(handle) => handle,
         };
         self.operations.persist(&handle).await;
         self.run_operation(handle.clone(), |api| async move {
             operation::stage("resume");
-            let metadata =
-                resume_sandbox_with_volume_mounts(&api, sandbox_id, timeout, requested).await?;
+            let metadata = resume_sandbox_with_volume_mounts(
+                &api,
+                sandbox_id,
+                timeout,
+                requested,
+                requested_metadata,
+            )
+            .await?;
             Ok(api.sandbox_model(metadata))
         });
         Accepted::Operation(handle.record())

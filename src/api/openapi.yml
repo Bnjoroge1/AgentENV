@@ -215,7 +215,12 @@ components:
         entries, with keys of at most 128 bytes and values of at most 1024
         bytes. The limits are enforced both when the sandbox is created and
         when PATCH /sandboxes/{sandboxID}/metadata merges keys; a request whose
-        metadata exceeds them is rejected with 400.
+        metadata exceeds them is rejected with 400. Keys with the
+        `preloop.attr.` prefix are the reserved attribution namespace: they
+        identify the claim, such as the run, job and attempt, that holds the
+        sandbox. `POST /sandboxes/{sandboxID}/resume` replaces them wholesale
+        instead of merging them, so labels of a previous claim never outlive
+        it.
       additionalProperties:
         type: string
         description: Metadata of the sandbox
@@ -229,8 +234,11 @@ components:
         Removing a key that is not set is a no-op. Each key in `metadata` must be
         at most 128 bytes and each value at most 1024 bytes. Each key in `remove`
         must be non-empty and at most 4096 bytes, and the `remove` list holds at
-        most 64 keys. The merged map holds at most 64 entries. Otherwise the
-        request is rejected with 400.
+        most 64 keys. The merged map holds at most 64 entries, except that a
+        request which only removes keys (an empty `metadata`) may leave the map
+        above the limit as long as the result is smaller than the stored map:
+        removals never add entries, so a map that predates the limits can still
+        be shrunk batch by batch. Otherwise the request is rejected with 400.
       required:
         - metadata
       properties:
@@ -242,6 +250,7 @@ components:
           description: Keys to delete from the sandbox's metadata before metadata is applied.
           items:
             type: string
+            minLength: 1
 
     SandboxState:
       type: string
@@ -1030,6 +1039,8 @@ components:
           type: string
           nullable: true
           description: Base domain where the sandbox traffic is accessible
+        metadata:
+          $ref: "#/components/schemas/SandboxMetadata"
 
     SandboxDetail:
       required:
@@ -1339,6 +1350,22 @@ components:
             the sandbox with the volumes it was paused with.
           items:
             $ref: "#/components/schemas/SandboxVolumeMount"
+        metadata:
+          allOf:
+            - $ref: "#/components/schemas/SandboxMetadata"
+          description: >
+            Attribution labels for the claim this resume starts. Only keys in
+            the reserved `preloop.attr.` namespace are accepted; any other key
+            is rejected with 400. The stored keys under that prefix are
+            replaced wholesale by this map, so labels of a previous claim
+            never carry into the new one, while stored keys outside the prefix
+            keep their values. The labels are written in the resume's own
+            record update, before the sandbox starts, so the acquire path
+            makes one durable write instead of a resume followed by a
+            metadata update. Omit this field to resume with the sandbox's
+            stored metadata unchanged. The resulting map obeys the
+            `SandboxMetadata` limits, and the response carries the stored
+            metadata.
 
     NewColdSandbox:
       required:
@@ -3316,7 +3343,12 @@ paths:
     post:
       summary: Resume sandbox
       deprecated: true
-      description: Resume the sandbox
+      description: >
+        Resume the sandbox. The optional `metadata` carries the attribution
+        labels of the claim that resumes it: the stored `preloop.attr.` keys
+        are replaced wholesale and the rest of the stored metadata is kept,
+        written in the resume's own record update before the sandbox starts.
+        The response carries the stored metadata, including those labels.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -3583,12 +3615,15 @@ paths:
         are deleted, then the keys in `metadata` are set or overwritten. Keys
         that are not in the request keep their current values, so repeating the
         same request leaves the sandbox unchanged. For a paused sandbox the
-        merged metadata is written
-        to its persisted record, and synced, before the response is returned.
-        A running sandbox has no persisted record until it is paused; the pause
-        persists its merged metadata, including the pause that server shutdown
-        performs. A sandbox that is creating, resuming, pausing, or otherwise
-        transitioning returns 409; retry once it is running or paused.
+        merged metadata is written to its persisted record before the response
+        is returned; the write is WAL-durable, so it survives a process restart
+        but not a power loss. A running sandbox has no persisted record until
+        it is paused; the pause persists its merged metadata, including the
+        pause that server shutdown performs. A sandbox that is creating,
+        resuming, pausing, or otherwise transitioning returns 409; retry once
+        it is running or paused. This route always merges; resuming a sandbox
+        replaces its reserved `preloop.attr.` keys wholesale with the request's
+        metadata instead.
       security:
         - ApiKeyAuth: []
         - AuthProviderBearerAuth: []

@@ -9,7 +9,7 @@ use anyhow::Context;
 use serde::Serialize;
 use tokio::sync::{broadcast, oneshot, watch, Mutex, OnceCell, RwLock};
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace, warn, Instrument};
 
 use crate::cfg::ConfigManager;
 use crate::image::cache::{
@@ -2186,7 +2186,7 @@ where
         sandbox_id: SandboxId,
         timeout: NewTimeout,
     ) -> Result<SandboxMetadata> {
-        self.resume_sandbox_with_volumes(sandbox_id, timeout, None)
+        self.resume_sandbox_with_volumes_and_metadata(sandbox_id, timeout, None, None)
             .await
     }
 
@@ -2203,9 +2203,29 @@ where
         timeout: NewTimeout,
         volumes: Option<ResumeVolumeMounts>,
     ) -> Result<SandboxMetadata> {
+        self.resume_sandbox_with_volumes_and_metadata(sandbox_id, timeout, volumes, None)
+            .await
+    }
+
+    /// Resumes a paused sandbox with a replacement set of attribution labels.
+    ///
+    /// `metadata` is the claim's complete set of reserved `preloop.attr.*`
+    /// labels: the stored keys under that prefix are replaced wholesale, while
+    /// stored keys outside it keep their values. Any requested key outside the
+    /// prefix is rejected. The labels are written in the resume's own record
+    /// write, so a warm claim costs one durable update instead of a resume
+    /// followed by a `PATCH /sandboxes/{id}/metadata`. `None` resumes with the
+    /// sandbox's stored metadata unchanged.
+    pub async fn resume_sandbox_with_volumes_and_metadata(
+        self: &Arc<Self>,
+        sandbox_id: SandboxId,
+        timeout: NewTimeout,
+        volumes: Option<ResumeVolumeMounts>,
+        metadata: Option<HashMap<String, String>>,
+    ) -> Result<SandboxMetadata> {
         let this = Arc::clone(self);
         self.run_cancellation_safe("resume", sandbox_id, async move {
-            this.resume_sandbox_inner(sandbox_id, timeout, volumes)
+            this.resume_sandbox_inner(sandbox_id, timeout, volumes, metadata)
                 .await
         })
         .await
@@ -2213,7 +2233,7 @@ where
 
     #[tracing::instrument(
         name = "resume_sandbox",
-        skip(self, volumes),
+        skip(self, volumes, requested_metadata),
         fields(
             sandbox_id = %sandbox_id,
             timeout = ?timeout,
@@ -2225,6 +2245,7 @@ where
         sandbox_id: SandboxId,
         timeout: NewTimeout,
         volumes: Option<ResumeVolumeMounts>,
+        requested_metadata: Option<HashMap<String, String>>,
     ) -> Result<SandboxMetadata> {
         let resume_started = std::time::Instant::now();
         self.ensure_accepting_lifecycle_operations()?;
@@ -2235,7 +2256,13 @@ where
             .get(&sandbox_id)
             .await?
             .ok_or(OrchestratorError::SandboxNotFound(sandbox_id))?;
-        record_lifecycle_attrs(&metadata);
+        record_template_id(&metadata.snapshot_id);
+        // A request that replaces the attribution labels records the new set
+        // after it is applied below; recording the stored labels at entry
+        // would leave the previous claim's labels on the exported span.
+        if requested_metadata.is_none() {
+            record_preloop_attrs(metadata.user_metadata.as_ref());
+        }
 
         // If another resume is in progress, wait for it to complete and
         // re-evaluate the resulting stable state.
@@ -2250,9 +2277,15 @@ where
                 return Err(OrchestratorError::SandboxNotFound(sandbox_id));
             }
             SandboxState::Running => {
-                // Already running — just update the timeout if requested and return.
+                // Already running — apply any replacement labels and update
+                // the timeout if requested, then return.
                 return self
-                    .maybe_update_resumed_running_timeout(sandbox_id, timeout, volumes.as_ref())
+                    .maybe_update_resumed_running_timeout(
+                        sandbox_id,
+                        timeout,
+                        volumes.as_ref(),
+                        requested_metadata.as_ref(),
+                    )
                     .await;
             }
             SandboxState::Paused => {}
@@ -2274,13 +2307,53 @@ where
             });
         }
 
-        match self
+        // Serialize against `merge_sandbox_metadata`: a paused-sandbox PATCH
+        // merges, then persists the whole record under this lock. Holding it
+        // across the resuming CAS and `mark_resuming` keeps a PATCH's earlier
+        // snapshot from landing after the resuming mark and overwriting the
+        // new labels (and the resuming lifecycle) on disk.
+        let _metadata_merge = self.metadata_merge.lock().await;
+
+        // Apply the request's attribution labels and the resuming mark in one
+        // store update, so the in-memory metadata and the durable record agree
+        // on the labels of the claim that is resuming the sandbox.
+        let mut rejected = None;
+        let resume_update = self
             .store
-            .update_state_if_state(&sandbox_id, SandboxState::Resuming, &[SandboxState::Paused])
-            .await
-        {
-            Ok(_) => {}
+            .update_if_state(&sandbox_id, &[SandboxState::Paused], |stored| {
+                if let Some(requested) = requested_metadata.as_ref() {
+                    match replaced_attribution_metadata(
+                        sandbox_id,
+                        stored.user_metadata.as_ref(),
+                        requested,
+                    ) {
+                        Ok(replaced) => stored.user_metadata = Some(replaced),
+                        Err(error) => {
+                            rejected = Some(error);
+                            return;
+                        }
+                    }
+                }
+                stored.state = SandboxState::Resuming;
+            })
+            .await;
+
+        let (resume_labels, previous_labels) = match resume_update {
+            Ok(update) => {
+                if let Some(error) = rejected {
+                    return Err(error);
+                }
+                (
+                    requested_metadata
+                        .as_ref()
+                        .and(update.current.user_metadata.clone()),
+                    update.previous.user_metadata.clone(),
+                )
+            }
             Err(StoreError::StateConflict { actual_state, .. }) => {
+                // The wait paths below run a whole second resume's duration;
+                // release the metadata lock so PATCHes are not stalled on it.
+                drop(_metadata_merge);
                 return match actual_state {
                     SandboxState::Running => {
                         // Another task already completed the resume.
@@ -2288,14 +2361,20 @@ where
                             sandbox_id,
                             timeout,
                             volumes.as_ref(),
+                            requested_metadata.as_ref(),
                         )
                         .await
                     }
                     SandboxState::Resuming => {
                         // A second concurrent resume snuck in between our state
                         // read and CAS.  Wait for it and return the outcome.
-                        self.join_concurrent_resume(sandbox_id, timeout, volumes.as_ref())
-                            .await
+                        self.join_concurrent_resume(
+                            sandbox_id,
+                            timeout,
+                            volumes.as_ref(),
+                            requested_metadata.as_ref(),
+                        )
+                        .await
                     }
                     SandboxState::Killing => {
                         info!("sandbox is being deleted while resuming");
@@ -2310,18 +2389,36 @@ where
                     }
                 };
             }
-            Err(err) => return Err(OrchestratorError::from(err)),
-        }
+            Err(err) => {
+                drop(_metadata_merge);
+                return Err(OrchestratorError::from(err));
+            }
+        };
 
-        if let Err(err) = self.persister.mark_resuming(&sandbox_id).await {
+        if let Err(err) = self
+            .persister
+            .mark_resuming(&sandbox_id, resume_labels.as_ref())
+            .await
+        {
             warn!(error = ?err, "failed to mark persisted sandbox record as resuming");
             let _ = self
                 .store
-                .update_state_if_state(&sandbox_id, SandboxState::Paused, &[SandboxState::Resuming])
+                .update_if_state(&sandbox_id, &[SandboxState::Resuming], |stored| {
+                    stored.state = SandboxState::Paused;
+                    stored.user_metadata = previous_labels.clone();
+                })
                 .await;
             return Err(OrchestratorError::InternalError(format!(
                 "failed to mark persisted sandbox record as resuming: {err:#}"
             )));
+        }
+
+        // The durable record now agrees with the store; PATCHes may proceed
+        // while the launch runs.
+        drop(_metadata_merge);
+
+        if let Some(labels) = resume_labels.as_ref() {
+            record_resumed_attrs(sandbox_id, labels);
         }
 
         let paused_state = metadata.paused_state.as_ref().ok_or_else(|| {
@@ -2432,13 +2529,14 @@ where
         Ok(())
     }
 
-    /// Confirms requested mounts match the running sandbox exactly, then
-    /// applies the timeout.
+    /// Confirms requested mounts match the running sandbox exactly, applies
+    /// any replacement attribution labels, then applies the timeout.
     async fn maybe_update_resumed_running_timeout(
         &self,
         sandbox_id: SandboxId,
         timeout: NewTimeout,
         volumes: Option<&ResumeVolumeMounts>,
+        metadata: Option<&HashMap<String, String>>,
     ) -> Result<SandboxMetadata> {
         if let Some(volumes) = volumes {
             let metadata = self
@@ -2456,7 +2554,45 @@ where
                 });
             }
         }
-        self.maybe_update_running_timeout(sandbox_id, timeout).await
+        let Some(requested) = metadata else {
+            return self.maybe_update_running_timeout(sandbox_id, timeout).await;
+        };
+        // The sandbox is already running, so the replacement labels live in
+        // the in-memory metadata until its next pause persists them, exactly
+        // like a PATCH on a running sandbox.
+        let mut rejected = None;
+        let update = self
+            .store
+            .update_if_state(&sandbox_id, &[SandboxState::Running], |stored| {
+                match replaced_attribution_metadata(
+                    sandbox_id,
+                    stored.user_metadata.as_ref(),
+                    requested,
+                ) {
+                    Ok(replaced) => stored.user_metadata = Some(replaced),
+                    Err(error) => {
+                        rejected = Some(error);
+                        return;
+                    }
+                }
+                stored.update_timeout(timeout);
+            })
+            .await
+            .map_err(|err| match err {
+                StoreError::StateConflict { actual_state, .. } => {
+                    info!(state = ?actual_state, "cannot update timeout for sandbox in current state");
+                    OrchestratorError::InvalidSandboxState {
+                        sandbox_id,
+                        state: actual_state,
+                    }
+                }
+                other => OrchestratorError::from(other),
+            })?;
+        if let Some(error) = rejected {
+            return Err(error);
+        }
+        record_resumed_attrs(sandbox_id, requested);
+        Ok(update.current)
     }
 
     /// Captures a snapshot of a running sandbox.
@@ -2715,6 +2851,11 @@ where
     /// Sandboxes in a transitional state are rejected with a conflict instead
     /// of being merged: pause, snapshot, fork, resume and delete all rewrite or
     /// remove the same record, and an update racing them would be lost.
+    ///
+    /// The merged map must hold at most the entry limit; the one exception is a
+    /// request that only removes keys, which may shrink an over-limit map while
+    /// the result is still over it, so a map that predates the limit can be
+    /// repaired in batches.
     pub async fn merge_sandbox_metadata(
         &self,
         sandbox_id: SandboxId,
@@ -2724,6 +2865,11 @@ where
         validate_remove_keys(remove)
             .map_err(|reason| OrchestratorError::InvalidMetadata { sandbox_id, reason })?;
         let _merge = self.metadata_merge.lock().await;
+        // A request that only removes keys adds nothing to the map, so it may
+        // leave a map that predates the entry limit still over the limit as
+        // long as it shrinks it: batch removals can then repair the map instead
+        // of failing on the unchanged validity of the result.
+        let removal_only = metadata.is_empty() && !remove.is_empty();
         // `update_if_state` cannot fail the closure, so a rejected merge leaves
         // the stored metadata untouched and records why.
         let mut rejected = None;
@@ -2731,6 +2877,7 @@ where
             .store
             .update_if_state(&sandbox_id, METADATA_UPDATABLE_STATES, |stored| {
                 let mut merged = stored.user_metadata.clone().unwrap_or_default();
+                let previous_len = merged.len();
                 for key in remove {
                     merged.remove(key);
                 }
@@ -2741,6 +2888,9 @@ where
                 );
                 match validate_user_metadata(&merged) {
                     Ok(()) => stored.user_metadata = Some(merged),
+                    Err(_) if removal_only && merged.len() < previous_len => {
+                        stored.user_metadata = Some(merged)
+                    }
                     Err(reason) => rejected = Some(reason),
                 }
             })
@@ -3020,13 +3170,15 @@ where
     }
 
     /// Joins a concurrent resume already in progress for the same sandbox.
-    /// Waits for the `Resuming` state to resolve, then applies `timeout` if
-    /// the sandbox reached `Running`, and returns the final metadata.
+    /// Waits for the `Resuming` state to resolve, then applies the replacement
+    /// labels and `timeout` if the sandbox reached `Running`, and returns the
+    /// final metadata.
     async fn join_concurrent_resume(
         &self,
         sandbox_id: SandboxId,
         timeout: NewTimeout,
         volumes: Option<&ResumeVolumeMounts>,
+        metadata: Option<&HashMap<String, String>>,
     ) -> Result<SandboxMetadata> {
         debug!("concurrent resume in progress, waiting for completion");
         let m = self
@@ -3034,7 +3186,7 @@ where
             .await?;
         match m.state {
             SandboxState::Running => {
-                self.maybe_update_resumed_running_timeout(sandbox_id, timeout, volumes)
+                self.maybe_update_resumed_running_timeout(sandbox_id, timeout, volumes, metadata)
                     .await
             }
             SandboxState::Paused => {
@@ -3081,22 +3233,39 @@ where
                 .claim_expired_running_sandbox(metadata.id, eviction_cutoff, claimed_state)
                 .await
             {
-                Ok(true) => match metadata.timeout_action {
-                    SandboxTimeoutAction::Pause => {
-                        let _drive_owner_guard = self.drive_owner_reconcile.read().await;
-                        self.pause_sandbox_impl(metadata.id).await
+                Ok(true) => {
+                    // Auto-eviction runs in a background task with no request
+                    // span, so give the work a span of its own and record the
+                    // sandbox's labels on it: the pause or delete then logs and
+                    // exports the same attribution an explicit API call does.
+                    let span = tracing::info_span!(
+                        "evict_expired_sandbox",
+                        sandbox_id = %metadata.id,
+                        action = ?metadata.timeout_action,
+                        preloop_attrs = tracing::field::Empty,
+                    );
+                    record_preloop_attrs_on(&span, metadata.user_metadata.as_ref());
+                    let evicted = async {
+                        match metadata.timeout_action {
+                            SandboxTimeoutAction::Pause => {
+                                let _drive_owner_guard = self.drive_owner_reconcile.read().await;
+                                self.pause_sandbox_impl(metadata.id).await
+                            }
+                            SandboxTimeoutAction::Delete => {
+                                self.delete_sandbox_impl(
+                                    metadata.id,
+                                    SandboxState::Running,
+                                    &mut progress,
+                                    false,
+                                )
+                                .await
+                            }
+                        }
                     }
-                    SandboxTimeoutAction::Delete => {
-                        self.delete_sandbox_impl(
-                            metadata.id,
-                            SandboxState::Running,
-                            &mut progress,
-                            false,
-                        )
-                        .await
-                    }
+                    .instrument(span)
+                    .await;
+                    evicted.map(|_| true)
                 }
-                .map(|_| true),
                 Ok(false) => Ok(false),
                 Err(err) => Err(err),
             };
@@ -4166,9 +4335,91 @@ pub(crate) fn without_preloop_attrs(
     })
 }
 
+/// Applies a resume request's attribution labels to `stored`.
+///
+/// The reserved `preloop.attr.*` namespace identifies the claim that holds a
+/// sandbox, so a resume replaces it wholesale instead of merging the previous
+/// claim's labels into the new one. Requested keys outside the namespace are
+/// rejected: this route carries attribution labels only, and general metadata
+/// changes stay with `merge_sandbox_metadata`. Keys of `stored` outside the
+/// namespace keep their values, and the result is checked against the metadata
+/// limits.
+/// Validates a resume request's attribution labels without applying them.
+///
+/// The API layer calls this before accepting work: async resumes must reject
+/// a foreign key with 400 up front rather than after the operation starts.
+/// The key is rendered with `{:?}` so caller control characters cannot forge
+/// a line where the error is logged verbatim.
+pub(crate) fn validate_attribution_labels(
+    sandbox_id: SandboxId,
+    requested: &HashMap<String, String>,
+) -> Result<()> {
+    for key in requested.keys() {
+        if !is_preloop_attr(key) {
+            return Err(OrchestratorError::InvalidMetadata {
+                sandbox_id,
+                reason: format!(
+                    "resume metadata key {key:?} is outside the reserved {PRELOOP_ATTR_PREFIX} namespace"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Applies a resume request's attribution labels to `stored`.
+///
+/// The reserved `preloop.attr.*` namespace identifies the claim that holds a
+/// sandbox, so a resume replaces it wholesale instead of merging the previous
+/// claim's labels into the new one. Requested keys outside the namespace are
+/// rejected: this route carries attribution labels only, and general metadata
+/// changes stay with `merge_sandbox_metadata`. Keys of `stored` outside the
+/// namespace keep their values, and the result is checked against the metadata
+/// limits.
+pub(crate) fn replaced_attribution_metadata(
+    sandbox_id: SandboxId,
+    stored: Option<&HashMap<String, String>>,
+    requested: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    validate_attribution_labels(sandbox_id, requested)?;
+    let mut replaced: HashMap<String, String> = stored
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !is_preloop_attr(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    replaced.extend(
+        requested
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    validate_user_metadata(&replaced)
+        .map_err(|reason| OrchestratorError::InvalidMetadata { sandbox_id, reason })?;
+    Ok(replaced)
+}
+
+/// Records the attribution labels a resume applied on the current span and
+/// logs them, so the resume's own log line correlates the sandbox with the
+/// claim that acquired it.
+fn record_resumed_attrs(sandbox_id: SandboxId, labels: &HashMap<String, String>) {
+    record_preloop_attrs(Some(labels));
+    info!(
+        sandbox_id = %sandbox_id,
+        preloop_attrs = %preloop_attrs_log_value(
+            labels.iter().map(|(key, value)| (key.as_str(), value.as_str()))
+        )
+        .unwrap_or_default(),
+        "sandbox attribution labels replaced by resume"
+    );
+}
+
 /// Renders the job-identity labels among `entries` as space-separated
 /// `key=value` pairs sorted by key, or `None` when there are none. Other keys
 /// never reach the logs.
+///
+/// Keys and values are caller-controlled, so each component is escaped first:
+/// whitespace, `=` and control characters cannot make one label read as
+/// several labels or forge a log line.
 pub(crate) fn preloop_attrs_log_value<'a>(
     entries: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<String> {
@@ -4183,10 +4434,34 @@ pub(crate) fn preloop_attrs_log_value<'a>(
     Some(
         attrs
             .iter()
-            .map(|(key, value)| format!("{key}={value}"))
+            .map(|(key, value)| {
+                format!(
+                    "{}={}",
+                    escape_preloop_attr_component(key),
+                    escape_preloop_attr_component(value)
+                )
+            })
             .collect::<Vec<_>>()
             .join(" "),
     )
+}
+
+/// Escapes one label component (a key or a value) for the `preloop_attrs` log
+/// field.
+///
+/// `escape_debug` covers control characters, newlines, quotes and backslashes;
+/// the field's own separators (spaces and `=`) are escaped as well, so a label
+/// cannot read as another label.
+fn escape_preloop_attr_component(component: &str) -> String {
+    let mut escaped = String::with_capacity(component.len());
+    for character in component.chars() {
+        match character {
+            ' ' => escaped.push_str(r"\u{20}"),
+            '=' => escaped.push_str(r"\u{3d}"),
+            character => escaped.extend(character.escape_debug()),
+        }
+    }
+    escaped
 }
 
 /// Records the job-identity labels of `metadata` on the current lifecycle
@@ -4194,6 +4469,15 @@ pub(crate) fn preloop_attrs_log_value<'a>(
 /// `preloop.attr.*` attribute each on the exported span. Spans without a
 /// `preloop_attrs` field ignore the log record.
 fn record_preloop_attrs(metadata: Option<&HashMap<String, String>>) {
+    record_preloop_attrs_on(&tracing::Span::current(), metadata);
+}
+
+/// Records the job-identity labels of `metadata` on `span`.
+///
+/// Work that runs outside the lifecycle wrapper owning a sandbox passes its own
+/// span here — the auto-eviction task has no request span — so its logs and
+/// exported spans carry the same attribution an explicit API call logs.
+fn record_preloop_attrs_on(span: &tracing::Span, metadata: Option<&HashMap<String, String>>) {
     let attrs = metadata.and_then(|metadata| {
         preloop_attrs_log_value(
             metadata
@@ -4202,11 +4486,11 @@ fn record_preloop_attrs(metadata: Option<&HashMap<String, String>>) {
         )
     });
     if let Some(attrs) = attrs {
-        tracing::Span::current().record("preloop_attrs", attrs.as_str());
+        span.record("preloop_attrs", attrs.as_str());
     }
     if let Some(metadata) = metadata {
         trace_preloop_attrs(
-            &tracing::Span::current(),
+            span,
             metadata
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str())),

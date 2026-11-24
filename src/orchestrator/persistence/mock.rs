@@ -43,11 +43,15 @@ impl fmt::Display for RecordingCall {
     }
 }
 
+/// The `user_metadata` argument of every `mark_resuming` call, in order.
+type ResumedMetadata = Vec<Option<HashMap<String, String>>>;
+
 #[derive(Clone, Default)]
 pub(crate) struct RecordingPersister {
     pub(crate) calls: Arc<Mutex<Vec<RecordingCall>>>,
     loaded: Arc<Mutex<Vec<SandboxMetadata>>>,
     failures: Arc<Mutex<HashMap<RecordingCall, usize>>>,
+    resumed_metadata: Arc<Mutex<ResumedMetadata>>,
 }
 
 impl RecordingPersister {
@@ -64,6 +68,11 @@ impl RecordingPersister {
 
     pub(crate) fn clear_calls(&self) {
         self.calls.lock().unwrap().clear();
+    }
+
+    /// The metadata passed to each `mark_resuming` call, in order.
+    pub(crate) fn resumed_metadata(&self) -> Vec<Option<HashMap<String, String>>> {
+        self.resumed_metadata.lock().unwrap().clone()
     }
 
     pub(crate) fn record(&self, call: RecordingCall) {
@@ -128,8 +137,16 @@ impl SandboxPersister for RecordingPersister {
         Ok(())
     }
 
-    async fn mark_resuming(&self, _sandbox_id: &SandboxId) -> PersistenceResult<()> {
+    async fn mark_resuming(
+        &self,
+        _sandbox_id: &SandboxId,
+        user_metadata: Option<&HashMap<String, String>>,
+    ) -> PersistenceResult<()> {
         self.record(RecordingCall::MarkResuming);
+        self.resumed_metadata
+            .lock()
+            .unwrap()
+            .push(user_metadata.cloned());
         self.maybe_fail(RecordingCall::MarkResuming)?;
         Ok(())
     }

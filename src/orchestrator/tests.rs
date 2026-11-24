@@ -1950,7 +1950,7 @@ async fn join_concurrent_resume_maps_unexpected_state() {
     ));
 
     let err = orchestrator
-        .join_concurrent_resume(sandbox_id, NewTimeout::None, None)
+        .join_concurrent_resume(sandbox_id, NewTimeout::None, None, None)
         .await
         .expect_err("unexpected joined resume state should map to invalid state");
     assert!(matches!(
@@ -2693,6 +2693,74 @@ async fn merge_metadata_removes_a_legacy_oversized_key_so_later_merges_succeed()
     Ok(())
 }
 
+/// A map that predates the entry limit can be repaired even when one request
+/// cannot bring it under the limit: removal-only requests may shrink it while
+/// it is still over.
+#[tokio::test]
+async fn merge_metadata_shrinks_a_legacy_over_limit_map_in_batches() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator().await;
+    let legacy: HashMap<String, String> = (0..129)
+        .map(|index| (format!("legacy-{index}"), "value".to_string()))
+        .collect();
+    let mut request = create_request(Some(60), &[]);
+    request.user_metadata = Some(legacy);
+    let created = orchestrator.create_sandbox(request).await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    // A merge that leaves the map over the limit is still rejected.
+    let err = orchestrator
+        .merge_sandbox_metadata(
+            created.id,
+            &HashMap::from([("team".to_string(), "pool".to_string())]),
+            &[],
+        )
+        .await
+        .expect_err("a merge that keeps the map over the limit must be rejected");
+    assert!(
+        matches!(err, OrchestratorError::InvalidMetadata { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    // A removal-only request that removes nothing makes no progress.
+    let err = orchestrator
+        .merge_sandbox_metadata(created.id, &HashMap::new(), &["missing".to_string()])
+        .await
+        .expect_err("a removal-only request that removes nothing must be rejected");
+    assert!(
+        matches!(err, OrchestratorError::InvalidMetadata { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    // Two 64-key batches repair the 129-entry map, and the first of them ends
+    // still above the 64-entry limit.
+    let mut removed = 0;
+    while removed < 129 {
+        let batch: Vec<String> = (removed..(removed + 64).min(129))
+            .map(|index| format!("legacy-{index}"))
+            .collect();
+        let merged = orchestrator
+            .merge_sandbox_metadata(created.id, &HashMap::new(), &batch)
+            .await?;
+        removed += batch.len();
+        assert_eq!(
+            merged.user_metadata.as_ref().map(HashMap::len),
+            Some(129 - removed)
+        );
+    }
+    assert_eq!(
+        orchestrator
+            .get_sandbox(&created.id)
+            .await?
+            .expect("sandbox should remain after the removals")
+            .user_metadata,
+        Some(HashMap::new())
+    );
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn merge_metadata_removal_survives_a_pause_and_restart() -> Result<()> {
     setup();
@@ -2856,6 +2924,34 @@ fn preloop_attr_labels_are_selected_by_prefix() {
         ]))
     );
     assert_eq!(without_preloop_attrs(None), None);
+}
+
+/// A caller-controlled label cannot read as several labels or as another log
+/// line: the field's separators and control characters are escaped.
+#[test]
+fn preloop_attr_labels_escape_forged_separators() {
+    let metadata = HashMap::from([
+        (
+            "preloop.attr.forged".to_string(),
+            "value preloop.attr.other=injected".to_string(),
+        ),
+        (
+            "preloop.attr.newline".to_string(),
+            "value\nlevel=ERROR".to_string(),
+        ),
+    ]);
+
+    assert_eq!(
+        preloop_attrs_log_value(
+            metadata
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+        )
+        .as_deref(),
+        Some(
+            r"preloop.attr.forged=value\u{20}preloop.attr.other\u{3d}injected preloop.attr.newline=value\nlevel\u{3d}ERROR"
+        )
+    );
 }
 
 #[tokio::test]
@@ -5813,6 +5909,413 @@ async fn resume_launch_failure_rolls_back_resuming_record() -> Result<()> {
     assert_eq!(metadata.state, SandboxState::Paused);
     assert_proxy_paused(&orchestrator, &created.id).await?;
     assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
+    Ok(())
+}
+
+/// A resume that carries attribution labels replaces the reserved
+/// `preloop.attr.*` keys wholesale, keeps foreign keys, and writes the labels
+/// in the resuming mark's own record write — never a follow-up metadata write.
+#[tokio::test]
+async fn resume_with_metadata_replaces_attribution_labels_in_one_record_write() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[
+                ("team", "infra"),
+                ("preloop.attr.run", "run-1"),
+                ("preloop.attr.job", "job-1"),
+            ],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    persister.clear_calls();
+
+    let resumed = orchestrator
+        .resume_sandbox_with_volumes_and_metadata(
+            created.id,
+            NewTimeout::UseExisting,
+            None,
+            Some(HashMap::from([(
+                "preloop.attr.run".to_string(),
+                "run-2".to_string(),
+            )])),
+        )
+        .await?;
+
+    // The response carries the stored metadata: the new claim's reserved keys
+    // replace the previous claim's wholesale, foreign keys are untouched.
+    assert_eq!(resumed.state, SandboxState::Running);
+    let expected = HashMap::from([
+        ("team".to_string(), "infra".to_string()),
+        ("preloop.attr.run".to_string(), "run-2".to_string()),
+    ]);
+    assert_eq!(resumed.user_metadata.as_ref(), Some(&expected));
+
+    // GET and the metadata-filtered list report the same labels.
+    let stored = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should remain after resume");
+    assert_eq!(stored.user_metadata.as_ref(), Some(&expected));
+    let listed = orchestrator
+        .list_sandboxes_filtered(SandboxListFilter {
+            user_metadata: Some(HashMap::from([(
+                "preloop.attr.run".to_string(),
+                "run-2".to_string(),
+            )])),
+            ..SandboxListFilter::matches_all()
+        })
+        .await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, created.id);
+
+    // One record write: the resuming mark already carries the labels, so the
+    // acquire path issues no separate metadata update.
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::MarkResuming, RecordingCall::DeleteRecord]
+    );
+    assert_eq!(persister.resumed_metadata(), vec![Some(expected)]);
+
+    // A second resume on the now-running sandbox replaces the labels again,
+    // in memory only: a running sandbox has no record until it pauses.
+    let rerun = orchestrator
+        .resume_sandbox_with_volumes_and_metadata(
+            created.id,
+            NewTimeout::UseExisting,
+            None,
+            Some(HashMap::from([(
+                "preloop.attr.run".to_string(),
+                "run-3".to_string(),
+            )])),
+        )
+        .await?;
+    assert_eq!(
+        rerun
+            .user_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("preloop.attr.run"))
+            .map(String::as_str),
+        Some("run-3")
+    );
+    assert_eq!(
+        rerun
+            .user_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("preloop.attr.job")),
+        None,
+        "the replaced claim's other labels must not come back"
+    );
+    assert_eq!(
+        persister.calls(),
+        vec![RecordingCall::MarkResuming, RecordingCall::DeleteRecord]
+    );
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+/// A resume without `metadata` leaves the stored labels alone, and the merged
+/// `PATCH /metadata` route keeps merging afterwards.
+#[tokio::test]
+async fn resume_without_metadata_keeps_stored_attribution_labels() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "infra"), ("preloop.attr.run", "run-1")],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    persister.clear_calls();
+
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(
+        resumed
+            .user_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("preloop.attr.run"))
+            .map(String::as_str),
+        Some("run-1"),
+        "a resume without metadata must leave the stored labels alone"
+    );
+    assert_eq!(
+        persister.resumed_metadata(),
+        vec![None],
+        "the record keeps its own metadata when the resume carries none"
+    );
+
+    // The PATCH route still merges, so a correction can add keys without
+    // replacing the claim's set.
+    orchestrator
+        .merge_sandbox_metadata(
+            created.id,
+            &HashMap::from([("preloop.attr.job".to_string(), "job-2".to_string())]),
+            &[],
+        )
+        .await?;
+    let merged = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should remain after merge")
+        .user_metadata
+        .expect("merged metadata");
+    assert_eq!(
+        merged.get("preloop.attr.run").map(String::as_str),
+        Some("run-1")
+    );
+    assert_eq!(
+        merged.get("preloop.attr.job").map(String::as_str),
+        Some("job-2")
+    );
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+/// Resume metadata is attribution-only: foreign keys are rejected, an empty
+/// map clears the reserved keys, and the merged map obeys the metadata limits.
+#[tokio::test]
+async fn resume_metadata_rejects_foreign_keys_and_over_limit_maps() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "infra"), ("preloop.attr.run", "run-1")],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    persister.clear_calls();
+
+    let err = orchestrator
+        .resume_sandbox_with_volumes_and_metadata(
+            created.id,
+            NewTimeout::UseExisting,
+            None,
+            Some(HashMap::from([(
+                "owner".to_string(),
+                "preloop".to_string(),
+            )])),
+        )
+        .await
+        .expect_err("a key outside the reserved namespace must be rejected");
+    assert!(
+        matches!(err, OrchestratorError::InvalidMetadata { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        persister.calls(),
+        Vec::<RecordingCall>::new(),
+        "a rejected resume must not touch persistence"
+    );
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox should remain paused after rejection");
+    assert_eq!(paused.state, SandboxState::Paused);
+
+    // An empty map is a valid replacement: the reserved keys are cleared and
+    // foreign keys stay.
+    let cleared = orchestrator
+        .resume_sandbox_with_volumes_and_metadata(
+            created.id,
+            NewTimeout::UseExisting,
+            None,
+            Some(HashMap::new()),
+        )
+        .await?;
+    assert_eq!(
+        cleared.user_metadata,
+        Some(HashMap::from([("team".to_string(), "infra".to_string())]))
+    );
+    orchestrator.delete_sandbox(created.id).await?;
+
+    // The limits apply to the merged result: 64 stored foreign keys plus one
+    // label exceed the entry limit.
+    let stored: HashMap<String, String> = (0..64)
+        .map(|index| (format!("key-{index}"), "value".to_string()))
+        .collect();
+    let mut request = create_request(Some(60), &[]);
+    request.user_metadata = Some(stored);
+    let created = orchestrator.create_sandbox(request).await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    let err = orchestrator
+        .resume_sandbox_with_volumes_and_metadata(
+            created.id,
+            NewTimeout::UseExisting,
+            None,
+            Some(HashMap::from([(
+                "preloop.attr.run".to_string(),
+                "run-2".to_string(),
+            )])),
+        )
+        .await
+        .expect_err("the merged map must not exceed the entry limit");
+    assert!(
+        matches!(err, OrchestratorError::InvalidMetadata { .. }),
+        "unexpected error: {err:?}"
+    );
+    let oversized = HashMap::from([(format!("preloop.attr.{}", "k".repeat(120)), "v".to_string())]);
+    let err = orchestrator
+        .resume_sandbox_with_volumes_and_metadata(
+            created.id,
+            NewTimeout::UseExisting,
+            None,
+            Some(oversized),
+        )
+        .await
+        .expect_err("an oversized reserved key must be rejected");
+    assert!(
+        matches!(err, OrchestratorError::InvalidMetadata { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+/// A failed resuming mark leaves the in-memory metadata with the labels the
+/// sandbox had before the request.
+#[tokio::test]
+async fn resume_mark_resuming_failure_restores_previous_attribution_labels() -> Result<()> {
+    setup();
+    let persister = RecordingPersister::default();
+    let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        persister.clone(),
+    );
+    let created = orchestrator
+        .create_sandbox(create_request(
+            Some(60),
+            &[("team", "infra"), ("preloop.attr.run", "run-1")],
+        ))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    persister.clear_calls();
+    persister.fail_next(RecordingCall::MarkResuming);
+
+    let err = orchestrator
+        .resume_sandbox_with_volumes_and_metadata(
+            created.id,
+            NewTimeout::UseExisting,
+            None,
+            Some(HashMap::from([(
+                "preloop.attr.run".to_string(),
+                "run-2".to_string(),
+            )])),
+        )
+        .await
+        .expect_err("resume should fail when the resuming mark cannot be written");
+
+    assert!(matches!(err, OrchestratorError::InternalError(_)));
+    assert_eq!(persister.calls(), vec![RecordingCall::MarkResuming]);
+    let metadata = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("metadata should remain after resume mark failure")
+        .user_metadata
+        .expect("stored metadata");
+    assert_eq!(
+        metadata.get("preloop.attr.run").map(String::as_str),
+        Some("run-1"),
+        "the labels of a failed resume must not stick"
+    );
+    assert_eq!(metadata.get("team").map(String::as_str), Some("infra"));
+    Ok(())
+}
+
+/// The labels a resume writes reach the persisted record through the resuming
+/// mark's single write: a failed resume followed by a restart restores the
+/// sandbox with them, without any metadata PATCH.
+#[tokio::test]
+async fn resume_metadata_is_durable_in_the_resuming_record() -> Result<()> {
+    setup();
+    let temp = TempDir::new().expect("tempdir");
+    let records_root = temp.path().to_path_buf();
+
+    // Scoped so the first orchestrator, and the RocksDB handle its persister
+    // holds, are dropped before the "restarted" process opens the same records.
+    let sandbox_id = {
+        let behavior = Arc::new(MockBehavior::new());
+        let orchestrator = make_orchestrator_without_background_with_factory_and_persister(
+            InMemoryMetadataStore::new(),
+            MockBackendFactory::with_behavior(behavior.clone()),
+            FileBackedSandboxPersister::new_for_test(records_root.clone()),
+        );
+        let created = orchestrator
+            .create_sandbox(create_request(
+                Some(60),
+                &[("team", "pool"), ("preloop.attr.run", "run-1")],
+            ))
+            .await?;
+        orchestrator.pause_sandbox(created.id).await?;
+        // Fail after the resuming mark: the claim's labels are in the record,
+        // and the rollback returns it to a loadable paused record carrying
+        // them.
+        behavior.push_action(
+            MockOperation::WaitForReady,
+            MockAction::Fail {
+                message: "forced resume wait failure".to_string(),
+            },
+        );
+        orchestrator
+            .resume_sandbox_with_volumes_and_metadata(
+                created.id,
+                NewTimeout::UseExisting,
+                None,
+                Some(HashMap::from([
+                    ("preloop.attr.run".to_string(), "run-2".to_string()),
+                    ("preloop.attr.job".to_string(), "job-2".to_string()),
+                ])),
+            )
+            .await
+            .expect_err("resume should fail when the restored sandbox is not ready");
+        created.id
+    };
+
+    let restarted = Orchestrator::new(
+        InMemoryMetadataStore::new(),
+        MockBackendFactory::new(),
+        FileBackedSandboxPersister::new_for_test(records_root),
+    )
+    .await?;
+    let restored = restarted
+        .get_sandbox(&sandbox_id)
+        .await?
+        .expect("paused sandbox should be restored after a restart");
+    assert_eq!(restored.state, SandboxState::Paused);
+    let metadata = restored.user_metadata.expect("restored metadata");
+    assert_eq!(
+        metadata.get("preloop.attr.run").map(String::as_str),
+        Some("run-2")
+    );
+    assert_eq!(
+        metadata.get("preloop.attr.job").map(String::as_str),
+        Some("job-2")
+    );
+    assert_eq!(metadata.get("team").map(String::as_str), Some("pool"));
     Ok(())
 }
 

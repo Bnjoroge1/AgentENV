@@ -65,21 +65,72 @@ impl SandboxStageTimer {
         Self { operation }
     }
 
-    pub async fn time<F, T, E>(&self, stage: &'static str, future: F) -> Result<T, E>
-    where
-        F: Future<Output = Result<T, E>>,
-    {
-        let _inflight = SandboxStageInFlight::new(self.operation, stage);
-        crate::operation::stage(stage);
-        // A child span named after the stage, so a trace breaks the operation
-        // down the way the stage histogram does.
+    /// The stage span [`Self::time`] instruments its future with.
+    /// Creating the span at the call site and running the future elsewhere lets
+    /// a caller instrument work that outlives its request while keeping the
+    /// stage breakdown the trace shows for a timed stage.
+    ///
+    /// The span is a *detached* child, not a tracing child: a tracing child
+    /// span holds its parent open in the registry until it closes, which would
+    /// keep the request's span open for the detached task's whole duration —
+    /// the exact overstatement `in_current_span` caused. Instead the span is
+    /// created with no parent and adopts the current span's trace context via
+    /// [`agentenv_observability::otel::adopt_parent_context`], so it joins the
+    /// same trace (parented to the request's span for export) without keeping
+    /// the request's span alive.
+    pub fn detached_stage_span(&self, stage: &'static str) -> tracing::Span {
         let span = tracing::info_span!(
             "sandbox_stage",
+            parent: None,
             otel.name = stage,
             operation = self.operation,
             stage,
             otel.status_code = tracing::field::Empty,
         );
+        if let Some(parent) = agentenv_observability::otel::context_of(&tracing::Span::current()) {
+            agentenv_observability::otel::adopt_parent_context(&span, parent);
+        }
+        span
+    }
+
+    /// The stage span [`Self::time`] instruments its future with: a tracing
+    /// child of whatever span is current when it is called, so a trace breaks
+    /// the operation down the way the stage histogram does.
+    ///
+    /// For work that outlives the request use [`Self::detached_stage_span`];
+    /// a tracing child span holds its parent open until it closes, which is
+    /// only right while the parent request is actually waiting on the work.
+    pub fn stage_span(&self, stage: &'static str) -> tracing::Span {
+        tracing::info_span!(
+            "sandbox_stage",
+            otel.name = stage,
+            operation = self.operation,
+            stage,
+            otel.status_code = tracing::field::Empty,
+        )
+    }
+
+    pub async fn time<F, T, E>(&self, stage: &'static str, future: F) -> Result<T, E>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
+        self.time_in_span(stage, self.stage_span(stage), future)
+            .await
+    }
+
+    /// Times `future` against `span`, which must be the stage span for `stage`
+    /// from [`Self::stage_span`].
+    pub async fn time_in_span<F, T, E>(
+        &self,
+        stage: &'static str,
+        span: tracing::Span,
+        future: F,
+    ) -> Result<T, E>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
+        let _inflight = SandboxStageInFlight::new(self.operation, stage);
+        crate::operation::stage(stage);
         let start = Instant::now();
         let result = future.instrument(span.clone()).await;
         if result.is_err() {
