@@ -198,6 +198,12 @@ pub(crate) struct BackendState {
     pub(crate) pressure_lock: Mutex<()>,
     pub(crate) evict_global: AtomicU64,
     pub(crate) evict_user: AtomicU64,
+    /// Free bytes sampled by the latest eviction pass, or `UNKNOWN_AVAIL_BYTES`.
+    last_avail_bytes: AtomicU64,
+    /// Disk pressure as seen by the latest eviction pass.
+    disk_pressure: AtomicBool,
+    /// Unix nanos of the latest disk-pressure transition line.
+    disk_pressure_logged_nanos: AtomicU64,
 }
 
 impl BackendState {
@@ -212,6 +218,9 @@ impl BackendState {
             pressure_lock: Mutex::new(()),
             evict_global: AtomicU64::new(0),
             evict_user: AtomicU64::new(0),
+            last_avail_bytes: AtomicU64::new(UNKNOWN_AVAIL_BYTES),
+            disk_pressure: AtomicBool::new(false),
+            disk_pressure_logged_nanos: AtomicU64::new(0),
         }
     }
 
@@ -240,6 +249,15 @@ impl BackendState {
             {
                 Ok(entry) => {
                     let bytes = entry.total_cached_bytes();
+                    tracing::info!(
+                        cache_dir = %options.cache_dir.display(),
+                        cache_id = %cache_id,
+                        key = %entry.key,
+                        cached_bytes = bytes,
+                        source_size = entry.source_size.load(Ordering::Relaxed),
+                        idle_secs = entry_idle_secs(&entry),
+                        "loaded cache entry from disk"
+                    );
                     state.current_bytes.fetch_add(bytes, Ordering::Relaxed);
                     state
                         .cache_entries
@@ -313,10 +331,47 @@ impl Drop for FileCacheBackend {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-enum EvictionCounter {
-    Global,
-    User,
+/// Why cached data is removed. Each reason is logged at INFO and counted under
+/// its own metric label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvictionReason {
+    /// An open entry idle past `open_evict_idle`, reclaimed under pressure.
+    IdleReclaim,
+    /// Cache filesystem free space below `DEFAULT_DISK_AVAIL_BYTES`.
+    DiskPressure,
+    /// Cached bytes above the capacity watermark.
+    SizeCap,
+    /// Mapping budget above the mmap watermark.
+    MmapGc,
+    /// Unlink or explicit delete of one entry by name.
+    ExplicitDelete,
+    /// `evict_by_size` request.
+    ExplicitSize,
+    /// `evict_global` / `reset`.
+    GlobalReset,
+    /// Entry replaced by `rename_store_key`.
+    Rename,
+}
+
+impl EvictionReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IdleReclaim => "idle_reclaim",
+            Self::DiskPressure => "disk_pressure",
+            Self::SizeCap => "size_cap",
+            Self::MmapGc => "mmap_gc",
+            Self::ExplicitDelete => "explicit_delete",
+            Self::ExplicitSize => "explicit_size",
+            Self::GlobalReset => "global_reset",
+            Self::Rename => "rename",
+        }
+    }
+
+    /// Caller-requested removals count toward `evict_user`; system pressure and
+    /// resets count toward `evict_global`.
+    fn is_user_request(self) -> bool {
+        matches!(self, Self::ExplicitDelete | Self::ExplicitSize)
+    }
 }
 
 #[derive(Default)]
@@ -336,6 +391,19 @@ struct DiskPressureSnapshot {
     /// and is independent of the cache pool's configured capacity.
     evict_bytes: u64,
     fs_capacity_bytes: Option<u64>,
+    /// Free bytes sampled from the cache filesystem; `None` when sampling failed.
+    avail_bytes: Option<u64>,
+}
+
+/// `BackendState::last_avail_bytes` before the first sample or when sampling fails.
+const UNKNOWN_AVAIL_BYTES: u64 = u64::MAX;
+/// Minimum spacing between disk-pressure transition lines, so free space that
+/// hovers around the threshold cannot flood the log.
+const DISK_PRESSURE_LOG_INTERVAL_NANOS: u64 = 10 * 1_000_000_000;
+
+/// Seconds since `entry` was last used, for log lines.
+fn entry_idle_secs(entry: &CacheEntry) -> u64 {
+    now_unix_nanos().saturating_sub(entry.last_access()) / 1_000_000_000
 }
 
 impl FileCacheBackend {
@@ -579,6 +647,7 @@ impl FileCacheBackend {
         DiskPressureSnapshot {
             evict_bytes: DEFAULT_DISK_AVAIL_BYTES.saturating_sub(space.avail_bytes),
             fs_capacity_bytes: Some(space.capacity_bytes),
+            avail_bytes: Some(space.avail_bytes),
         }
     }
 
@@ -701,6 +770,47 @@ impl FileCacheBackend {
             .collect()
     }
 
+    /// Count one removal of `released` cached bytes under `reason`.
+    fn record_eviction(reason: EvictionReason, released: u64) {
+        ::metrics::counter!(
+            "agentenv_overlaybd_cache_evictions_total",
+            "reason" => reason.as_str()
+        )
+        .increment(1);
+        ::metrics::counter!(
+            "agentenv_overlaybd_cache_evicted_bytes_total",
+            "reason" => reason.as_str()
+        )
+        .increment(released);
+    }
+
+    /// Free bytes observed by the latest eviction pass, if it sampled them.
+    fn observed_avail(state: &BackendState) -> Option<u64> {
+        match state.last_avail_bytes.load(Ordering::Relaxed) {
+            UNKNOWN_AVAIL_BYTES => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    /// Count an entry open. The first open of each entry per process is logged
+    /// at INFO: `created` means no cache state existed, so a cold fill follows;
+    /// `attached` reuses an entry loaded from disk or opened earlier.
+    fn record_entry_open(entry: &CacheEntry, kind: &'static str) {
+        ::metrics::counter!("agentenv_overlaybd_cache_entry_opens_total", "kind" => kind)
+            .increment(1);
+        if !entry.attach_logged.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                cache_id = %entry.cache_id,
+                key = %entry.key,
+                kind = %kind,
+                cached_bytes = entry.total_cached_bytes(),
+                source_size = entry.source_size.load(Ordering::Relaxed),
+                idle_secs = entry_idle_secs(entry),
+                "cache entry opened"
+            );
+        }
+    }
+
     /// Reclaim the cached blocks of an open entry without removing the entry:
     /// open handles keep working (reads miss and fall back to the source) and
     /// later reads refill the entry normally.
@@ -708,7 +818,6 @@ impl FileCacheBackend {
         state: &BackendState,
         options: &FileCacheBackendOptions,
         cache_id: &str,
-        counter: EvictionCounter,
     ) -> u64 {
         let Some(entry) = state
             .cache_entries
@@ -727,7 +836,7 @@ impl FileCacheBackend {
             Err(err) => {
                 tracing::error!(
                     cache_id,
-                    reason = ?counter,
+                    reason = %EvictionReason::IdleReclaim.as_str(),
                     ?err,
                     "failed to evict cached blocks from open entry"
                 );
@@ -736,14 +845,18 @@ impl FileCacheBackend {
         };
         if released > 0 {
             Self::subtract_current_bytes_for(state, options, released);
-            match counter {
-                EvictionCounter::Global => {
-                    state.evict_global.fetch_add(released, Ordering::Relaxed);
-                }
-                EvictionCounter::User => {
-                    state.evict_user.fetch_add(released, Ordering::Relaxed);
-                }
-            }
+            state.evict_global.fetch_add(released, Ordering::Relaxed);
+            Self::record_eviction(EvictionReason::IdleReclaim, released);
+            tracing::info!(
+                cache_id,
+                key = %entry.key,
+                reason = %EvictionReason::IdleReclaim.as_str(),
+                released_bytes = released,
+                idle_secs = entry_idle_secs(&entry),
+                open_count = entry.open_count.load(Ordering::SeqCst),
+                fs_free_bytes = ?Self::observed_avail(state),
+                "cache entry blocks reclaimed"
+            );
         }
         released
     }
@@ -752,7 +865,7 @@ impl FileCacheBackend {
         state: &BackendState,
         options: &FileCacheBackendOptions,
         cache_id: &str,
-        counter: EvictionCounter,
+        reason: EvictionReason,
     ) -> EvictedBytes {
         let (entry, notify) = {
             let mut slot_ref = match state.cache_entries.get_mut(cache_id) {
@@ -773,7 +886,7 @@ impl FileCacheBackend {
             Err(err) => {
                 tracing::warn!(
                     cache_id,
-                    reason = ?counter,
+                    reason = %reason.as_str(),
                     ?err,
                     "failed to evict cache entry; keeping it active"
                 );
@@ -790,23 +903,25 @@ impl FileCacheBackend {
 
         if released > 0 {
             Self::subtract_current_bytes_for(state, options, released);
-            match counter {
-                EvictionCounter::Global => {
-                    state.evict_global.fetch_add(released, Ordering::Relaxed);
-                }
-                EvictionCounter::User => {
-                    state.evict_user.fetch_add(released, Ordering::Relaxed);
-                }
+            if reason.is_user_request() {
+                state.evict_user.fetch_add(released, Ordering::Relaxed);
+            } else {
+                state.evict_global.fetch_add(released, Ordering::Relaxed);
             }
         }
 
+        Self::record_eviction(reason, released);
         let mmap = entry.mmap_bytes();
-        tracing::debug!(
+        tracing::info!(
             cache_id,
-            reason = ?counter,
-            cached_bytes = released,
+            key = %entry.key,
+            reason = %reason.as_str(),
+            released_bytes = released,
             mmap_bytes = mmap,
-            "evicted cache entry"
+            source_size = entry.source_size.load(Ordering::Relaxed),
+            idle_secs = entry_idle_secs(&entry),
+            fs_free_bytes = ?Self::observed_avail(state),
+            "cache entry evicted"
         );
         EvictedBytes {
             disk: released,
@@ -829,9 +944,53 @@ impl FileCacheBackend {
         }
     }
 
+    /// Log disk-pressure transitions, at most once per
+    /// [`DISK_PRESSURE_LOG_INTERVAL_NANOS`]. The sampled free bytes are the
+    /// value that drove the transition.
+    fn log_disk_pressure_transition(
+        state: &BackendState,
+        options: &FileCacheBackendOptions,
+        disk: DiskPressureSnapshot,
+        capacity: u64,
+        current_bytes: u64,
+    ) {
+        let pressing = disk.evict_bytes > 0;
+        if state.disk_pressure.swap(pressing, Ordering::Relaxed) == pressing {
+            return;
+        }
+        let now = now_unix_nanos();
+        let last = state.disk_pressure_logged_nanos.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < DISK_PRESSURE_LOG_INTERVAL_NANOS {
+            return;
+        }
+        state
+            .disk_pressure_logged_nanos
+            .store(now, Ordering::Relaxed);
+        tracing::info!(
+            cache_dir = %options.cache_dir.display(),
+            pressing,
+            free_bytes = ?disk.avail_bytes,
+            fs_capacity_bytes = ?disk.fs_capacity_bytes,
+            disk_free_threshold_bytes = DEFAULT_DISK_AVAIL_BYTES,
+            cached_bytes = current_bytes,
+            capacity_bytes = capacity,
+            "file cache disk pressure changed"
+        );
+    }
+
     async fn eviction_inner_for(state: &BackendState, options: &FileCacheBackendOptions) {
         let disk = Self::capture_disk_pressure(options);
-        let (disk_target, mmap_target, current_bytes, mmap_bytes) = {
+        Self::eviction_inner_with_disk(state, options, disk).await;
+    }
+
+    /// One eviction pass against a disk sample taken by the caller. Tests use
+    /// this to exercise disk pressure the host filesystem would not show.
+    async fn eviction_inner_with_disk(
+        state: &BackendState,
+        options: &FileCacheBackendOptions,
+        disk: DiskPressureSnapshot,
+    ) {
+        let (disk_target, mmap_target, cache_target, capacity, current_bytes, mmap_bytes) = {
             let _pressure_guard = state.pressure_lock.lock();
             let capacity = state.capacity_bytes.load(Ordering::Relaxed);
             let current_bytes = state.current_bytes.load(Ordering::Relaxed);
@@ -841,9 +1000,33 @@ impl FileCacheBackend {
             (
                 Self::pressure_evict_target(capacity, current_bytes, disk),
                 mmap_bytes.saturating_sub(Self::mmap_water_mark(mmap_capacity)),
+                // Cache-capacity share of the disk target, without the disk term.
+                Self::pressure_evict_target(
+                    capacity,
+                    current_bytes,
+                    DiskPressureSnapshot {
+                        evict_bytes: 0,
+                        ..disk
+                    },
+                ),
+                capacity,
                 current_bytes,
                 mmap_bytes,
             )
+        };
+        state.last_avail_bytes.store(
+            disk.avail_bytes.unwrap_or(UNKNOWN_AVAIL_BYTES),
+            Ordering::Relaxed,
+        );
+        Self::log_disk_pressure_transition(state, options, disk, capacity, current_bytes);
+        // Disk pressure outranks the capacity watermark, which outranks mapping
+        // GC, when labelling the entries this pass removes.
+        let reason = if disk.evict_bytes > 0 {
+            EvictionReason::DiskPressure
+        } else if cache_target > 0 {
+            EvictionReason::SizeCap
+        } else {
+            EvictionReason::MmapGc
         };
         let mut disk_remaining = disk_target;
         let mut mmap_remaining = mmap_target;
@@ -858,8 +1041,7 @@ impl FileCacheBackend {
                 if disk_remaining == 0 && mmap_remaining == 0 {
                     break;
                 }
-                let evicted =
-                    Self::evict_entry(state, options, &cache_id, EvictionCounter::Global).await;
+                let evicted = Self::evict_entry(state, options, &cache_id, reason).await;
                 // Every removed entry has a non-empty mapping.
                 if evicted.mmap > 0 {
                     evicted_entries += 1;
@@ -881,13 +1063,7 @@ impl FileCacheBackend {
                     if disk_remaining == 0 {
                         break;
                     }
-                    let bytes = Self::evict_open_entry_blocks(
-                        state,
-                        options,
-                        &cache_id,
-                        EvictionCounter::Global,
-                    )
-                    .await;
+                    let bytes = Self::evict_open_entry_blocks(state, options, &cache_id).await;
                     if bytes > 0 {
                         cleared_open_entries += 1;
                         cleared_open_disk_bytes = cleared_open_disk_bytes.saturating_add(bytes);
@@ -1132,9 +1308,13 @@ impl FileCacheBackend {
             if size == 0 {
                 break;
             }
-            let bytes =
-                Self::evict_entry(&self.state, &self.options, &cache_id, EvictionCounter::User)
-                    .await;
+            let bytes = Self::evict_entry(
+                &self.state,
+                &self.options,
+                &cache_id,
+                EvictionReason::ExplicitSize,
+            )
+            .await;
             evicted = evicted.saturating_add(bytes.disk);
             size = size.saturating_sub(bytes.disk);
         }
@@ -1143,7 +1323,9 @@ impl FileCacheBackend {
 
     pub async fn evict_store_key(&self, store_key: &str) -> Result<()> {
         let cache_id = cache_key_digest(store_key);
-        let bytes = self.force_recycle(&cache_id).await;
+        let bytes = self
+            .force_recycle(&cache_id, EvictionReason::ExplicitDelete)
+            .await;
         if bytes > 0 {
             self.state.evict_user.fetch_add(bytes, Ordering::Relaxed);
         }
@@ -1171,7 +1353,7 @@ impl FileCacheBackend {
                 &self.state,
                 &self.options,
                 &cache_id,
-                EvictionCounter::Global,
+                EvictionReason::GlobalReset,
             )
             .await;
         }
@@ -1186,7 +1368,7 @@ impl FileCacheBackend {
         let old_id = cache_key_digest(old_key);
         let new_id = cache_key_digest(new_key);
 
-        self.force_recycle(&new_id).await;
+        self.force_recycle(&new_id, EvictionReason::Rename).await;
 
         let old_entry = match self.state.cache_entries.remove(&old_id) {
             Some((_, CacheSlot::Active(entry))) => entry,
@@ -1465,6 +1647,7 @@ impl FileCacheBackend {
                             });
                         }
                         entry.open_count.fetch_add(1, Ordering::SeqCst);
+                        Self::record_entry_open(&entry, "attached");
                         return Ok(entry);
                     }
                     CacheSlot::Evicting(notify) => {
@@ -1494,6 +1677,7 @@ impl FileCacheBackend {
                 mmap_bytes = cache_entry.mmap_bytes(),
                 "created cache entry"
             );
+            let created = Arc::clone(&cache_entry);
             let slot_ref = self
                 .state
                 .cache_entries
@@ -1502,6 +1686,12 @@ impl FileCacheBackend {
             match slot_ref.value() {
                 CacheSlot::Active(entry) => {
                     entry.open_count.fetch_add(1, Ordering::SeqCst);
+                    let kind = if Arc::ptr_eq(entry, &created) {
+                        "created"
+                    } else {
+                        "attached"
+                    };
+                    Self::record_entry_open(entry, kind);
                     return Ok(entry.clone());
                 }
                 CacheSlot::Evicting(notify) => {
@@ -1622,7 +1812,7 @@ impl FileCacheBackend {
             .is_some_and(|scheduler| scheduler.is_closed())
     }
 
-    async fn force_recycle(&self, cache_id: &str) -> u64 {
+    async fn force_recycle(&self, cache_id: &str, reason: EvictionReason) -> u64 {
         let (entry, notify) = {
             let mut slot_ref = match self.state.cache_entries.get_mut(cache_id) {
                 Some(r) => r,
@@ -1641,6 +1831,7 @@ impl FileCacheBackend {
             Err(err) => {
                 tracing::warn!(
                     cache_id,
+                    reason = %reason.as_str(),
                     ?err,
                     "failed to recycle cache entry; keeping it active"
                 );
@@ -1655,11 +1846,16 @@ impl FileCacheBackend {
         self.state.cache_entries.remove(cache_id);
         notify.notify_waiters();
         self.subtract_current_bytes(released);
-        tracing::debug!(
+        Self::record_eviction(reason, released);
+        tracing::info!(
             cache_id,
-            cached_bytes = released,
+            key = %entry.key,
+            reason = %reason.as_str(),
+            released_bytes = released,
             mmap_bytes = entry.mmap_bytes(),
-            "recycled cache entry"
+            idle_secs = entry_idle_secs(&entry),
+            fs_free_bytes = ?Self::observed_avail(&self.state),
+            "cache entry evicted"
         );
         released
     }
@@ -1749,5 +1945,134 @@ mod tests {
         assert_eq!(state.mmap_bytes.load(Ordering::Relaxed), 4 * page);
         drop(mapping);
         assert_eq!(state.mmap_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// Collects the tracing output written while a capture guard is alive.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Route this thread's INFO events into the returned buffer until the guard drops.
+    fn capture_info_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// Insert a one-block entry last used at `last_access` (unix nanos), open or closed.
+    fn cached_entry(
+        options: &FileCacheBackendOptions,
+        state: &BackendState,
+        id: &str,
+        last_access: u64,
+        open: bool,
+    ) -> Arc<CacheEntry> {
+        let page = options.block_size;
+        let entry = CacheEntry::create(
+            id.into(),
+            format!("/{id}"),
+            4 * page,
+            options,
+            EntryPaths::new(&options.cache_dir, id),
+            state.mmap_bytes.clone(),
+        )
+        .unwrap();
+        entry.write_block(0, &vec![0x5a; page as usize]).unwrap();
+        entry
+            .last_access_nanos
+            .store(last_access, Ordering::Relaxed);
+        if open {
+            entry.open_count.store(1, Ordering::SeqCst);
+        }
+        state.current_bytes.fetch_add(page, Ordering::Relaxed);
+        state
+            .cache_entries
+            .insert(id.into(), CacheSlot::Active(entry.clone()));
+        entry
+    }
+
+    /// A disk sample that asks for one page back, as if the filesystem had
+    /// `DEFAULT_DISK_AVAIL_BYTES - page` bytes free.
+    fn disk_pressure_sample(page: u64) -> DiskPressureSnapshot {
+        DiskPressureSnapshot {
+            evict_bytes: page,
+            fs_capacity_bytes: Some(1 << 40),
+            avail_bytes: Some(DEFAULT_DISK_AVAIL_BYTES - page),
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_pressure_eviction_logs_reason_and_free_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let options = FileCacheBackendOptions {
+            cache_dir: tmp.path().to_path_buf(),
+            block_size: page,
+            ..Default::default()
+        };
+        let state = BackendState::new(options.capacity_bytes, options.mmap_capacity_bytes);
+        cached_entry(&options, &state, "older", 1, false);
+        cached_entry(&options, &state, "newer", 2, false);
+        let (logs, _guard) = capture_info_logs();
+
+        FileCacheBackend::eviction_inner_with_disk(&state, &options, disk_pressure_sample(page))
+            .await;
+
+        // One page of shortfall is covered by the least recently used closed entry.
+        assert!(!state.cache_entries.contains_key("older"));
+        assert!(state.cache_entries.contains_key("newer"));
+        let text = logs.text();
+        assert!(text.contains("file cache disk pressure changed"), "{text}");
+        assert!(text.contains("cache entry evicted"), "{text}");
+        assert!(text.contains("reason=disk_pressure"), "{text}");
+        assert!(text.contains("key=/older"), "{text}");
+        assert!(text.contains("fs_free_bytes=Some("), "{text}");
+    }
+
+    #[tokio::test]
+    async fn idle_open_reclaim_logs_reason_and_keeps_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let options = FileCacheBackendOptions {
+            cache_dir: tmp.path().to_path_buf(),
+            block_size: page,
+            ..Default::default()
+        };
+        let state = BackendState::new(options.capacity_bytes, options.mmap_capacity_bytes);
+        // Held open and last used at the epoch, far past the 600 s idle default.
+        let held = cached_entry(&options, &state, "held", 1, true);
+        let (logs, _guard) = capture_info_logs();
+
+        FileCacheBackend::eviction_inner_with_disk(&state, &options, disk_pressure_sample(page))
+            .await;
+
+        // Open entries are never removed under pressure; only their blocks are reclaimed.
+        assert!(state.cache_entries.contains_key("held"));
+        assert_eq!(held.total_cached_bytes(), 0);
+        let text = logs.text();
+        assert!(text.contains("cache entry blocks reclaimed"), "{text}");
+        assert!(text.contains("reason=idle_reclaim"), "{text}");
+        assert!(text.contains("key=/held"), "{text}");
     }
 }

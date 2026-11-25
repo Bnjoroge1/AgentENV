@@ -131,8 +131,11 @@ pub fn setup_tracing(dst: Option<PathBuf>, level: LevelFilter) -> Result<()> {
     // take ownership of `log::` operations
     LogTracer::init().context("add log to tracing")?;
 
+    // The overlaybd block cache reports entry lifecycle, evictions and
+    // disk-pressure transitions at INFO under this target. Without it the
+    // daemon filter drops them, so nothing about cache retention is logged.
     let default_filter = format!(
-        "agentenv=info,envd=info,uvm_ublk={}",
+        "agentenv=info,envd=info,uvm_ublk={},overlaybd::backend::cache=info",
         level.to_string().to_ascii_lowercase()
     );
     let env_filter =
