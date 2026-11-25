@@ -253,6 +253,11 @@ def _s1_positive(ctx, w, tpl):
     ctx.evidence("guest: virtio device ids, relay process, published sockets", g.out)
     ctx.check("guest sees virtio-vsock (0x0013) and relay-published git/cache/services sockets",
               "0x0013" in g.out and all(x in g.out for x in ("git.sock", "cache.sock", "services.sock")), g.out[:500])
+    if w.variant.extra_vsock.get("required"):
+        cmdline = a.sh(sid, "cat /proc/cmdline", timeout=20).out
+        ctx.evidence("guest: kernel command line", cmdline)
+        ctx.check("guest cmdline carries aenv.vsock=required", "aenv.vsock=required" in cmdline, cmdline)
+        ctx.check("relay runs with --require-vsock", "--require-vsock" in g.out, g.out[:500])
     m0 = vs(w.server.metrics())
     n = 20
     bad = [i for i in range(n) if not a.exec(sid, "echo", "v%d" % i).ok]
@@ -1226,4 +1231,7 @@ def s10(ctx, w):
 
 def s11(ctx, w):
     """Required mode must accept a snapshot captured with the relay and kernel."""
-    _s1_positive(ctx, w, ensure_new(w))
+    # Build a fresh template with this variant: the shared "new" template was
+    # captured with required mode off, so it would not carry the boot contract.
+    snap, _, _ = w.build_template("e2e-required-%d" % int(time.time()))
+    _s1_positive(ctx, w, snap)
