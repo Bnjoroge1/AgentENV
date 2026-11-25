@@ -385,6 +385,7 @@ existing snapshots and paused states without that field remain TCP-only.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | boolean | `false` | Attach one Firecracker vsock device and start the host broker for newly booted sandboxes. A setup failure fails the launch closed. |
+| `required` | boolean | `false` | Require vsock instead of treating it as an optional transport. Requires `enabled` and at least one consumer (`proxy_envd` or a `[vsock.forward]` target); it never enables the transport implicitly and fails closed. Cold boots add `aenv.vsock=required` and the guest refuses to start when AF_VSOCK is unavailable. A snapshot launched from a template is refused unless it records a vsock device, this node's supported kernel version and a capture-time relay probe; that check reads recorded metadata only. |
 | `proxy_envd` | boolean | `false` | Use vsock only for reverse-proxy requests whose target is the sandbox control-plane port. Requires `enabled` and `tools.control_plane_port = 49983` because the shipped relay is fixed to 49983; other proxy traffic remains TCP. |
 | `max_guest_connections` | integer | `768` | Per-sandbox cap for guest-initiated connections across all registered services. Leaves headroom below Firecracker's 1023-device limit. |
 | `max_connections_per_service` | integer | `256` | Per-sandbox cap for one guest-to-host service. Excess connections are closed immediately; accept loops never wait. |
