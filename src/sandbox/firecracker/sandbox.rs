@@ -2724,7 +2724,7 @@ impl FirecrackerSandbox {
             self.fc_instance.set_mmds(&mmds_metadata).await?;
         }
 
-        if let Some(device) = config.common.vsock.as_ref() {
+        if let Some(device) = common.vsock.as_ref() {
             self.fc_instance
                 .set_vsock(device.guest_cid, &device.uds_path)
                 .await?;
