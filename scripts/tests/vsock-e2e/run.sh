@@ -9,7 +9,7 @@
 #   --groups LIST     comma list from: baseline,s1,s2,s3,s4,s5,s6,s7,s8,s9  (default all)
 #   --repeat N        override the per-group repeat count (default: 3, s7/s8: 5)
 #   --fc VERSION      Firecracker version under deps/firecracker (default 1.15.1-patch-v1; also v1.17.0-preloop.1)
-#   --kernel NAME     guest kernel: default (vmlinux-6.1.175) or bake (6.1.175-preloop4)
+#   --kernel NAME     guest kernel: default or bake (both 6.18.0-preloop3)
 #   --keep            keep the remote state dir (home/run/logs/work dirs) after the run
 #   --rebuild         rebuild binaries even if cached for this commit
 #   --run-id ID       run id (default: UTC timestamp)

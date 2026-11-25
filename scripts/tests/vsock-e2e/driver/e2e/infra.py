@@ -33,6 +33,11 @@ REGCTL_CONFIG = STATE / "regctl" / "config.json"
 TOOLS_V2 = os.environ.get("E2E_TOOLS_VERSION", "0.1.0-vsock.2")
 FC_VERSION = os.environ.get("E2E_FC_VERSION", "1.15.1-patch-v1")
 KERNEL = os.environ.get("E2E_KERNEL", "default")
+# The 6.1.175 kernels this harness was written against are no longer in the
+# node deps tree; the supported guest kernel is 6.18.0-preloop3. The image is
+# passed explicitly for both --kernel arms so the tree's manifest pin is never
+# used to download anything.
+KERNEL_IMAGE = DEPS / "kernel" / os.environ.get("E2E_KERNEL_DIR", "6.18.0-preloop3") / "vmlinux.bin"
 
 
 # ------------------------------------------------------------------ registry
@@ -89,8 +94,9 @@ class Variant:
         t.append('home_path = "%s"\nruntime_path = "%s"\ndeps_path = "%s"\nvirtualization_mode = "kvm"\n' % (
             STATE / "home", STATE / "run", DEPS))
         t.append('[firecracker]\nversion = "%s"\nbinary_path = "%s"\nwork_dir = "%s"\n' % (self.fc, fc_bin, FCWORK))
-        if self.kernel == "bake":
-            t.append('[kernel]\nimage_path = "%s"\n' % (DEPS / "kernel" / "6.1.175-preloop4" / "vmlinux.bin"))
+        # Always pin the kernel explicitly: the harness's default arm used to
+        # rely on the tree's deps manifest, which still names 6.1.175.
+        t.append('[kernel]\nimage_path = "%s"\n' % KERNEL_IMAGE)
         if self.tools_v2:
             t.append('[tools]\nversion = "%s"\ndrive_path = "%s"\n' % (TOOLS_V2, ASSETS / ("tools-%s.ext4" % TOOLS_V2)))
         v = {"enabled": str(self.vsock).lower(), "proxy_envd": str(self.proxy_envd).lower()}

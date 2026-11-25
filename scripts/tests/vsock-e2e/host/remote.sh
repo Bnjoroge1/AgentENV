@@ -171,8 +171,7 @@ stage_deps() {
   for v in 1.15.1-patch-v1 v1.17.0-preloop.1; do
     [[ -x "$DEPS/firecracker/$v/firecracker" ]] || { mkdir -p "$DEPS/firecracker/$v"; cp -a "$up/firecracker/$v/." "$DEPS/firecracker/$v/"; }
   done
-  [[ -f "$DEPS/kernel/vmlinux-6.1.175/vmlinux.bin" ]] || { mkdir -p "$DEPS/kernel/vmlinux-6.1.175"; cp "$up/kernel/vmlinux-6.1.175/vmlinux.bin" "$DEPS/kernel/vmlinux-6.1.175/"; }
-  [[ -f "$DEPS/kernel/6.1.175-preloop4/vmlinux.bin" ]] || { mkdir -p "$DEPS/kernel/6.1.175-preloop4"; cp "$up/kernel/6.1.175-preloop4/vmlinux.bin" "$DEPS/kernel/6.1.175-preloop4/"; }
+  [[ -f "$DEPS/kernel/6.18.0-preloop3/vmlinux.bin" ]] || { mkdir -p "$DEPS/kernel/6.18.0-preloop3"; cp "$up/kernel/6.18.0-preloop3/vmlinux.bin" "$DEPS/kernel/6.18.0-preloop3/"; }
   [[ -d "$DEPS/overlaybd" ]] || cp -a "$up/overlaybd" "$DEPS/overlaybd"
   [[ -d "$DEPS/regctl" ]] || cp -a "$up/regctl" "$DEPS/regctl"
   [[ -f "$DEPS/tools/0.1.0/tools.ext4" ]] || { mkdir -p "$DEPS/tools/0.1.0"; cp "$up/tools/0.1.0/tools.ext4" "$DEPS/tools/0.1.0/"; }
