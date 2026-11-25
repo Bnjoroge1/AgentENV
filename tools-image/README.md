@@ -64,11 +64,15 @@ agentenv-tools:<TOOLS_VERSION>
 Published guest sockets are mode 0666: guest uids are not a security boundary,
 and the host-side broker authenticates every connection. The relay caps
 concurrent connections (`--max-conns`, default 768) to stay below
-Firecracker's 1023-connection device limit, closes excess connections
-immediately, and supports an optional `--idle-timeout`. If the guest kernel
-lacks AF_VSOCK, the relay logs once and parks instead of crash-looping under
-runsv. Drives built before vsock support contain no relay; `pivot-init` skips
-supervision and the guest continues to use TCP.
+Firecracker's 1023-connection device limit and closes excess connections
+immediately. That budget is partitioned by direction: `--serve-max-conns`
+(default 192) is reserved for host -> guest traffic and the remainder goes to
+guest -> host, so a guest flooding its published sockets cannot consume the
+slots the control plane needs for envd (and a burst of shell sessions cannot
+lock the guest out of the host services). `--idle-timeout` is optional. If the
+guest kernel lacks AF_VSOCK, the relay logs once and parks instead of
+crash-looping under runsv. Drives built before vsock support contain no relay;
+`pivot-init` skips supervision and the guest continues to use TCP.
 
 The relay propagates half-closes at its own socket boundaries, but Firecracker
 1.15's UDS muxer turns any one-sided shutdown into a full teardown: a guest
@@ -76,10 +80,11 @@ The relay propagates half-closes at its own socket boundaries, but Firecracker
 half-close the guest cannot send a reply. Protocols carried over the relay must
 be length-delimited or full-duplex; do not depend on EOF-then-reply.
 
-On the first EOF in either direction the relay frees its connection slot
-immediately and gives the opposite direction a 250 ms drain grace
-(`--drain-grace`) before closing both sockets; `--idle-timeout` remains the
-backstop for peers that never close. Supported: HTTP/1.1 and HTTP/2,
+The first EOF in either direction starts a 250 ms drain grace (`--drain-grace`),
+after which both sockets are closed and the connection's budget slot is
+released; the slot is held for the whole connection, so live device connections
+never exceed the configured cap. `--idle-timeout` remains the backstop for peers
+that never close either direction. Supported: HTTP/1.1 and HTTP/2,
 Connect/gRPC, SSH sessions, and other length-prefixed or full-duplex protocols.
 Not supported: raw `git://` and any protocol that half-closes and then waits
 for the peer to reply.

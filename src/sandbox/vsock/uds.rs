@@ -121,10 +121,7 @@ pub(crate) fn bind_service_with_backlog(
 
 /// Creates, binds, and listens on a Unix socket with an explicit backlog.
 /// The std listener owns the fd and closes it on any failure.
-fn bind_unix_listener(
-    path: &Path,
-    backlog: i32,
-) -> io::Result<std::os::unix::net::UnixListener> {
+fn bind_unix_listener(path: &Path, backlog: i32) -> io::Result<std::os::unix::net::UnixListener> {
     let (addr, addr_len) = unix_sockaddr(path)?;
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -155,6 +152,7 @@ fn lock_port(dir: &Path, port: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .mode(0o600)
         .open(&lock_path)?;
     // SAFETY: `file` owns a valid descriptor for the duration of the call.
@@ -285,7 +283,8 @@ pub(crate) async fn connect_guest(
     let uds = vsock_uds.to_path_buf();
     let task = tokio::task::spawn_blocking(move || connect_guest_blocking(&uds, port, deadline));
     let std_stream = match tokio::time::timeout_at(async_deadline, task).await {
-        Ok(joined) => joined.map_err(|err| io::Error::other(format!("vsock handshake task failed: {err}")))??,
+        Ok(joined) => joined
+            .map_err(|err| io::Error::other(format!("vsock handshake task failed: {err}")))??,
         // The queued task observes the expired deadline and returns promptly.
         Err(_) => return Err(timed_out("connecting to the Firecracker vsock socket")),
     };
@@ -825,13 +824,9 @@ mod tests {
     #[tokio::test]
     async fn connect_guest_rejects_an_expired_deadline() {
         let _guard = crate::sandbox::vsock::FD_HEAVY.write().await;
-        let err = connect_guest(
-            Path::new("/nonexistent/vsock.sock"),
-            5000,
-            Duration::ZERO,
-        )
-        .await
-        .unwrap_err();
+        let err = connect_guest(Path::new("/nonexistent/vsock.sock"), 5000, Duration::ZERO)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
@@ -1073,11 +1068,10 @@ mod tests {
         let path = fixture::service_path(&muxer.uds_path(), 5000);
         let host_listener = StdUnixListener::bind(&path).unwrap();
         let guest = muxer.guest_dial(5000).await.unwrap();
-        let (host_side, _) =
-            tokio::task::spawn_blocking(move || host_listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
+        let (host_side, _) = tokio::task::spawn_blocking(move || host_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
         // The host peer closes; the guest stays silent. Firecracker kills the
         // entry after CONN_SHUTDOWN_TIMEOUT and the slot comes back.
         drop(host_side);

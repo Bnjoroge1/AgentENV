@@ -14,6 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// vsockDialTimeout bounds one connect to the host broker. Keep it in step with
+// upstreamDialTimeout in relay.go so both directions fail alike.
+const vsockDialTimeout = 5 * time.Second
+
 // vsockAddr identifies one endpoint of a guest vsock connection.
 type vsockAddr struct {
 	cid  uint32
@@ -294,7 +298,7 @@ func dialVsock(cid, port uint32) (net.Conn, error) {
 		return nil, &net.OpError{Op: "dial", Net: "vsock", Err: err}
 	}
 	if err != nil {
-		deadline := time.Now().Add(30 * time.Second)
+		deadline := time.Now().Add(vsockDialTimeout)
 		for {
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
@@ -354,4 +358,3 @@ func isUnsupported(err error) bool {
 		errors.Is(err, unix.ENODEV) ||
 		errors.Is(err, unix.ENOSYS)
 }
-

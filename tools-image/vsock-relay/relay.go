@@ -27,42 +27,64 @@ func debugf(format string, arguments ...any) {
 	}
 }
 
-// server owns the relay's connection budget and moves bytes between an
-// accepted guest-side connection and a freshly dialled upstream connection.
-type server struct {
-	maxConns    int
-	idleTimeout time.Duration
-	drainGrace  time.Duration
-	sem         chan struct{}
+// budget bounds one traffic direction. The two directions have separate
+// budgets so neither can starve the other: a guest flooding its published
+// sockets must not consume the slots the control plane needs to reach envd,
+// and a host-side burst of shell sessions must not lock the guest out of the
+// host services.
+type budget struct {
+	limit int
+	sem   chan struct{}
 }
 
-func newServer(maxConns int, idleTimeout, drainGrace time.Duration) *server {
-	return &server{
-		maxConns:    maxConns,
-		idleTimeout: idleTimeout,
-		drainGrace:  drainGrace,
-		sem:         make(chan struct{}, maxConns),
-	}
+func newBudget(limit int) *budget {
+	return &budget{limit: limit, sem: make(chan struct{}, limit)}
 }
 
-func (s *server) acquire() bool {
+func (b *budget) acquire() bool {
 	select {
-	case s.sem <- struct{}{}:
+	case b.sem <- struct{}{}:
 		return true
 	default:
 		return false
 	}
 }
 
-func (s *server) release() {
-	<-s.sem
+func (b *budget) release() {
+	<-b.sem
+}
+
+// inUse reports how many connections currently hold a slot.
+func (b *budget) inUse() int {
+	return len(b.sem)
+}
+
+// server moves bytes between an accepted connection and a freshly dialled
+// upstream connection, charging each connection to the budget of its
+// direction. inbound serves --serve mappings (the host dials in); outbound
+// serves --publish mappings (the guest dials out).
+type server struct {
+	idleTimeout time.Duration
+	drainGrace  time.Duration
+	inbound     *budget
+	outbound    *budget
+}
+
+func newServer(inboundConns, outboundConns int, idleTimeout, drainGrace time.Duration) *server {
+	return &server{
+		idleTimeout: idleTimeout,
+		drainGrace:  drainGrace,
+		inbound:     newBudget(inboundConns),
+		outbound:    newBudget(outboundConns),
+	}
 }
 
 // serve accepts connections from listener and relays each one to an upstream
-// connection created by dial. Connections beyond maxConns are accepted and
-// immediately closed: the guest must never be able to stall the accept loop.
-// It returns nil only when the listener is closed.
-func (s *server) serve(listener net.Listener, dial func() (net.Conn, error)) error {
+// connection created by dial. Each connection is charged to b for its whole
+// life; when b is exhausted the connection is accepted and immediately closed,
+// so no peer can stall the accept loop. It returns nil only when the listener
+// is closed.
+func (s *server) serve(listener net.Listener, b *budget, dial func() (net.Conn, error)) error {
 	for {
 		client, err := listener.Accept()
 		if err != nil {
@@ -76,31 +98,36 @@ func (s *server) serve(listener net.Listener, dial func() (net.Conn, error)) err
 			return err
 		}
 		debugf("accepted %s", client.RemoteAddr())
-		if !s.acquire() {
+		if !b.acquire() {
+			debugf("shedding %s: the %d-connection budget for this direction is exhausted",
+				client.RemoteAddr(), b.limit)
 			_ = client.Close()
 			continue
 		}
 		go func() {
+			// The slot is held until both directions end: the opposite
+			// direction keeps draining for up to drainGrace after the first
+			// EOF, and Firecracker counts live device connections, not
+			// logical requests.
+			defer b.release()
 			upstream, err := dial()
 			if err != nil {
 				debugf("upstream dial for %s failed: %v", client.RemoteAddr(), err)
 				_ = client.Close()
-				s.release()
 				return
 			}
-			// The slot is released as soon as either direction ends; see relay.
-			s.relay(client, upstream, s.release)
+			s.relay(client, upstream)
 		}()
 	}
 }
 
 // relay copies both directions independently. Firecracker never forwards a
-// one-sided shutdown to the other peer, so waiting for both directions can
-// block forever and leak a connection slot. The first direction to end frees
-// the slot immediately; the opposite direction then gets drainGrace to finish
-// before both connections are closed. The idle timeout remains a backstop for
-// peers that never close either direction.
-func (s *server) relay(a, b net.Conn, onFirstClose func()) {
+// one-sided shutdown to the other peer, so waiting for both directions before
+// closing can block forever; the first direction to end starts drainGrace,
+// after which both connections are closed. The idle timeout remains a backstop
+// for peers that never close either direction. The caller holds the connection
+// budget slot until this returns.
+func (s *server) relay(a, b net.Conn) {
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
 	stopWatchdog := make(chan struct{})
@@ -126,9 +153,6 @@ func (s *server) relay(a, b net.Conn, onFirstClose func()) {
 	}()
 
 	<-firstClosed
-	if onFirstClose != nil {
-		onFirstClose()
-	}
 	if s.drainGrace > 0 {
 		drained := make(chan struct{})
 		go func() {
