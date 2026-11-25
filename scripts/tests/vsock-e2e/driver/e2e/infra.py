@@ -1,6 +1,7 @@
 """Infrastructure inside the privileged container: registry, server, API, CLI, PTY, metrics."""
 import atexit
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -38,6 +39,19 @@ KERNEL = os.environ.get("E2E_KERNEL", "default")
 # passed explicitly for both --kernel arms so the tree's manifest pin is never
 # used to download anything.
 KERNEL_IMAGE = DEPS / "kernel" / os.environ.get("E2E_KERNEL_DIR", "6.18.0-preloop3") / "vmlinux.bin"
+_FC_SHA256 = {}
+
+
+def firecracker_sha256(path):
+    """Digest the executable once per variant: the runtime registry requires it."""
+    key = str(path)
+    if key not in _FC_SHA256:
+        digest = hashlib.sha256()
+        with open(key, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        _FC_SHA256[key] = digest.hexdigest()
+    return _FC_SHA256[key]
 
 
 # ------------------------------------------------------------------ registry
@@ -93,7 +107,11 @@ class Variant:
         t = []
         t.append('home_path = "%s"\nruntime_path = "%s"\ndeps_path = "%s"\nvirtualization_mode = "kvm"\n' % (
             STATE / "home", STATE / "run", DEPS))
-        t.append('[firecracker]\nversion = "%s"\nbinary_path = "%s"\nwork_dir = "%s"\n' % (self.fc, fc_bin, FCWORK))
+        t.append('[firecracker]\nversion = "%s"\nruntime_id = "%s"\nbinary_path = "%s"\nwork_dir = "%s"\n' % (self.fc, self.fc, fc_bin, FCWORK))
+        # A custom binary_path now requires an immutable runtime entry carrying
+        # the executable digest; without it the server refuses to start.
+        t.append('[firecracker.runtimes."%s"]\nbinary_path = "%s"\nsha256 = "%s"\n' % (
+            self.fc, fc_bin, firecracker_sha256(fc_bin)))
         # Always pin the kernel explicitly: the harness's default arm used to
         # rely on the tree's deps manifest, which still names 6.1.175.
         t.append('[kernel]\nimage_path = "%s"\n' % KERNEL_IMAGE)
