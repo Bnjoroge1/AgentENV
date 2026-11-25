@@ -71,6 +71,24 @@ const GUEST_ARP_NOTIFY_BOOT_ARG: &str = "sysctl.net.ipv4.conf.all.arp_notify=1";
 /// makes the configured `*_per_sec` values equal the sustained per-second rate.
 const RATE_LIMIT_REFILL_TIME_MS: i64 = 1000;
 
+/// [`SandboxExecutor`] over one envd connection, used by the capture probe.
+///
+/// `SandboxExecutor` futures are `!Send` (it is an `#[async_trait(?Send)]`
+/// trait because a Firecracker sandbox holds `!Sync` tonic clients), while
+/// `SandboxBackend`'s async methods must be `Send`. The probe therefore drives
+/// this adapter on a dedicated current-thread runtime inside
+/// `spawn_blocking`, the same shape a template build uses.
+struct CaptureProbe {
+    envd: EnvdInstance,
+}
+
+#[async_trait(?Send)]
+impl SandboxExecutor for CaptureProbe {
+    fn executor(&self) -> Result<Executor> {
+        Ok(Executor::new(self.envd.clone()))
+    }
+}
+
 fn bandwidth_bucket(
     cfg: &crate::cfg::DiskRateLimitConfig,
 ) -> Result<Option<Box<firecracker_client::models::TokenBucket>>> {
@@ -407,6 +425,32 @@ impl SandboxBackend for FirecrackerSandbox {
             Err(error) => return self.recover_capture_failure("pause", error).await,
         };
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
+    }
+
+    async fn probe_capture_runtime_versions(
+        &mut self,
+    ) -> Option<crate::snapshot::SnapshotRuntimeVersions> {
+        let envd = self.envd_instance.clone()?;
+        let vmm_binary = self.firecracker_binary_path().to_path_buf();
+        let tools_drive_version = self.tools_drive_version().to_string();
+        tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            runtime.block_on(async move {
+                crate::sandbox::probe_runtime_versions(
+                    &CaptureProbe { envd },
+                    vmm_binary,
+                    tools_drive_version,
+                )
+                .await
+                .ok()
+            })
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {

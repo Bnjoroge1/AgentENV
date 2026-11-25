@@ -22,7 +22,7 @@ use super::backend::{
 };
 use super::{FreshSandboxBuildSpec, SandboxCaptureError, SandboxLaunchConfig};
 use crate::sandbox::CustomExtensionParams;
-use crate::snapshot::RunnableSnapshot;
+use crate::snapshot::{RunnableSnapshot, SnapshotRuntimeVersions};
 use crate::types::RuntimeArtifactSet;
 
 #[derive(Debug)]
@@ -298,6 +298,9 @@ pub struct MockBehavior {
     actions: Mutex<HashMap<MockOperation, VecDeque<MockAction>>>,
     on_operation: Mutex<HashMap<MockOperation, Arc<dyn Fn() + Send + Sync>>>,
     runtime_info: Mutex<SandboxRuntimeInfo>,
+    /// Versions the capture probe returns. Unset keeps the default
+    /// "no probe" behavior, so most tests see configured metadata.
+    capture_runtime_versions: Mutex<Option<SnapshotRuntimeVersions>>,
     envd: Mutex<Option<Arc<dyn super::EnvdApi>>>,
     source_config_paths: Mutex<Vec<std::path::PathBuf>>,
     stop_calls: AtomicUsize,
@@ -332,6 +335,22 @@ impl MockBehavior {
             .runtime_info
             .lock()
             .expect("runtime_info mutex poisoned") = runtime_info;
+    }
+
+    /// Make the next capture probe return `versions`. Used to test that a
+    /// successful guest probe replaces configured capture metadata.
+    pub fn set_capture_runtime_versions(&self, versions: SnapshotRuntimeVersions) {
+        *self
+            .capture_runtime_versions
+            .lock()
+            .expect("capture_runtime_versions mutex poisoned") = Some(versions);
+    }
+
+    fn capture_runtime_versions(&self) -> Option<SnapshotRuntimeVersions> {
+        self.capture_runtime_versions
+            .lock()
+            .expect("capture_runtime_versions mutex poisoned")
+            .clone()
     }
 
     fn runtime_info(&self) -> SandboxRuntimeInfo {
@@ -550,6 +569,12 @@ impl SandboxBackend for MockSandboxBackend {
 
     async fn resume(&mut self) -> Result<()> {
         self.behavior.apply_async(MockOperation::Resume).await
+    }
+
+    async fn probe_capture_runtime_versions(
+        &mut self,
+    ) -> Option<crate::snapshot::SnapshotRuntimeVersions> {
+        self.behavior.capture_runtime_versions()
     }
 
     async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {

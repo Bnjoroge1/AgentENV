@@ -2117,9 +2117,14 @@ where
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
-        let result = {
+        let (result, probed_runtime_versions) = {
             let mut sandbox = handle.lock().await;
-            sandbox.snapshot().await
+            // Probe while the guest is still running. `snapshot` pauses the
+            // VM, and a resume never probes, so this is the only point where
+            // the recorded kernel and tools-drive state can be observed.
+            let probed_runtime_versions = sandbox.probe_capture_runtime_versions().await;
+            let result = sandbox.snapshot().await;
+            (result, probed_runtime_versions)
         };
         let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,
@@ -2166,13 +2171,21 @@ where
         }
 
         self.finish_snapshot_operation(sandbox_id).await?;
-        let metadata = match self.store.get(&sandbox_id).await? {
+        let mut metadata = match self.store.get(&sandbox_id).await? {
             Some(metadata) => metadata,
             None => {
                 warn!("sandbox disappeared after snapshotting");
                 return Err(OrchestratorError::SandboxNotFound(sandbox_id));
             }
         };
+        if let Some(runtime_versions) = probed_runtime_versions {
+            debug!(
+                kernel_version = %runtime_versions.kernel_version,
+                vsock_relay = runtime_versions.vsock_relay,
+                "recording capture-time runtime versions"
+            );
+            metadata.runtime_versions = runtime_versions;
+        }
 
         info!("snapshot captured");
         Ok(SnapshotCaptureResult {
@@ -3392,11 +3405,7 @@ fn resources_with_runtime_info(
 fn configured_runtime_versions() -> SnapshotRuntimeVersions {
     let config = ConfigManager::global_config();
     SnapshotRuntimeVersions::new(
-        config
-            .kernel
-            .version
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
+        config.resolved_kernel_version().to_string(),
         config
             .firecracker
             .version
