@@ -1032,7 +1032,9 @@ async fn restore_proxy_route_republishes_running_target() {
         .unwrap()
         .is_none());
 
-    orchestrator.restore_proxy_route(sandbox_id, removed).await;
+    orchestrator
+        .restore_proxy_route(sandbox_id, removed, None)
+        .await;
     assert_eq!(
         proxy_target_for(&orchestrator, &sandbox_id).await.unwrap(),
         Some(target)
