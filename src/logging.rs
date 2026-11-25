@@ -17,7 +17,7 @@ use tracing_subscriber::{
     filter::filter_fn, fmt, layer::Context as LayerContext, registry::LookupSpan, EnvFilter, Layer,
 };
 
-const DEFAULT_FILTER: &str = "agentenv=info,envd=info,uvm_ublk=info";
+const DEFAULT_FILTER: &str = "agentenv=info,envd=info,uvm_ublk=info,overlaybd::backend::cache=info";
 const LOG_FORMAT_ENV: &str = "AENV_LOG_FORMAT";
 const LOG_SPAN_EVENTS_ENV: &str = "AENV_LOG_SPAN_EVENTS";
 
@@ -100,7 +100,7 @@ impl SpanEvents {
 
 /// Initialize process-wide logging once.
 ///
-/// - Log level filter comes from `RUST_LOG`, or defaults to `agentenv=info,envd=info,uvm_ublk=info`.
+/// - Log level filter comes from `RUST_LOG`, or defaults to `agentenv=info,envd=info,uvm_ublk=info,overlaybd::backend::cache=info`.
 /// - Output format comes from `AENV_LOG_FORMAT`: `compact` (default), `pretty`, or `json`.
 /// - Span lifecycle events come from `AENV_LOG_SPAN_EVENTS`: `off` (default), `new`, `enter`,
 ///   `exit`, `close`, `active`, or `full`.

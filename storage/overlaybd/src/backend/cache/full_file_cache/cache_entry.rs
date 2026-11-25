@@ -85,6 +85,11 @@ pub(crate) struct CacheEntry {
     /// this entry. Eviction takes the write side; refills and returned read
     /// slices hold read permits.
     pub(crate) refill_eviction_barrier: Arc<tokio::sync::RwLock<()>>,
+    /// Set once this entry's first open has been logged. Later opens only
+    /// update metrics, so each entry logs its open once per process.
+    pub(crate) attach_logged: AtomicBool,
+    /// Set once the first source fill since process start has been logged.
+    pub(crate) source_fill_logged: AtomicBool,
 }
 
 /// Shared in-flight uncached source read of one block: any awaiter's poll
@@ -304,6 +309,8 @@ impl CacheEntry {
             open_count: AtomicUsize::new(0),
             miss_fanouts: Mutex::new(HashMap::new()),
             refill_eviction_barrier: Arc::new(tokio::sync::RwLock::new(())),
+            attach_logged: AtomicBool::new(false),
+            source_fill_logged: AtomicBool::new(false),
         }))
     }
 
@@ -387,6 +394,8 @@ impl CacheEntry {
             open_count: AtomicUsize::new(0),
             miss_fanouts: Mutex::new(HashMap::new()),
             refill_eviction_barrier: Arc::new(tokio::sync::RwLock::new(())),
+            attach_logged: AtomicBool::new(false),
+            source_fill_logged: AtomicBool::new(false),
         }))
     }
 
@@ -749,6 +758,15 @@ impl CacheEntry {
         self.refills.fetch_add(1, Ordering::Relaxed);
         self.touch();
         self.dirty.store(true, Ordering::Relaxed);
+        if !self.source_fill_logged.swap(true, Ordering::Relaxed) {
+            ::metrics::counter!("agentenv_overlaybd_cache_source_fills_started_total").increment(1);
+            tracing::info!(
+                cache_id = %self.cache_id,
+                key = %self.key,
+                source_size = self.source_size.load(Ordering::Relaxed),
+                "cache entry first source fill since process start"
+            );
+        }
     }
 
     pub(crate) fn last_access(&self) -> u64 {

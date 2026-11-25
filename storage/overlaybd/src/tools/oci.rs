@@ -3,9 +3,10 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 /// Handle for invoking overlaybd CLI tools.
@@ -82,6 +83,12 @@ const UPPER_INDEX: &str = "upper.index";
 const IMAGE_JSON: &str = "image.json";
 const LAYER_COMMIT: &str = "layer.commit";
 const RESULT_TXT: &str = "result.txt";
+/// Per-invocation service config and log for `overlaybd-apply`; see
+/// `write_apply_service_config`.
+const APPLY_SERVICE_CONFIG: &str = "overlaybd-apply-service.json";
+const APPLY_LOG: &str = "overlaybd-apply.log";
+/// ERROR lines from the apply log attached to a failed conversion.
+const APPLY_LOG_EXCERPT_LINES: usize = 5;
 
 impl OverlaybdTools {
     pub fn from_bin_dir(bin_dir: impl Into<PathBuf>) -> Self {
@@ -130,6 +137,10 @@ impl OverlaybdTools {
         // `28 b5 2f fd` zstd frame). This is a temporary measure — once
         // overlaybd-apply reliably handles tar+zstd natively this branch can be
         // removed.
+        let apply_log = work_dir.join(APPLY_LOG);
+        let service_config = work_dir.join(APPLY_SERVICE_CONFIG);
+        let shared_log =
+            write_apply_service_config(&req.global_config_path, &apply_log, &service_config)?;
         let is_zstd = layer_uses_zstd_decompression(&req.input_layer_path).await?;
         let zstd_process = if is_zstd {
             debug!(
@@ -152,11 +163,10 @@ impl OverlaybdTools {
         } else {
             None
         };
-
         let mut cmd = self.base_command(&self.apply_bin, work_dir);
         cmd.arg(format!(
             "--service_config_path={}",
-            req.global_config_path.display()
+            service_config.display()
         ));
         if req.mkfs {
             cmd.arg("--mkfs");
@@ -188,6 +198,10 @@ impl OverlaybdTools {
         cmd.arg(&req.image_config_path);
 
         let apply_result = run(cmd).await;
+        if let Some(shared_log) = &shared_log {
+            forward_apply_log(&apply_log, shared_log);
+        }
+        let apply_result = apply_result.map_err(|error| attach_apply_log(error, &apply_log));
 
         if let Some((zstd_command_line, mut zstd_child, zstd_stderr)) = zstd_process {
             let zstd_status = zstd_child.wait().await.map_err(|e| {
@@ -484,6 +498,8 @@ fn cleanup_conversion_artifacts(
         (work_dir.join(UPPER_INDEX), false),
         (image_json.to_path_buf(), false),
         (result_txt.to_path_buf(), true),
+        (work_dir.join(APPLY_SERVICE_CONFIG), true),
+        (work_dir.join(APPLY_LOG), true),
     ];
 
     for (path, allow_missing) in paths {
@@ -500,6 +516,152 @@ fn cleanup_conversion_artifacts(
     }
 
     Ok(())
+}
+
+/// Writes this invocation's service config: a copy of the generated config with
+/// `logConfig.logPath` pointed at `log_path`. The shared overlaybd log rotates and
+/// every overlaybd process writes to it, so only a log of its own reliably holds
+/// this invocation's errors. The copy is owner-only because the generated config can
+/// carry registry credentials. Returns the shared log path the generated config named.
+fn write_apply_service_config(
+    global_config: &Path,
+    log_path: &Path,
+    dest: &Path,
+) -> Result<Option<PathBuf>, ToolExecutionError> {
+    let raw = std::fs::read_to_string(global_config).map_err(|error| {
+        ToolExecutionError::Other(anyhow::Error::new(error).context(format!(
+            "read overlaybd service config {}",
+            global_config.display()
+        )))
+    })?;
+    let mut config: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        ToolExecutionError::Other(anyhow::Error::new(error).context(format!(
+            "parse overlaybd service config {}",
+            global_config.display()
+        )))
+    })?;
+    let log_config = config
+        .as_object_mut()
+        .and_then(|root| {
+            root.entry("logConfig")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        })
+        .ok_or_else(|| {
+            ToolExecutionError::Other(anyhow::anyhow!(
+                "overlaybd service config {} has a logConfig that is not an object",
+                global_config.display()
+            ))
+        })?;
+    let shared_log = log_config
+        .get("logPath")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from);
+    log_config.insert("logPath".to_owned(), json!(path_to_json_string(log_path)?));
+    let serialized = serde_json::to_vec_pretty(&config).map_err(|error| {
+        ToolExecutionError::Other(
+            anyhow::Error::new(error).context("serialize overlaybd service config"),
+        )
+    })?;
+    // A retry in the same work dir must not inherit the previous attempt's lines.
+    match std::fs::remove_file(log_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ToolExecutionError::Other(
+                anyhow::Error::new(error)
+                    .context(format!("remove stale apply log {}", log_path.display())),
+            ));
+        }
+    }
+    write_owner_only(dest, &serialized)?;
+    Ok(shared_log)
+}
+
+/// Creates or truncates `path` with owner-only permissions and writes `contents`.
+fn write_owner_only(path: &Path, contents: &[u8]) -> Result<(), ToolExecutionError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| {
+            ToolExecutionError::Other(
+                anyhow::Error::new(error).context(format!("create {}", path.display())),
+            )
+        })?;
+    file.write_all(contents).map_err(|error| {
+        ToolExecutionError::Other(
+            anyhow::Error::new(error).context(format!("write {}", path.display())),
+        )
+    })
+}
+
+/// `overlaybd-apply` reports only "failed to extract" on stderr. Its errno and the
+/// failing tar entry are in the invocation's log, so attach that log's last ERROR lines.
+fn attach_apply_log(error: ToolExecutionError, apply_log: &Path) -> ToolExecutionError {
+    match error {
+        ToolExecutionError::NonZeroExit {
+            command_line,
+            exit_code,
+            stdout,
+            mut stderr,
+        } => {
+            stderr.push_str("\noverlaybd-apply log:\n");
+            stderr.push_str(&apply_log_excerpt(apply_log));
+            ToolExecutionError::NonZeroExit {
+                command_line,
+                exit_code,
+                stdout,
+                stderr,
+            }
+        }
+        other => other,
+    }
+}
+
+fn apply_log_excerpt(apply_log: &Path) -> String {
+    let log = match std::fs::read_to_string(apply_log) {
+        Ok(log) => log,
+        Err(error) => return format!("(unreadable {}: {error})", apply_log.display()),
+    };
+    let errors: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("|ERROR|"))
+        .collect();
+    if errors.is_empty() {
+        return format!("(no ERROR lines in {})", apply_log.display());
+    }
+    errors[errors.len().saturating_sub(APPLY_LOG_EXCERPT_LINES)..].join("\n")
+}
+
+/// Appends this invocation's log to the shared service log, so conversion history stays
+/// where operators already read it. A failed forward is reported, not fatal.
+fn forward_apply_log(apply_log: &Path, shared_log: &Path) {
+    use std::io::Write;
+
+    let forwarded = match std::fs::read(apply_log) {
+        Ok(contents) => std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(shared_log)
+            .and_then(|mut file| file.write_all(&contents)),
+        // A missing log means this invocation logged nothing.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = forwarded {
+        warn!(
+            apply_log = %apply_log.display(),
+            shared_log = %shared_log.display(),
+            %error,
+            "failed to forward overlaybd-apply log to the shared service log"
+        );
+    }
 }
 
 fn path_to_json_string(path: &Path) -> Result<String, ToolExecutionError> {
@@ -600,6 +762,16 @@ mod tests {
         let work_dir = tmp.path().join("work");
         let bin_dir = tmp.path().join("bin");
         let log_path = tmp.path().join("tool.log");
+        let global_config_path = tmp.path().join("global.json");
+        let shared_log = tmp.path().join("shared-overlaybd.log");
+        fs::write(
+            &global_config_path,
+            format!(
+                "{{\"logConfig\": {{\"logPath\": \"{}\"}}}}\n",
+                shared_log.display()
+            ),
+        )
+        .unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
 
         for tool in ["overlaybd-create", "overlaybd-apply", "overlaybd-commit"] {
@@ -620,7 +792,7 @@ mod tests {
         let req = ConvertLayerRequest {
             work_dir: work_dir.clone(),
             input_layer_path,
-            global_config_path: tmp.path().join("global.json"),
+            global_config_path,
             virtual_size_gib: 64,
             mkfs: true,
             lower_layers: vec![
@@ -667,9 +839,104 @@ mod tests {
         assert!(log.contains("--parent-uuid aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         assert!(log.contains(&format!(
             "--service_config_path={}",
-            req.global_config_path.display()
+            work_dir.join(APPLY_SERVICE_CONFIG).display()
         )));
         assert!(log.contains("--mkfs"));
+        assert!(
+            !work_dir.join(APPLY_SERVICE_CONFIG).exists(),
+            "apply service config should be cleaned after successful conversion"
+        );
+        assert!(
+            !work_dir.join(APPLY_LOG).exists(),
+            "apply log should be cleaned after successful conversion"
+        );
+    }
+
+    #[test]
+    fn convert_failure_reports_overlaybd_log_errors() {
+        let tmp = tempdir().unwrap();
+        let work_dir = tmp.path().join("work");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let shared_log = tmp.path().join("shared-overlaybd.log");
+        let global_config_path = tmp.path().join("global.json");
+        let global_config = format!(
+            "{{\"logConfig\": {{\"logLevel\": 1, \"logPath\": \"{}\"}}}}\n",
+            shared_log.display()
+        );
+        fs::write(&global_config_path, &global_config).unwrap();
+
+        write_script(
+            &bin_dir.join("overlaybd-create"),
+            "#!/bin/sh\n: > \"$1\"\n: > \"$2\"\n",
+        );
+        // overlaybd-apply reports only "failed to extract" on stderr. The errno is
+        // written to the service log named by the config it was given.
+        write_script(
+            &bin_dir.join("overlaybd-apply"),
+            r#"#!/bin/sh
+cfg=""
+for arg in "$@"; do
+  case "$arg" in
+    --service_config_path=*) cfg="${arg#--service_config_path=}" ;;
+  esac
+done
+log=$(sed -n 's/.*"logPath": *"\([^"]*\)".*/\1/p' "$cfg")
+printf '%s\n' '2026/11/20 18:46:02.508363|ERROR|th=1|libtar.cpp:138|extract_all:extract failed, filename usr/local/lib/a.jar errno=28(No space left on device)' >> "$log"
+printf 'failed to extract\n' >&2
+exit 255
+"#,
+        );
+        write_script(&bin_dir.join("overlaybd-commit"), "#!/bin/sh\nexit 0\n");
+
+        let input_layer_path = tmp.path().join("layer.tar");
+        fs::write(&input_layer_path, b"not-zstd-layer").unwrap();
+
+        let tools = OverlaybdTools::from_bin_dir(&bin_dir);
+        let req = ConvertLayerRequest {
+            work_dir: work_dir.clone(),
+            input_layer_path,
+            global_config_path: global_config_path.clone(),
+            virtual_size_gib: 64,
+            mkfs: false,
+            lower_layers: vec![],
+            uuid: None,
+            parent_uuid: None,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(tools.convert_local_oci_layer_to_overlaybd(&req))
+            .expect_err("overlaybd-apply exits non-zero");
+        let message = err.to_string();
+        assert!(message.contains("failed to extract"), "{message}");
+        assert!(
+            message.contains("errno=28(No space left on device)"),
+            "the overlaybd log line that explains the failure must reach the error: {message}"
+        );
+        assert!(
+            fs::read_to_string(&shared_log)
+                .unwrap()
+                .contains("errno=28(No space left on device)"),
+            "the conversion log should still reach the shared service log"
+        );
+        let mode = fs::metadata(work_dir.join(APPLY_SERVICE_CONFIG))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "the copied service config can carry registry credentials"
+        );
+        assert_eq!(
+            fs::read_to_string(&global_config_path).unwrap(),
+            global_config,
+            "the shared service config must not be rewritten"
+        );
     }
 
     #[test]

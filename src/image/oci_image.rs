@@ -596,6 +596,34 @@ async fn convert_standard_oci_layers_pipeline(
     .await
 }
 
+/// Scratch a missing layer needs beyond its blob: the overlaybd upper data and the
+/// sealed commit. Extraction size is unknown until it runs, so the compressed blob
+/// size stands in for the uncompressed contents.
+const LAYER_CONVERSION_SPACE_FACTOR: u64 = 4;
+
+/// Refuses to start converting a missing layer that the staging filesystem cannot
+/// hold. Starting anyway downloads the blob and then fails with ENOSPC partway
+/// through extraction, after minutes of work.
+fn ensure_layer_conversion_space(
+    work_root: &Path,
+    idx: usize,
+    layer: &OciLayerDescriptor,
+) -> Result<()> {
+    let required = layer.size.saturating_mul(LAYER_CONVERSION_SPACE_FACTOR);
+    let stats = nix::sys::statvfs::statvfs(work_root)
+        .with_context(|| format!("read free space for {}", work_root.display()))?;
+    let available = stats
+        .blocks_available()
+        .saturating_mul(stats.fragment_size());
+    ensure!(
+        available >= required,
+        "insufficient free space to convert layer {idx} ({}): need about {required} bytes under {}, {available} available",
+        layer.digest,
+        work_root.display()
+    );
+    Ok(())
+}
+
 async fn convert_standard_oci_layers_pipeline_inner(
     manifest: &OciManifest,
     image_ref: &str,
@@ -631,6 +659,7 @@ async fn convert_standard_oci_layers_pipeline_inner(
         }
 
         operation::stage("download_layers");
+        ensure_layer_conversion_space(work_root, idx, layer)?;
         let blob_path = producer
             .wait_layer_blob(idx, layer)
             .await
@@ -2730,6 +2759,104 @@ mod tests {
         OciManifestConfigDescriptor {
             digest: "sha256:config".into(),
         }
+    }
+
+    /// Sink where every layer is a cache miss and nothing is stored.
+    struct EmptyCacheSink;
+
+    #[async_trait]
+    impl ImageConversion for EmptyCacheSink {
+        fn remote_layer_dir_hint(&self, _layer_digest: &str) -> PathBuf {
+            PathBuf::new()
+        }
+
+        fn create_temp_staging_dir(&self) -> Result<tempfile::TempDir> {
+            bail!("the test supplies its own work root")
+        }
+
+        fn create_oci_blob_cache_dir(&self) -> Result<PathBuf> {
+            bail!("the test supplies its own blob source")
+        }
+
+        fn oci_blob_locks(&self) -> Arc<OciBlobLocks> {
+            Arc::new(OciBlobLocks::default())
+        }
+
+        async fn lookup_converted_layer(
+            &mut self,
+            _key: &LayerConversionKey,
+        ) -> Result<Option<LocalLayer>> {
+            Ok(None)
+        }
+
+        async fn store_converted_layer(
+            &mut self,
+            _key: &LayerConversionKey,
+            _temp_commit: &Path,
+        ) -> Result<LocalLayer> {
+            bail!("no layer should reach conversion in this test")
+        }
+    }
+
+    /// Blob source that fails the test if a layer is requested.
+    struct NoBlobSource;
+
+    #[async_trait]
+    impl LayerBlobSource for NoBlobSource {
+        async fn wait_layer_blob(
+            &mut self,
+            idx: usize,
+            layer: &OciLayerDescriptor,
+        ) -> ImageResult<PathBuf> {
+            Err(ImageError::Other(anyhow!(
+                "layer {idx} ({}) was requested before the free-space check",
+                layer.digest
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn conversion_checks_free_space_before_downloading_a_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global_config = tmp.path().join("global.json");
+        let conversion = OverlaybdConversionEnv {
+            install_root: tmp.path(),
+            global_config: &global_config,
+            converter_id: "test-converter",
+            regctl_binary: tmp.path(),
+            registry_config: None,
+        };
+        let converter = OverlaybdLayerConverter {
+            tools: OverlaybdTools::from_bin_dir(tmp.path()),
+            global_config_path: global_config.clone(),
+            virtual_size_gib: LAYER_VIRTUAL_SIZE_GIB,
+        };
+        let manifest = OciManifest {
+            artifact_type: None,
+            config: manifest_config(),
+            layers: vec![OciLayerDescriptor {
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+                digest: "sha256:huge".into(),
+                size: u64::MAX / 2,
+                annotations: BTreeMap::new(),
+            }],
+        };
+
+        let err = convert_standard_oci_layers_pipeline_inner(
+            &manifest,
+            "registry.example/image@sha256:config",
+            tmp.path(),
+            conversion,
+            &mut EmptyCacheSink,
+            &converter,
+            &mut NoBlobSource,
+        )
+        .await
+        .expect_err("a layer larger than the free space must not start converting");
+        assert!(
+            format!("{err:#}").contains("insufficient free space to convert layer 0"),
+            "{err:#}"
+        );
     }
 
     fn read_image_manifest(layout_dir: &Path, arch: &str, os: &str) -> Result<OciManifest> {

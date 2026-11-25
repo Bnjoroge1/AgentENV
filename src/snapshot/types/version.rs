@@ -96,7 +96,10 @@ mod tests {
 
         assert!(serialized.get("kernel_deps_version").is_none());
         assert!(serialized.get("kernel_image_digest").is_none());
-        assert_eq!(serialized.get("vsock_relay"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            serialized.get("vsock_relay"),
+            Some(&serde_json::json!(false))
+        );
     }
 
     #[test]

@@ -251,6 +251,28 @@ Overlaybd registryfs_v2 remote block cache settings. The directory is always
 | `max_size_gb` | integer | `100` | Maximum size of the overlaybd remote block cache in GiB. This value is written to generated overlaybd `cacheConfig.cacheSizeGB` |
 | `open_evict_idle_secs` | integer | `600` | Idle age in seconds after which a cache entry held open by a running sandbox may have its cached blocks reclaimed under capacity pressure. The entry is kept and refills on demand; `0` disables open-entry eviction. Written to generated overlaybd `cacheConfig.openEvictIdleSecs` and applies to both `remote-blocks` and `memory-blocks` caches |
 
+Block-cache lifecycle is logged at INFO under the `overlaybd::backend::cache`
+target, which the daemon and server default log filters admit:
+
+- `loaded cache entry from disk` at daemon start, one line per entry on disk
+  with its cached bytes, so a restart shows whether the cache survived.
+- `cache entry opened` on the first open of each entry per process, with
+  `kind=created` (no cache state existed, a cold fill follows) or
+  `kind=attached` (reuses an entry loaded from disk or opened earlier).
+  `cache entry first source fill since process start` marks the start of a fill.
+- `cache entry evicted` and `cache entry blocks reclaimed`, each with `reason`
+  (`disk_pressure`, `size_cap`, `mmap_gc`, `idle_reclaim`, `explicit_delete`,
+  `explicit_size`, `global_reset`, `rename`), the released bytes, the entry's
+  idle age, and `fs_free_bytes` as sampled by the latest eviction pass.
+- `file cache disk pressure changed` when cache-filesystem free space crosses
+  the 128 MiB eviction threshold; rate-limited to one line per 10 seconds.
+
+Counters on the daemon metrics endpoint (`daemon_metrics_listen_addr`):
+`agentenv_overlaybd_cache_evictions_total{reason}`,
+`agentenv_overlaybd_cache_evicted_bytes_total{reason}`,
+`agentenv_overlaybd_cache_entry_opens_total{kind}`, and
+`agentenv_overlaybd_cache_source_fills_started_total`.
+
 Resolved image data is cached under:
 
 ```text
