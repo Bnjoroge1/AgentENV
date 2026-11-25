@@ -46,6 +46,17 @@ class World:
             self.sandboxes.add(sid)
         return sid
 
+    def fork(self, sid, count=1):
+        """Fork a running sandbox in place; returns the ids of the children."""
+        results = self.api.fork(sid, count)
+        failed = [r["error"] for r in results if r.get("error")]
+        if failed:
+            raise RuntimeError("fork of %s failed: %s" % (sid, failed))
+        kids = [r["sandbox"]["sandboxID"] for r in results]
+        with self.lock:
+            self.sandboxes.update(kids)
+        return kids
+
     def forget(self, sid):
         with self.lock:
             self.sandboxes.discard(sid)

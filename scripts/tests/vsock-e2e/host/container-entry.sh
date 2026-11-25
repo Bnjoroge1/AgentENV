@@ -21,12 +21,19 @@ finalize() {
 trap finalize EXIT
 
 # ublk needs the kernel's devtmpfs view (device nodes appear as devices are made).
+# devtmpfs is one filesystem shared with the host: mount it, but never unlink or
+# replace entries in it. Everything below is a mount in this container's
+# namespace, so nothing outlives the container.
 if ! findmnt -rn -T /dev -o FSTYPE | grep -qx devtmpfs; then
   mount -t devtmpfs devtmpfs /dev
 fi
 mkdir -p /dev/pts /dev/shm /dev/mapper
 mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts
-rm -f /dev/ptmx && ln -s pts/ptmx /dev/ptmx
+# Point /dev/ptmx at this namespace's private devpts instance with a bind
+# mount. Replacing the node (rm + ln -s) rewrites the host's /dev/ptmx and
+# leaves unprivileged host users unable to open a PTY after the run.
+[[ -c /dev/ptmx ]] || { echo "container-entry: /dev/ptmx is not a character device; refusing to modify the shared devtmpfs" >&2; exit 1; }
+mount --bind /dev/pts/ptmx /dev/ptmx
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm
 
 # OverlayBD tools look for this config when none is passed explicitly.

@@ -638,6 +638,14 @@ def s5(ctx, w):
     th.join(5)
     ctx.check("parent keeps serving exec after capture", rec is not None, "recovered %.2fs" % (rec or -1))
 
+    # Fork captures the source in place too; its envd route must be republished
+    # for the rebound broker, or every proxied request to the source fails.
+    forked = w.fork(parent)
+    ctx.check("fork child answers exec", w.ready(forked[0]), str(forked))
+    ctx.check("parent keeps serving exec through the proxy after fork",
+              a.exec(parent, "echo", "p-after-fork", timeout=15).ok)
+    w.delete(forked[0])
+
     kids = [w.fresh(snap), w.fresh(snap)]
     ctx.check("2 children restored from the capture alongside the parent", len(set(kids + [parent])) == 3, str(kids))
     wds = {s: work_dir_of(w.server, s) for s in [parent] + kids}

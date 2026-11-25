@@ -329,6 +329,10 @@ class Api:
         _, b = self.req("POST", "/sandboxes/%s/snapshots" % sid, {"name": name} if name else {}, timeout=600)
         return b["snapshotID"]
 
+    def fork(self, sid, count=1, timeout=3600):
+        _, b = self.req("POST", "/sandboxes/%s/fork" % sid, {"count": count, "timeout": timeout}, timeout=600)
+        return b
+
     def pause(self, sid):
         return self.req("POST", "/sandboxes/%s/pause" % sid, timeout=300)
 
