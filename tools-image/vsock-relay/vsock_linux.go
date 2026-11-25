@@ -14,6 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// vsockDialTimeout bounds one connect to the host broker. Keep it in step with
+// upstreamDialTimeout in relay.go so both directions fail alike.
+const vsockDialTimeout = 5 * time.Second
+
 // vsockAddr identifies one endpoint of a guest vsock connection.
 type vsockAddr struct {
 	cid  uint32
@@ -218,8 +222,25 @@ func (l *vsockListener) Accept() (net.Conn, error) {
 			return nil, &net.OpError{Op: "accept", Net: "vsock", Err: err}
 		}
 		remote, ok := sockaddr.(*unix.SockaddrVM)
-		if !ok {
+		// --serve listeners exist for the host only. A guest-local process can
+		// reach them over the vsock loopback transport (VMADDR_CID_LOCAL or the
+		// guest's own CID), which would turn the relay into an unbrokered path
+		// to envd and sshd; drop those peers without handing out a connection.
+		if !ok || remote.CID != unix.VMADDR_CID_HOST {
+			if ok {
+				debugf("rejecting vsock peer from CID %d: --serve mappings are host-only", remote.CID)
+			}
 			_ = unix.Close(fd)
+			// finishAccept drops the in-flight marker; re-arm it before polling
+			// again so a concurrent Close cannot close the descriptors under us.
+			l.finishAccept()
+			l.mu.Lock()
+			if l.closed {
+				l.mu.Unlock()
+				return nil, closedError("accept")
+			}
+			l.active++
+			l.mu.Unlock()
 			continue
 		}
 		l.finishAccept()
@@ -294,7 +315,7 @@ func dialVsock(cid, port uint32) (net.Conn, error) {
 		return nil, &net.OpError{Op: "dial", Net: "vsock", Err: err}
 	}
 	if err != nil {
-		deadline := time.Now().Add(30 * time.Second)
+		deadline := time.Now().Add(vsockDialTimeout)
 		for {
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
@@ -339,17 +360,24 @@ func dialVsock(cid, port uint32) (net.Conn, error) {
 	return connection, nil
 }
 
-// probeVsock checks that the kernel exposes AF_VSOCK at all.
+// probeVsock checks that this guest can actually reach the host. The family
+// alone is not enough: with virtio-vsock loaded but no device attached,
+// socket(AF_VSOCK) and bind both succeed and only the first dial fails with
+// ENODEV, which would leave the published sockets present but dead.
 func probeVsock() error {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	return unix.Close(fd)
+	_ = unix.Close(fd)
+	return probeVsockDevice(virtioVsockDriverDir)
 }
 
+// isUnsupported reports errors that mean "this guest cannot do vsock", which
+// parking turns into a quiet no-op instead of a runsv restart loop.
 func isUnsupported(err error) bool {
-	return errors.Is(err, unix.EAFNOSUPPORT) ||
+	return errors.Is(err, errNoVsockDevice) ||
+		errors.Is(err, unix.EAFNOSUPPORT) ||
 		errors.Is(err, unix.EPROTONOSUPPORT) ||
 		errors.Is(err, unix.ENODEV) ||
 		errors.Is(err, unix.ENOSYS)

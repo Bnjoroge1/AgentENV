@@ -67,28 +67,22 @@ func eventually(t *testing.T, condition func() bool, timeout time.Duration) {
 	t.Fatal("condition not reached in time")
 }
 
-// The first direction to end must free the connection budget immediately even
-// when the opposite direction never ends (Firecracker never signals it), and
-// the pair must be closed once the drain grace expires.
-func TestRelayFreesSlotOnFirstEOFAndClosesAfterGrace(t *testing.T) {
+// One direction ending must not close the pair immediately: the opposite
+// direction gets the drain grace to finish, and only then are both closed.
+func TestRelayClosesPairAfterGraceWhenOneDirectionEnds(t *testing.T) {
 	client, relayClient := tcpPair(t)
 	relayUpstream, upstream := tcpPair(t)
 	defer upstream.Close()
 
-	relayed := newServer(1, 0, 200*time.Millisecond)
-	released := make(chan time.Time, 1)
-	started := time.Now()
-	go relayed.relay(relayClient, relayUpstream, func() { released <- time.Now() })
+	relayed := testServer(1, 0, 200*time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		relayed.relay(relayClient, relayUpstream)
+		close(done)
+	}()
 
+	started := time.Now()
 	client.Close()
-	select {
-	case at := <-released:
-		if elapsed := at.Sub(started); elapsed > 150*time.Millisecond {
-			t.Fatalf("slot released after %s, want promptly on first EOF", elapsed)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("slot was never released")
-	}
 
 	// The upstream stayed open, so only the grace can close it.
 	if err := upstream.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -96,6 +90,15 @@ func TestRelayFreesSlotOnFirstEOFAndClosesAfterGrace(t *testing.T) {
 	}
 	if _, err := upstream.Read(make([]byte, 1)); err == nil {
 		t.Fatal("upstream still open after the drain grace")
+	}
+	if elapsed := time.Since(started); elapsed < 150*time.Millisecond {
+		t.Fatalf("pair closed %s after the first EOF, before the 200ms grace", elapsed)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not return after the drain grace")
 	}
 }
 
@@ -105,10 +108,10 @@ func TestRelayDrainsOppositeDirectionDuringGrace(t *testing.T) {
 	client, relayClient := tcpPair(t)
 	relayUpstream, upstream := tcpPair(t)
 
-	relayed := newServer(4, 0, 2*time.Second)
+	relayed := testServer(4, 0, 2*time.Second)
 	done := make(chan struct{})
 	go func() {
-		relayed.relay(relayClient, relayUpstream, func() {})
+		relayed.relay(relayClient, relayUpstream)
 		close(done)
 	}()
 
@@ -145,20 +148,26 @@ func TestRelayDrainsOppositeDirectionDuringGrace(t *testing.T) {
 	}
 }
 
-func testServeListener(t *testing.T, relayed *server, dial func() (net.Conn, error)) net.Listener {
+// testServer gives both directions the same budget; most tests here exercise
+// one direction at a time.
+func testServer(limit int, idleTimeout, drainGrace time.Duration) *server {
+	return newServer(limit, limit, idleTimeout, drainGrace)
+}
+
+func testServeListener(t *testing.T, relayed *server, b *budget, dial func() (net.Conn, error)) net.Listener {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	go func() { _ = relayed.serve(listener, dial) }()
+	go func() { _ = relayed.serve(listener, b, dial) }()
 	return listener
 }
 
 // max-conns=2 and three sequential clients that fully close must all be
-// admitted: each closed client frees its slot on first EOF.
+// admitted: each closed pair frees its slot.
 func TestServeReusesSlotsForSequentialClosedClients(t *testing.T) {
-	relayed := newServer(2, 0, 100*time.Millisecond)
+	relayed := testServer(2, 0, 100*time.Millisecond)
 	var dials atomic.Int32
 	dial := func() (net.Conn, error) {
 		dials.Add(1)
@@ -171,7 +180,7 @@ func TestServeReusesSlotsForSequentialClosedClients(t *testing.T) {
 		}()
 		return relaySide, nil
 	}
-	listener := testServeListener(t, relayed, dial)
+	listener := testServeListener(t, relayed, relayed.inbound, dial)
 	defer listener.Close()
 
 	for index := 1; index <= 3; index++ {
@@ -184,7 +193,7 @@ func TestServeReusesSlotsForSequentialClosedClients(t *testing.T) {
 		}
 		_ = connection.Close()
 		eventually(t, func() bool {
-			return int(dials.Load()) >= index && len(relayed.sem) == 0
+			return int(dials.Load()) >= index && relayed.inbound.inUse() == 0
 		}, 2*time.Second)
 	}
 	if got := dials.Load(); got != 3 {
@@ -192,9 +201,11 @@ func TestServeReusesSlotsForSequentialClosedClients(t *testing.T) {
 	}
 }
 
-// C=2 concurrent, one closes, C+1 is admitted without waiting for the grace.
-func TestServeAdmitsNextClientAfterOneConcurrentClose(t *testing.T) {
-	relayed := newServer(2, 0, 1*time.Second)
+// A closing client keeps its slot charged until the pair is actually closed
+// (bounded by the drain grace), so live device connections never exceed the
+// budget; the slot is then reusable.
+func TestServeHoldsSlotUntilPairCloses(t *testing.T) {
+	relayed := testServer(2, 0, 400*time.Millisecond)
 	var dials atomic.Int32
 	dial := func() (net.Conn, error) {
 		dials.Add(1)
@@ -205,7 +216,7 @@ func TestServeAdmitsNextClientAfterOneConcurrentClose(t *testing.T) {
 		}()
 		return relaySide, nil
 	}
-	listener := testServeListener(t, relayed, dial)
+	listener := testServeListener(t, relayed, relayed.inbound, dial)
 	defer listener.Close()
 
 	first, err := net.Dial("tcp", listener.Addr().String())
@@ -217,10 +228,17 @@ func TestServeAdmitsNextClientAfterOneConcurrentClose(t *testing.T) {
 		t.Fatalf("dial second: %v", err)
 	}
 	eventually(t, func() bool { return dials.Load() == 2 }, 2*time.Second)
-	first.Close()
 
-	// Wait only for the slot to be freed; the grace for the first pair is 1s.
-	eventually(t, func() bool { return len(relayed.sem) == 1 }, 2*time.Second)
+	first.Close()
+	// The first pair lingers for the drain grace, so its slot must stay
+	// charged: releasing it on the first EOF would let live connections
+	// exceed --max-conns.
+	time.Sleep(100 * time.Millisecond)
+	if got := relayed.inbound.inUse(); got != 2 {
+		t.Fatalf("slot released before the pair closed: %d in use, want 2", got)
+	}
+
+	eventually(t, func() bool { return relayed.inbound.inUse() == 1 }, 2*time.Second)
 	third, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatalf("dial third: %v", err)
@@ -230,8 +248,60 @@ func TestServeAdmitsNextClientAfterOneConcurrentClose(t *testing.T) {
 	second.Close()
 }
 
+// Filling the guest -> host budget must leave the host -> guest budget intact:
+// the control plane keeps its capacity when a guest floods its own sockets.
+func TestServeBudgetsAreIndependentPerDirection(t *testing.T) {
+	relayed := newServer(2, 1, 0, 0)
+	peers := make(chan net.Conn, 8)
+	dial := func() (net.Conn, error) {
+		relaySide, peer := net.Pipe()
+		peers <- peer
+		return relaySide, nil
+	}
+	defer func() {
+		for {
+			select {
+			case peer := <-peers:
+				_ = peer.Close()
+			default:
+				return
+			}
+		}
+	}()
+
+	outbound := testServeListener(t, relayed, relayed.outbound, dial)
+	inbound := testServeListener(t, relayed, relayed.inbound, dial)
+	defer outbound.Close()
+	defer inbound.Close()
+
+	// Exhaust the guest -> host (--publish) budget.
+	guest, err := net.Dial("tcp", outbound.Addr().String())
+	if err != nil {
+		t.Fatalf("dial guest socket: %v", err)
+	}
+	defer guest.Close()
+	eventually(t, func() bool { return relayed.outbound.inUse() == 1 }, 2*time.Second)
+
+	// Every host -> guest (--serve) slot is still available.
+	var hosts []net.Conn
+	for index := range 2 {
+		host, err := net.Dial("tcp", inbound.Addr().String())
+		if err != nil {
+			t.Fatalf("dial serve %d: %v", index, err)
+		}
+		hosts = append(hosts, host)
+	}
+	eventually(t, func() bool { return relayed.inbound.inUse() == 2 }, 2*time.Second)
+	if got := relayed.outbound.inUse(); got != 1 {
+		t.Fatalf("inbound traffic changed the outbound budget: %d in use, want 1", got)
+	}
+	for _, host := range hosts {
+		_ = host.Close()
+	}
+}
+
 func TestServeShedsConnectionsBeyondCap(t *testing.T) {
-	relayed := newServer(1, 0, 0)
+	relayed := testServer(1, 0, 0)
 	upstreams := make(chan net.Conn, 4)
 	var dials atomic.Int32
 	dial := func() (net.Conn, error) {
@@ -241,7 +311,7 @@ func TestServeShedsConnectionsBeyondCap(t *testing.T) {
 		return relaySide, nil
 	}
 
-	listener := testServeListener(t, relayed, dial)
+	listener := testServeListener(t, relayed, relayed.inbound, dial)
 	defer listener.Close()
 
 	first, err := net.Dial("tcp", listener.Addr().String())
@@ -274,7 +344,7 @@ func TestServeShedsConnectionsBeyondCap(t *testing.T) {
 }
 
 func TestIdleTimeoutClosesConnections(t *testing.T) {
-	relayed := newServer(2, 100*time.Millisecond, 0)
+	relayed := testServer(2, 100*time.Millisecond, 0)
 	upstreams := make(chan net.Conn, 1)
 	dial := func() (net.Conn, error) {
 		relaySide, peer := net.Pipe()
@@ -282,7 +352,7 @@ func TestIdleTimeoutClosesConnections(t *testing.T) {
 		return relaySide, nil
 	}
 
-	listener := testServeListener(t, relayed, dial)
+	listener := testServeListener(t, relayed, relayed.inbound, dial)
 	defer listener.Close()
 
 	client, err := net.Dial("tcp", listener.Addr().String())

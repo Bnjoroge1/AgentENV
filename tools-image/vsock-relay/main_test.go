@@ -99,6 +99,30 @@ func TestParsePublishesRejectsDuplicatePaths(t *testing.T) {
 	}
 }
 
+func TestSplitBudgets(t *testing.T) {
+	cases := []struct {
+		name                   string
+		maxConns, serveMax     int
+		serves, publishes      bool
+		wantInbound, wantOutbd int
+	}{
+		{"both directions", 768, 192, true, true, 192, 576},
+		{"serve only keeps the whole budget", 768, 192, true, false, 768, 0},
+		{"publish only keeps the whole budget", 100, 192, false, true, 0, 100},
+	}
+	for _, test := range cases {
+		inbound, outbound := splitBudgets(test.maxConns, test.serveMax, test.serves, test.publishes)
+		if inbound != test.wantInbound || outbound != test.wantOutbd {
+			t.Errorf("%s: splitBudgets = (%d, %d), want (%d, %d)",
+				test.name, inbound, outbound, test.wantInbound, test.wantOutbd)
+		}
+		if inbound+outbound != test.maxConns {
+			t.Errorf("%s: budgets sum to %d, want the %d-connection device budget",
+				test.name, inbound+outbound, test.maxConns)
+		}
+	}
+}
+
 func TestParsePort(t *testing.T) {
 	for input, want := range map[string]uint32{"1": 1, "5000": 5000, "1073741823": 1073741823} {
 		got, err := parsePort(input)

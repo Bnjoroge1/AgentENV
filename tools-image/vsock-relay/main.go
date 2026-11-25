@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -32,9 +33,16 @@ import (
 )
 
 const (
-	defaultHostCID  = 2
+	defaultHostCID = 2
+	// The device allows 1023 connections; stay below it so a burst of plain
+	// TCP traffic on the same device still has room.
 	defaultMaxConns = 768
-	guestPortLimit  = 1 << 30
+	// Of defaultMaxConns, reserve this many for host -> guest (--serve). The
+	// control plane only needs a handful of envd connections per sandbox, so a
+	// quarter of the device budget is already generous, and the rest is left
+	// to guest -> host traffic, which the guest itself drives.
+	defaultServeMaxConns = 192
+	guestPortLimit       = 1 << 30
 
 	// exitVsockUnsupported is sysexits EX_TEMPFAIL: the probe found no
 	// AF_VSOCK support. pivot-init treats any non-zero probe result as
@@ -74,7 +82,9 @@ func main() {
 	flags.Var(&serves, "serve", "guest AF_VSOCK port to guest TCP target (<vsock-port>:<host:port>, repeatable)")
 	flags.Var(&publishes, "publish", "guest Unix socket to host vsock (<unix-path>=<vsock-port>, repeatable)")
 	hostCID := flags.Uint("host-cid", defaultHostCID, "host CID for published sockets")
-	maxConns := flags.Int("max-conns", defaultMaxConns, "maximum concurrent relayed connections")
+	maxConns := flags.Int("max-conns", defaultMaxConns, "total concurrent relayed connections, both directions")
+	serveMaxConns := flags.Int("serve-max-conns", defaultServeMaxConns,
+		"of --max-conns, connections reserved for host->guest (--serve) mappings")
 	idleTimeout := flags.Duration("idle-timeout", 0, "close connections idle for longer than this (0 disables)")
 	drainGrace := flags.Duration("drain-grace", 250*time.Millisecond,
 		"after either direction ends, how long the opposite direction may finish before both close")
@@ -94,6 +104,9 @@ func main() {
 	}
 	if *maxConns <= 0 || *maxConns > 1023 {
 		log.Fatalf("--max-conns must be in 1..1023, got %d", *maxConns)
+	}
+	if *hostCID > math.MaxUint32 {
+		log.Fatalf("--host-cid must fit in a uint32, got %d", *hostCID)
 	}
 	if *idleTimeout < 0 {
 		log.Fatalf("--idle-timeout must not be negative, got %s", *idleTimeout)
@@ -118,13 +131,26 @@ func main() {
 
 	if err := probeVsock(); err != nil {
 		if isUnsupported(err) {
+			// A guest without vsock access (no AF_VSOCK family, or no
+			// virtio-vsock device bound) must not leave runsv in a restart
+			// loop: it parks, or fails closed when vsock is required.
 			unavailable(err, *requireVsock)
 			return
 		}
 		log.Fatalf("probing AF_VSOCK: %v", err)
 	}
 
-	server := newServer(*maxConns, *idleTimeout, *drainGrace)
+	// Partition the device budget between the two directions that are actually
+	// configured, so a deployment with only one of them keeps the whole budget.
+	if len(serveList) > 0 && len(publishList) > 0 &&
+		(*serveMaxConns <= 0 || *serveMaxConns >= *maxConns) {
+		log.Fatalf("--serve-max-conns must be in 1..%d (below --max-conns), got %d",
+			*maxConns, *serveMaxConns)
+	}
+	inboundConns, outboundConns := splitBudgets(
+		*maxConns, *serveMaxConns, len(serveList) > 0, len(publishList) > 0)
+
+	server := newServer(inboundConns, outboundConns, *idleTimeout, *drainGrace)
 	listeners, err := start(serveList, publishList, uint32(*hostCID), server)
 	if err != nil {
 		closeAll(listeners)
@@ -134,12 +160,27 @@ func main() {
 		}
 		log.Fatalf("startup: %v", err)
 	}
-	log.Printf("ready: %d serve, %d publish mappings, max-conns=%d idle-timeout=%s drain-grace=%s",
-		len(serveList), len(publishList), *maxConns, *idleTimeout, *drainGrace)
+	log.Printf("ready: %d serve, %d publish mappings, conns=%d (serve %d / publish %d), idle-timeout=%s drain-grace=%s",
+		len(serveList), len(publishList), inboundConns+outboundConns,
+		inboundConns, outboundConns, *idleTimeout, *drainGrace)
 
 	waitForSignal()
 	log.Printf("shutting down")
 	closeAll(listeners)
+}
+
+// splitBudgets partitions the device connection budget between the two traffic
+// directions. A deployment that configures only one direction keeps the whole
+// budget rather than leaving the other half unusable.
+func splitBudgets(maxConns, serveMaxConns int, hasServes, hasPublishes bool) (inbound, outbound int) {
+	switch {
+	case !hasServes:
+		return 0, maxConns
+	case !hasPublishes:
+		return maxConns, 0
+	default:
+		return serveMaxConns, maxConns - serveMaxConns
+	}
 }
 
 // start opens every listener and starts its accept loop. A partial failure
@@ -160,7 +201,7 @@ func start(
 		}
 		listeners = append(listeners, listener)
 		go func() {
-			if err := server.serve(listener, func() (net.Conn, error) {
+			if err := server.serve(listener, server.inbound, func() (net.Conn, error) {
 				return net.DialTimeout("tcp", target, upstreamDialTimeout)
 			}); err != nil {
 				// runsv supervises this process; exiting makes a broken
@@ -177,7 +218,7 @@ func start(
 		}
 		listeners = append(listeners, listener)
 		go func() {
-			if err := server.serve(listener, func() (net.Conn, error) {
+			if err := server.serve(listener, server.outbound, func() (net.Conn, error) {
 				return dialVsock(hostCID, port)
 			}); err != nil {
 				log.Fatalf("publish %s accept loop failed: %v", spec.path, err)

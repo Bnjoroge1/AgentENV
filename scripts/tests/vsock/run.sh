@@ -8,9 +8,9 @@
 #                          passwordless sudo for ip/iptables; off by default)
 #
 # Environment:
-#   FC        Firecracker binary (default: ~/vsock-bench/firecracker 1.15.1)
-#   KERNEL    guest kernel with vsock built in (default: aenv bake kernel)
-#   BULK_BYTES / CONNECTIONS / LATENCY_SAMPLES / VCPUS / MEM_MIB
+#   FC        Firecracker binary (required; 1.15.1 is what this was written for)
+#   KERNEL    guest kernel with vsock built in (required; the bake kernel works)
+#   RELAY_SRC / GO_IMAGE / BULK_BYTES / CONNECTIONS / LATENCY_SAMPLES / VCPUS / MEM_MIB
 #
 # No host network configuration is required: the VM uses only vsock. Requires
 # docker (to build the relay exactly like the tools drive does), gcc, and
@@ -19,8 +19,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-FC="${FC:-/home/bnjoroge/vsock-bench/firecracker}"
-KERNEL="${KERNEL:-/home/bnjoroge/aenv-bake-kernel/vmlinux.bin}"
+FC="${FC:?set FC to a Firecracker binary (1.15.1 is what this harness was written against)}"
+KERNEL="${KERNEL:?set KERNEL to a guest kernel with vsock built in}"
 GO_IMAGE="${GO_IMAGE:-golang:1.25.9-bookworm}"
 if [ -z "${RELAY_SRC:-}" ]; then
   RELAY_SRC="$(cd "$SCRIPT_DIR/../../../tools-image/vsock-relay" && pwd)"
