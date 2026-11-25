@@ -69,10 +69,14 @@ immediately. That budget is partitioned by direction: `--serve-max-conns`
 (default 192) is reserved for host -> guest traffic and the remainder goes to
 guest -> host, so a guest flooding its published sockets cannot consume the
 slots the control plane needs for envd (and a burst of shell sessions cannot
-lock the guest out of the host services). `--idle-timeout` is optional. If the
-guest kernel lacks AF_VSOCK, the relay logs once and parks instead of
-crash-looping under runsv. Drives built before vsock support contain no relay;
-`pivot-init` skips supervision and the guest continues to use TCP.
+lock the guest out of the host services). `--serve` listeners accept only the
+host (vsock CID 2): a guest-local peer arriving over the vsock loopback
+transport is dropped, so a sandbox process cannot use the relay as an
+unbrokered path to envd or sshd. `--idle-timeout` is optional. If the guest
+lacks AF_VSOCK, or has the family but no virtio-vsock device bound, the relay
+logs once and parks instead of crash-looping under runsv. Drives built before
+vsock support contain no relay; `pivot-init` skips supervision and the guest
+continues to use TCP.
 
 The relay propagates half-closes at its own socket boundaries, but Firecracker
 1.15's UDS muxer turns any one-sided shutdown into a full teardown: a guest

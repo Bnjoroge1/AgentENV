@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -85,6 +86,9 @@ func main() {
 	if *maxConns <= 0 || *maxConns > 1023 {
 		log.Fatalf("--max-conns must be in 1..1023, got %d", *maxConns)
 	}
+	if *hostCID > math.MaxUint32 {
+		log.Fatalf("--host-cid must fit in a uint32, got %d", *hostCID)
+	}
 	if *idleTimeout < 0 {
 		log.Fatalf("--idle-timeout must not be negative, got %s", *idleTimeout)
 	}
@@ -108,9 +112,10 @@ func main() {
 
 	if err := probeVsock(); err != nil {
 		if isUnsupported(err) {
-			// A guest kernel without AF_VSOCK must not leave runsv in a
-			// restart loop: log once and stay parked until termination.
-			log.Printf("AF_VSOCK is unavailable on this kernel (%v); parking", err)
+			// A guest without vsock access (no AF_VSOCK family, or no
+			// virtio-vsock device bound) must not leave runsv in a restart
+			// loop: log once and stay parked until termination.
+			log.Printf("vsock is unavailable in this guest (%v); parking", err)
 			waitForSignal()
 			return
 		}
@@ -132,7 +137,7 @@ func main() {
 	if err != nil {
 		closeAll(listeners)
 		if isUnsupported(err) {
-			log.Printf("AF_VSOCK is unavailable on this kernel (%v); parking", err)
+			log.Printf("vsock is unavailable in this guest (%v); parking", err)
 			waitForSignal()
 			return
 		}

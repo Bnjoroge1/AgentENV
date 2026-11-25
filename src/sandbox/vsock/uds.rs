@@ -68,7 +68,10 @@ pub(crate) fn service_socket_path(vsock_uds: &Path, port: u32) -> PathBuf {
 /// broker is replaced; a live socket, a symlink, or any other file type is
 /// never removed. Serialising on a per-port lock file keeps concurrent
 /// binders in this process or a sibling process from stealing each other's
-/// socket.
+/// socket. The lock is advisory: a process that does not call this helper can
+/// still bind between the liveness probe and the unlink, so the parent
+/// directory must be writable only by the broker's user (the per-VM work
+/// directory is).
 pub(crate) fn bind_service(vsock_uds: &Path, port: u32) -> io::Result<UnixListener> {
     bind_service_with_backlog(vsock_uds, port, VSOCK_SERVICE_BACKLOG)
 }
@@ -96,9 +99,6 @@ pub(crate) fn bind_service_with_backlog(
             "vsock service socket path is {} bytes, above the {MAX_SUN_PATH}-byte sun_path limit",
             bytes.len()
         )));
-    }
-    if bytes.contains(&0) {
-        return Err(invalid_input("vsock service socket path contains NUL"));
     }
     let parent = path
         .parent()
@@ -153,6 +153,8 @@ fn lock_port(dir: &Path, port: u32) -> io::Result<File> {
         .create(true)
         .write(true)
         .truncate(false)
+        // A planted symlink must not redirect the open to another file.
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&lock_path)?;
     // SAFETY: `file` owns a valid descriptor for the duration of the call.
@@ -390,6 +392,11 @@ fn unix_sockaddr(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)
             "vsock Unix socket path is {} bytes, above the {MAX_SUN_PATH}-byte sun_path limit",
             bytes.len()
         )));
+    }
+    // The kernel stops at the first NUL, so an interior NUL would silently
+    // address a different socket than the caller named.
+    if bytes.contains(&0) {
+        return Err(invalid_input("vsock Unix socket path contains NUL"));
     }
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;

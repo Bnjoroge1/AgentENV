@@ -14,9 +14,11 @@ import (
 
 const (
 	upstreamDialTimeout = 5 * time.Second
-	// Firecracker's virtio-vsock packet limit is 64 KiB; matching it keeps the
-	// relay to one syscall pair per device packet.
-	copyBufferBytes = 64 * 1024
+	// Each relayed connection holds two of these, one per direction, for its
+	// whole life. With --max-conns at 768 that is 24 MiB of guest RAM at 16 KiB
+	// and 96 MiB at 64 KiB; the traffic is RPC and git, not bulk streaming, so
+	// the smaller buffer is the right trade.
+	copyBufferBytes = 16 * 1024
 )
 
 var relayDebug = os.Getenv("AENV_VSOCK_RELAY_DEBUG") == "1"

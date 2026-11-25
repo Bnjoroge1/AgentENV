@@ -216,6 +216,41 @@ func TestIdleConnectionsDoNotPinThreads(t *testing.T) {
 	}
 }
 
+// --serve listeners exist for the host only: a guest-local peer arriving over
+// the vsock loopback transport must be dropped, not handed to the relay.
+func TestVsockListenerRejectsGuestLocalPeers(t *testing.T) {
+	listener, err := listenVsock(5997)
+	if err != nil {
+		t.Skipf("AF_VSOCK listen unavailable here: %v", err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		connection, err := listener.Accept()
+		if err == nil {
+			accepted <- connection
+		}
+	}()
+
+	client, err := dialVsock(unix.VMADDR_CID_LOCAL, 5997)
+	if err != nil {
+		t.Skipf("vsock loopback unavailable here: %v", err)
+	}
+	defer client.Close()
+
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("guest-local peer was not dropped: read error %v", err)
+	}
+	select {
+	case connection := <-accepted:
+		_ = connection.Close()
+		t.Fatal("guest-local peer was accepted")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 // Close must wake a blocked Accept and every later Accept must report
 // net.ErrClosed.
 func TestListenerCloseWakesAccept(t *testing.T) {
