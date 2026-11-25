@@ -1,0 +1,73 @@
+name: Tools Image
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tools-image/**"
+      - "src/sandbox/vsock/**"
+      - ".github/workflows/tools-image.yml"
+  push:
+    paths:
+      - "tools-image/**"
+      - "src/sandbox/vsock/**"
+      - ".github/workflows/tools-image.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tools-image:
+    name: Build and inspect the guest tools drive
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Relay unit tests
+        run: make -C tools-image relay-test
+
+      - name: Build the published artifact
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target artifact \
+            --build-arg TOOLS_VERSION=0.1.0-ci.1 \
+            --build-arg ENVD_REF=2026.17 \
+            -t aenv-tools:ci \
+            --load \
+            tools-image
+
+      - name: Relay exposes the required-mode flags
+        run: |
+          docker run --rm --entrypoint /agentenv/aenv-vsock-relay aenv-tools:ci --help \
+            | tee /tmp/relay-help.txt
+          grep -q -- '-probe-only' /tmp/relay-help.txt
+          grep -q -- '-require-vsock' /tmp/relay-help.txt
+
+      - name: pivot-init carries the required-mode gate
+        run: |
+          grep -q 'aenv.vsock=required' tools-image/pivot-init
+          grep -q -- '--probe-only' tools-image/pivot-init
+          grep -q -- '--require-vsock' tools-image/pivot-init
+
+      - name: Pack the drive and assert its layout
+        run: |
+          set -euo pipefail
+          command -v mkfs.ext4 >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends e2fsprogs
+          }
+          mkdir -p rootfs
+          cid="$(docker create aenv-tools:ci)"
+          docker export "$cid" | tar -x -C rootfs
+          docker rm "$cid" >/dev/null
+          truncate -s 32M tools.ext4
+          mkfs.ext4 -q -F -L aenv-tools -d rootfs tools.ext4
+          for path in /agentenv/aenv-vsock-relay /agentenv/pivot-init; do
+            debugfs -R "stat $path" tools.ext4 2>/dev/null \
+              | grep -qE 'Mode:[[:space:]]+0755'
+          done
+          test "$(debugfs -R 'cat /agentenv/tools-drive-version' tools.ext4 2>/dev/null | tr -d '\n')" = "0.1.0-ci.1"

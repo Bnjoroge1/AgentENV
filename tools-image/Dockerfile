@@ -78,6 +78,32 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     fi
 
 # ---------------------------------------------------------------------------
+# Stage 1b: compile the guest vsock relay.
+#
+# The relay source lives next to this Dockerfile so the build is reproducible
+# without fetching a second repository. It is a static Go binary: the guest
+# kernel exposes AF_VSOCK and the relay has no runtime dependencies.
+# ---------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-${DEBIAN_VERSION} AS relay-builder
+
+ARG TARGETARCH
+
+COPY vsock-relay /src/vsock-relay
+
+WORKDIR /src/vsock-relay
+
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    set -eux; \
+    case "$TARGETARCH" in \
+      amd64|arm64) ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="$TARGETARCH" \
+      go build -trimpath -ldflags "-s -w" -o /out/aenv-vsock-relay .; \
+    chmod 0755 /out/aenv-vsock-relay
+
+# ---------------------------------------------------------------------------
 # Stage 2: assemble the guest-visible tools rootfs.
 #
 # This is not a normal Linux distribution rootfs. It only contains the minimal
@@ -85,6 +111,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 #   /init                         PID 1 before pivoting into the user rootfs
 #   /agentenv/pivot-init          post-pivot bootstrap
 #   /agentenv/envd                compiled control-plane daemon
+#   /agentenv/aenv-vsock-relay    guest vsock relay (optional feature)
 #   /agentenv/bin/busybox         stable helper binary for init scripts
 # ---------------------------------------------------------------------------
 FROM --platform=${TARGETPLATFORM} ${BUSYBOX_IMAGE} AS rootfs
@@ -94,6 +121,7 @@ ARG TOOLS_VERSION
 COPY --chmod=0755 init /tools-rootfs/init
 COPY --chmod=0755 pivot-init /tools-rootfs/agentenv/pivot-init
 COPY --chmod=0755 --from=envd-builder /out/envd /tools-rootfs/agentenv/envd
+COPY --chmod=0755 --from=relay-builder /out/aenv-vsock-relay /tools-rootfs/agentenv/aenv-vsock-relay
 
 RUN set -eux; \
     mkdir -p \

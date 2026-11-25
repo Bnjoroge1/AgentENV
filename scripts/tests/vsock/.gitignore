@@ -1,0 +1,6 @@
+init
+hostsvc
+aenv-vsock-relay
+rootdir/
+rootfs.ext4
+run/

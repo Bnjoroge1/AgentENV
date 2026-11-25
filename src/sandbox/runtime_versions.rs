@@ -16,10 +16,11 @@ pub async fn probe_runtime_versions(
     vmm_binary: PathBuf,
     tools_drive_version: String,
 ) -> Result<SnapshotRuntimeVersions> {
-    let (kernel_version, firecracker_version, envd_version) = tokio::join!(
+    let (kernel_version, firecracker_version, envd_version, vsock_relay) = tokio::join!(
         probe_kernel_version(sandbox),
         probe_vmm_version(vmm_binary),
         probe_envd_version(sandbox),
+        probe_vsock_relay(sandbox),
     );
 
     let kernel_version = version_or_unknown("kernel", kernel_version);
@@ -28,7 +29,11 @@ pub async fn probe_runtime_versions(
 
     debug!(
         kernel_version,
-        firecracker_version, envd_version, tools_drive_version, "probed runtime versions"
+        firecracker_version,
+        envd_version,
+        tools_drive_version,
+        vsock_relay,
+        "probed runtime versions"
     );
 
     Ok(SnapshotRuntimeVersions::new(
@@ -36,7 +41,8 @@ pub async fn probe_runtime_versions(
         firecracker_version,
         envd_version,
         tools_drive_version,
-    ))
+    )
+    .with_vsock_relay(vsock_relay))
 }
 
 async fn probe_envd_version(sandbox: &impl SandboxExecutor) -> Result<String> {
@@ -73,6 +79,31 @@ async fn probe_kernel_version(sandbox: &impl SandboxExecutor) -> Result<String> 
     }
 
     parse_kernel_version(&output.stdout)
+}
+
+/// Whether the guest image ships the vsock relay. The relay lives on the tools
+/// drive, not the kernel, so it is probed independently of the kernel version.
+/// A probe failure (no shell, command error, non-zero exit) records `false`:
+/// required mode must never treat an unproven relay as present.
+async fn probe_vsock_relay(sandbox: &impl SandboxExecutor) -> bool {
+    let output = sandbox
+        .run_command("sh", &["-lc", "test -x /agentenv/aenv-vsock-relay"])
+        .await;
+    match output {
+        Ok(output) if output.exit_code == 0 => true,
+        Ok(output) => {
+            debug!(
+                exit_code = output.exit_code,
+                stderr = output.stderr.trim(),
+                "guest vsock relay probe failed"
+            );
+            false
+        }
+        Err(error) => {
+            debug!(error = %error, "guest vsock relay probe could not run");
+            false
+        }
+    }
 }
 
 async fn probe_vmm_version(vmm_binary: PathBuf) -> Result<String> {

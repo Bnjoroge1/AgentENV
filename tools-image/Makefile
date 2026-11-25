@@ -25,8 +25,10 @@ PLATFORM := linux/$(ARCH)
 PUBLISH_PLATFORMS ?= linux/amd64,linux/arm64
 IMAGE ?= agentenv-tools:$(TOOLS_VERSION)
 DOCKER ?= docker
+# Must match the Dockerfile's default GO_VERSION (relay and envd stages).
+RELAY_GO_IMAGE ?= golang:1.25.9-bookworm
 
-.PHONY: build publish push check-buildx check-tools-version check-publish-image
+.PHONY: build publish push check-buildx check-tools-version check-publish-image relay-test
 
 check-buildx:
 	@"$(DOCKER)" buildx version >/dev/null 2>&1 || { \
@@ -83,6 +85,17 @@ publish: check-buildx check-tools-version check-publish-image
 		-t "$(IMAGE)" \
 		--push \
 		.
+
+# Run the relay's Go unit tests in the same toolchain image used to build it.
+relay-test:
+	"$(DOCKER)" run --rm \
+		--user "$$(id -u):$$(id -g)" \
+		-e HOME=/tmp \
+		-e GOCACHE=/tmp/gocache \
+		-v "$(CURDIR)/vsock-relay":/src \
+		-w /src \
+		"$(RELAY_GO_IMAGE)" \
+		sh -c 'go vet ./... && go test ./...'
 push:
 	@echo "'make push' is no longer supported; use 'make publish' for a multi-platform release." >&2
 	@exit 1

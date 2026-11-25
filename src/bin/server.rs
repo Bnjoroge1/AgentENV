@@ -132,6 +132,14 @@ async fn main() -> anyhow::Result<()> {
         info!(target: "agentenv", "running with mock sandbox backend; host provisioning skipped");
     }
 
+    // Register guest-to-host forwarders during startup, before the API can
+    // launch a sandbox and bind its per-sandbox vsock listeners.
+    let forward_services = agentenv::sandbox::vsock::register_forward_services(&config.vsock);
+    if !forward_services.is_empty() {
+        let services: Vec<_> = forward_services.iter().map(|port| port.name()).collect();
+        info!(target: "agentenv", services = ?services, "vsock host-service forwarders registered");
+    }
+
     let api_key = ApiKey::resolve(config)?;
 
     let addr = std::env::var("API_ADDR").unwrap_or_else(|_| "0.0.0.0:8000".to_string());
@@ -297,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
                     firecracker_version: "mock".into(),
                     envd_version: "mock".into(),
                     tools_drive_version: "mock".into(),
+                    vsock_relay: false,
                 },
                 virtualization_mode: config.virtualization_mode,
                 image_configs: agentenv::types::ImageConfigs::new(),

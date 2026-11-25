@@ -28,3 +28,26 @@ pub mod template;
 pub mod types;
 pub mod virtualization;
 pub mod volume;
+
+/// The library test binary runs hundreds of socket-heavy tests in parallel.
+/// Raise only that test process's soft descriptor limit to its hard limit;
+/// production code never calls this initializer. The low-limit process-budget
+/// proof runs in a separate child and remains constrained deliberately.
+#[cfg(test)]
+mod test_process_limits {
+    #[ctor::ctor(unsafe)]
+    fn raise_nofile_soft_limit() {
+        let Ok((soft, hard)) =
+            nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)
+        else {
+            return;
+        };
+        if soft < hard {
+            let _ = nix::sys::resource::setrlimit(
+                nix::sys::resource::Resource::RLIMIT_NOFILE,
+                hard,
+                hard,
+            );
+        }
+    }
+}

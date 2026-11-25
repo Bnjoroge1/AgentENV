@@ -38,7 +38,7 @@ use crate::sandbox::{
     SandboxLaunchConfig, SandboxLogEntry, SandboxMetric, SandboxNetworkEgressPolicy,
     SandboxNetworkPolicy, SandboxRuntimeInfo, SandboxUsageMeter, UsageReadSource,
 };
-use crate::snapshot::RunnableSnapshot;
+use crate::snapshot::{RunnableSnapshot, SnapshotRuntimeVersions};
 use crate::types::{ImageConfigs, SandboxId, SandboxResources};
 
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -1032,7 +1032,9 @@ async fn restore_proxy_route_republishes_running_target() {
         .unwrap()
         .is_none());
 
-    orchestrator.restore_proxy_route(sandbox_id, removed).await;
+    orchestrator
+        .restore_proxy_route(sandbox_id, removed, None)
+        .await;
     assert_eq!(
         proxy_target_for(&orchestrator, &sandbox_id).await.unwrap(),
         Some(target)
@@ -3202,6 +3204,105 @@ async fn capture_snapshot_returns_snapshot_and_preserves_running_sandbox() -> Re
     .await;
 
     orchestrator.delete_sandbox(sandbox_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_runtime_versions_uses_the_resolved_kernel_when_unset() {
+    setup();
+    let config = crate::cfg::ConfigManager::global_config();
+    assert!(
+        config.kernel.version.is_none(),
+        "the bundled test config must leave [kernel] version unset"
+    );
+    let versions = super::configured_runtime_versions().await;
+    let image = crate::sandbox::DefaultKernel::resolve(config);
+    assert_eq!(
+        versions.kernel_version,
+        image
+            .release
+            .unwrap_or_else(|| config.resolved_kernel_version().to_string())
+    );
+    assert_ne!(versions.kernel_version, "unknown");
+    assert_eq!(
+        versions.firecracker_version,
+        config.bundled_firecracker_version()
+    );
+    assert_ne!(versions.firecracker_version, "unknown");
+}
+
+#[tokio::test]
+async fn capture_snapshot_records_probed_runtime_versions() -> Result<()> {
+    setup();
+    let probed = SnapshotRuntimeVersions::new(
+        "6.18.0-preloop3".to_string(),
+        "1.16.1-preloop1".to_string(),
+        "0.5.15".to_string(),
+        "0.1.1".to_string(),
+    )
+    .with_vsock_relay(true);
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.set_capture_runtime_versions(probed);
+    let orchestrator =
+        make_orchestrator_with_factory(MockBackendFactory::with_behavior(behavior)).await;
+    let created = orchestrator
+        .create_sandbox(create_request(None, &[("team", "capture-probe")]))
+        .await?;
+
+    let result = orchestrator.capture_snapshot(created.id).await?;
+    assert_eq!(
+        result.metadata.runtime_versions.kernel_version,
+        "6.18.0-preloop3"
+    );
+    assert!(result.metadata.runtime_versions.vsock_relay);
+
+    let mut manifest = result.captured_snapshot.manifest().clone();
+    manifest.vsock = Some(crate::sandbox::vsock::VsockDevice::standard());
+    crate::sandbox::vsock::policy::ensure_snapshot_supported(
+        true,
+        "6.18.0-preloop3",
+        &manifest,
+        &result.metadata.runtime_versions,
+    )
+    .expect("required-mode admission must accept probed capture metadata");
+
+    orchestrator.delete_sandbox(created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_snapshot_keeps_configured_versions_when_probe_returns_none() -> Result<()> {
+    setup();
+    let orchestrator = make_orchestrator().await;
+    let created = orchestrator
+        .create_sandbox(create_request(None, &[("team", "capture-probe-none")]))
+        .await?;
+    let expected = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata after create")
+        .runtime_versions;
+
+    let result = orchestrator.capture_snapshot(created.id).await?;
+    assert_eq!(
+        result.metadata.runtime_versions.kernel_version,
+        expected.kernel_version
+    );
+    assert_eq!(
+        result.metadata.runtime_versions.firecracker_version,
+        expected.firecracker_version
+    );
+    assert_eq!(
+        result.metadata.runtime_versions.envd_version,
+        expected.envd_version
+    );
+    assert_eq!(
+        result.metadata.runtime_versions.tools_drive_version,
+        expected.tools_drive_version
+    );
+    assert!(!result.metadata.runtime_versions.vsock_relay);
+
+    orchestrator.delete_sandbox(created.id).await?;
     Ok(())
 }
 

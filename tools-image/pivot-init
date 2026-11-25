@@ -68,6 +68,28 @@ $BB mkdir -p /run
 $BB mount -n -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null
 $BB mkdir -p /run/lock
 
+# ---- Required vsock mode ---------------------------------------------------
+# The host adds aenv.vsock=required to the kernel command line when the node
+# requires vsock. Prove the guest side before starting any supervisor: a kernel
+# without AF_VSOCK, or a tools drive without the relay, must fail here and not
+# bring up envd, the relay or the user init. The host then fails the launch
+# instead of silently running a TCP-only sandbox. A resume never reaches this
+# check: Firecracker restores the captured kernel command line and memory, and
+# the host gates the resume on snapshot metadata instead.
+VSOCK_REQUIRED=0
+if $BB grep -q -E '(^|[[:space:]])aenv\.vsock=required([[:space:]]|$)' /proc/cmdline; then
+    VSOCK_REQUIRED=1
+    $BB mkdir -p /run/aenv
+    if [ ! -x /agentenv/aenv-vsock-relay ] \
+        || ! /agentenv/aenv-vsock-relay --probe-only; then
+        $BB printf 'unsupported\n' > /run/aenv/vsock-status
+        echo "AGENTENV PIVOT INIT FATAL: vsock.required is set but this kernel or tools drive cannot provide AF_VSOCK" \
+            > /dev/console 2>/dev/null || true
+        # Stay alive for inspection; starting nothing is what fails closed.
+        exec "$BB" sh
+    fi
+fi
+
 # stdio device symlinks. devtmpfs creates these on most kernels, but a
 # minimal kernel config or a stripped user image may not have them.
 [ -e /dev/fd ]     || $BB ln -sf /proc/self/fd    /dev/fd
@@ -131,6 +153,10 @@ fi
 # expect (/run is already mounted above as a tmpfs).
 $BB mkdir -p /var/run /tmp /var/log/agentenv/envd /run/sv/envd/log
 
+# The guest-side vsock endpoints belong to a single run-level directory. Guest
+# users connect through these sockets; the host broker authenticates them.
+$BB mkdir -p /run/aenv/host
+
 # Populate /etc/resolv.conf from the kernel's ip=... boot parameter state so
 # arbitrary user images get working DNS without needing a distro-specific unit.
 generate_resolv_conf
@@ -158,6 +184,42 @@ $BB chmod 0755 /run/sv/envd/log/run
 /agentenv/bin/busybox runsv /run/sv/envd \
     >/var/log/agentenv/envd-sv.log \
     2>&1 &
+
+# Optional vsock relay. Tools drives built before vsock support do not ship the
+# binary; those guests keep booting exactly as before, over TCP. When present,
+# the relay is supervised like envd (restart on crash) and is backgrounded so
+# an optional-transport failure only affects vsock. In required mode the
+# earlier gate has already proven the kernel, and the relay runs with
+# --require-vsock so an unexpected kernel regression exits instead of parking.
+if [ -x /agentenv/aenv-vsock-relay ]; then
+    $BB mkdir -p /var/log/agentenv/vsock-relay /run/sv/vsock-relay/log
+
+    VSOCK_RELAY_FLAGS=""
+    if [ "$VSOCK_REQUIRED" = 1 ]; then
+        VSOCK_RELAY_FLAGS="--require-vsock"
+    fi
+    {
+        echo '#!/agentenv/bin/busybox sh'
+        echo 'exec 2>>/var/log/agentenv/vsock-relay.stderr.log'
+        echo "exec /agentenv/aenv-vsock-relay $VSOCK_RELAY_FLAGS \\"
+        echo '    --serve 49983:127.0.0.1:49983 \'
+        echo '    --serve 5004:127.0.0.1:22 \'
+        echo '    --publish /run/aenv/host/git.sock=5000 \'
+        echo '    --publish /run/aenv/host/cache.sock=5001 \'
+        echo '    --publish /run/aenv/host/services.sock=5003'
+    } > /run/sv/vsock-relay/run
+    $BB chmod 0755 /run/sv/vsock-relay/run
+
+    $BB cat > /run/sv/vsock-relay/log/run << 'RUNSV_EOF'
+#!/agentenv/bin/busybox sh
+exec /agentenv/bin/busybox svlogd -tt /var/log/agentenv/vsock-relay
+RUNSV_EOF
+    $BB chmod 0755 /run/sv/vsock-relay/log/run
+
+    /agentenv/bin/busybox runsv /run/sv/vsock-relay \
+        >/var/log/agentenv/vsock-relay-sv.log \
+        2>&1 &
+fi
 
 USER_INIT_PATH=""
 for candidate in /init /sbin/init /bin/init /bin/sh; do

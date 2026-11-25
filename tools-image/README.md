@@ -12,9 +12,11 @@ release from `config/deps_manifest.toml` when it is missing locally, unless
 The build is intentionally self-contained:
 
 1. Clone and compile `envd` from `e2b-dev/infra` at `ENVD_REF`.
-2. Assemble the guest tools rootfs with BusyBox, `/init`, `/agentenv/pivot-init`,
-   and `/agentenv/envd`.
-3. Export the tools rootfs as an OCI image with the
+2. Compile the guest vsock relay (`vsock-relay/`, static Go) that exposes
+   guest AF_VSOCK ports to guest loopback and guest Unix sockets to the host.
+3. Assemble the guest tools rootfs with BusyBox, `/init`, `/agentenv/pivot-init`,
+   `/agentenv/envd`, and `/agentenv/aenv-vsock-relay`.
+4. Export the tools rootfs as an OCI image with the
    `io.agentenv.tools-drive.format=oci-rootfs-v1` label.
 
 Requirements:
@@ -38,11 +40,66 @@ From the repository root:
 make -C tools-image
 ```
 
+Relay unit tests run with `make relay-test` (requires Docker only).
+
 The image is loaded into the local Docker image store as:
 
 ```text
 agentenv-tools:<TOOLS_VERSION>
 ```
+
+## vsock relay
+
+`/agentenv/aenv-vsock-relay` is supervised by BusyBox `runsv` from
+`pivot-init`, exactly like envd. Its baked mappings are:
+
+|Direction|Guest endpoint|Purpose|
+|---|---|---|
+|host -> guest|AF_VSOCK 49983 -> 127.0.0.1:49983|envd|
+|host -> guest|AF_VSOCK 5004 -> 127.0.0.1:22|shell/SSH relay|
+|guest -> host|`/run/aenv/host/git.sock` -> CID 2:5000|git mirror|
+|guest -> host|`/run/aenv/host/cache.sock` -> CID 2:5001|cache proxy|
+|guest -> host|`/run/aenv/host/services.sock` -> CID 2:5003|host services RPC|
+
+Published guest sockets are mode 0666: guest uids are not a security boundary,
+and the host-side broker authenticates every connection. The relay caps
+concurrent connections (`--max-conns`, default 768) to stay below
+Firecracker's 1023-connection device limit and closes excess connections
+immediately. That budget is partitioned by direction: `--serve-max-conns`
+(default 192) is reserved for host -> guest traffic and the remainder goes to
+guest -> host, so a guest flooding its published sockets cannot consume the
+slots the control plane needs for envd (and a burst of shell sessions cannot
+lock the guest out of the host services). `--serve` listeners accept only the
+host (vsock CID 2): a guest-local peer arriving over the vsock loopback
+transport is dropped, so a sandbox process cannot use the relay as an
+unbrokered path to envd or sshd. `--idle-timeout` is optional. If the guest
+lacks AF_VSOCK, or has the family but no virtio-vsock device bound, the default
+mode logs once and parks instead of crash-looping under runsv;
+`--require-vsock` instead writes the same line to stderr and `/dev/console` and
+exits 78 (never parks). `--probe-only` starts no listener: it exits 0 when
+AF_VSOCK is supported and 75 when it is not. `pivot-init` runs `--probe-only`
+before starting runsv when `/proc/cmdline` carries `aenv.vsock=required`,
+writes `unsupported` to `/run/aenv/vsock-status` and stops the boot on failure,
+and passes `--require-vsock` to the supervised relay on success. Drives built
+before vsock support contain no relay; `pivot-init` skips supervision and the
+guest continues to use TCP, but a launch with `[vsock] enabled` fails its
+readiness probe because the guest never answers on the vsock path to envd (see
+`docs/src/internals/vsock.md`).
+
+The relay propagates half-closes at its own socket boundaries, but Firecracker
+1.15's UDS muxer turns any one-sided shutdown into a full teardown: a guest
+`shutdown(SHUT_WR)` never reaches a host listener as EOF, and after a host
+half-close the guest cannot send a reply. Protocols carried over the relay must
+be length-delimited or full-duplex; do not depend on EOF-then-reply.
+
+The first EOF in either direction starts a 250 ms drain grace (`--drain-grace`),
+after which both sockets are closed and the connection's budget slot is
+released; the slot is held for the whole connection, so live device connections
+never exceed the configured cap. `--idle-timeout` remains the backstop for peers
+that never close either direction. Supported: HTTP/1.1 and HTTP/2,
+Connect/gRPC, SSH sessions, and other length-prefixed or full-duplex protocols.
+Not supported: raw `git://` and any protocol that half-closes and then waits
+for the peer to reply.
 
 ## Versioning
 
@@ -94,6 +151,7 @@ The build accepts these Make variables:
 | `PUBLISH_PLATFORMS` | `linux/amd64,linux/arm64` | Platforms included in the published OCI image |
 | `IMAGE` | `agentenv-tools:${TOOLS_VERSION}` | Local or remote image tag |
 | `DOCKER` | `docker` | Docker CLI command |
+| `RELAY_GO_IMAGE` | `golang:1.25.9-bookworm` | Toolchain image for `make relay-test`; must match the Dockerfile's `GO_VERSION` |
 
 Examples:
 

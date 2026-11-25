@@ -36,6 +36,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Relay unit tests
+        run: make -C tools-image relay-test
+
       - name: Validate version and immutable tag
         env:
           TOOLS_VERSION: ${{ inputs.tools_version }}

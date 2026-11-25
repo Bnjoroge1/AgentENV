@@ -1109,6 +1109,18 @@ where
             let mut sandbox = source_handle.lock().await;
             sandbox.fork(&backend_specs).await
         };
+        // A fork captures the source, which replaces its vsock broker even
+        // when a child later fails to start. Republish the source's route so
+        // proxy traffic does not keep dialing the retired broker; a terminal
+        // failure tears the source down below instead.
+        if fork_result
+            .as_ref()
+            .err()
+            .is_none_or(|err| !err.is_terminal())
+        {
+            self.refresh_proxy_route(source_sandbox_id, &source_handle)
+                .await;
+        }
         let forked_backends = match fork_result {
             Ok(forked_backends) => forked_backends,
             Err(err) => {
@@ -1710,10 +1722,12 @@ where
                 }
                 // Builder caches are optional; still stop and release the worker on capture failure.
                 if !error.is_terminal() && !optional_cache {
+                    let live = handle.clone();
                     if let Some(handle) = handle {
                         self.sandboxes.write().await.insert(sandbox_id, handle);
                     }
-                    self.restore_proxy_route(sandbox_id, removed_route).await;
+                    self.restore_proxy_route(sandbox_id, removed_route, live.as_ref())
+                        .await;
                     self.store
                         .update_state_if_state(
                             &sandbox_id,
@@ -2075,8 +2089,11 @@ where
                     self.release_managed_drives(sandbox_id).await;
                     self.store.remove(&sandbox_id).await?;
                 } else {
-                    self.sandboxes.write().await.insert(sandbox_id, handle);
-                    self.restore_proxy_route(sandbox_id, removed_proxy_route)
+                    self.sandboxes
+                        .write()
+                        .await
+                        .insert(sandbox_id, Arc::clone(&handle));
+                    self.restore_proxy_route(sandbox_id, removed_proxy_route, Some(&handle))
                         .await;
                     let _ = self
                         .store
@@ -2139,8 +2156,11 @@ where
                     warn!(error = ?error, "failed to remove sandbox after pause failure");
                 }
             } else {
-                self.sandboxes.write().await.insert(sandbox_id, handle);
-                self.restore_proxy_route(sandbox_id, removed_proxy_route)
+                self.sandboxes
+                    .write()
+                    .await
+                    .insert(sandbox_id, Arc::clone(&handle));
+                self.restore_proxy_route(sandbox_id, removed_proxy_route, Some(&handle))
                     .await;
                 let _ = self
                     .store
@@ -2741,27 +2761,48 @@ where
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
-        let result = {
+        let (result, probed_runtime_versions) = {
             let mut sandbox = handle.lock().await;
-            sandbox.snapshot().await
+            // Probe while the guest is still running. `snapshot` pauses the
+            // VM, and a resume never probes, so this is the only point where
+            // the recorded kernel and tools-drive state can be observed.
+            let probed_runtime_versions = sandbox.probe_capture_runtime_versions().await;
+            let result = sandbox.snapshot().await;
+            (result, probed_runtime_versions)
         };
         let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,
             Err(error) => {
+                // A failed capture can leave the endpoint unchanged or shut
+                // down; publish whatever target the sandbox now has so the
+                // cached route never points at a dead broker.
+                self.refresh_proxy_route(sandbox_id, &handle).await;
                 return self
                     .fail_snapshot_operation(sandbox_id, &handle, error, SandboxOperation::Snapshot)
                     .await;
             }
         };
 
+        // Capture replaces the sandbox's vsock endpoint. Republish the runtime
+        // route so proxy traffic does not keep dialing the shut-down endpoint.
+        self.refresh_proxy_route(sandbox_id, &handle).await;
+
         self.finish_snapshot_operation(sandbox_id).await?;
-        let metadata = match self.store.get(&sandbox_id).await? {
+        let mut metadata = match self.store.get(&sandbox_id).await? {
             Some(metadata) => metadata,
             None => {
                 warn!("sandbox disappeared after snapshotting");
                 return Err(OrchestratorError::SandboxNotFound(sandbox_id));
             }
         };
+        if let Some(runtime_versions) = probed_runtime_versions {
+            debug!(
+                kernel_version = %runtime_versions.kernel_version,
+                vsock_relay = runtime_versions.vsock_relay,
+                "recording capture-time runtime versions"
+            );
+            metadata.runtime_versions = runtime_versions;
+        }
         record_lifecycle_attrs(&metadata);
 
         info!("snapshot captured");
@@ -3704,9 +3745,16 @@ where
     }
 
     fn proxy_target_from_sandbox(sandbox: &dyn SandboxBackend) -> Result<ProxyTarget> {
+        // Only envd proxy traffic rides vsock, and only when the operator opted
+        // in: everything else keeps the interaction-network route.
+        let vsock = crate::cfg::ConfigManager::global_config()
+            .vsock
+            .proxy_envd
+            .then(|| sandbox.vsock_endpoint())
+            .flatten();
         sandbox
             .host_interaction_ip()
-            .map(ProxyTarget::new)
+            .map(|ip| ProxyTarget::new(ip).with_vsock(vsock))
             .ok_or_else(|| {
                 warn!("sandbox started without an interaction IP");
                 OrchestratorError::InternalError(
@@ -3768,12 +3816,56 @@ where
         true
     }
 
-    async fn restore_proxy_route(&self, sandbox_id: SandboxId, route: Option<ProxyRoute>) {
+    /// Re-publishes a route detached for a lifecycle operation that was rolled
+    /// back. The target is rebuilt from the live sandbox because capture-based
+    /// operations replace its vsock broker, so the detached route can reference
+    /// a retired one. Falls back to the detached target when the sandbox is
+    /// gone or has no interaction address.
+    async fn restore_proxy_route(
+        &self,
+        sandbox_id: SandboxId,
+        route: Option<ProxyRoute>,
+        live: Option<&SandboxHandle>,
+    ) {
         let Some(route) = route else {
             return;
         };
-        self.upsert_proxy_route(sandbox_id, route.target().clone())
-            .await;
+        let live_target = match live {
+            Some(handle) => {
+                let sandbox = handle.lock().await;
+                Self::proxy_target_from_sandbox(sandbox.as_ref()).ok()
+            }
+            None => None,
+        };
+        self.upsert_proxy_route(
+            sandbox_id,
+            live_target.unwrap_or_else(|| route.target().clone()),
+        )
+        .await;
+    }
+
+    /// Re-publishes the proxy route from the sandbox's live state. Capture-based
+    /// operations (snapshot, fork) replace the sandbox's vsock broker, so a
+    /// cached route can reference a retired one. A stale handle means the
+    /// sandbox was replaced or removed meanwhile and nothing is published.
+    async fn refresh_proxy_route(&self, sandbox_id: SandboxId, handle: &SandboxHandle) {
+        let target = {
+            let sandbox = handle.lock().await;
+            Self::proxy_target_from_sandbox(sandbox.as_ref())
+        };
+        match target {
+            Ok(target) => {
+                if !self
+                    .upsert_proxy_route_if_current_handle(sandbox_id, handle, target)
+                    .await
+                {
+                    debug!("skipping proxy route refresh because sandbox handle is stale");
+                }
+            }
+            Err(error) => {
+                warn!(error = %format_args!("{error:#}"), "sandbox has no proxy target to refresh");
+            }
+        }
     }
 
     async fn detach_sandbox_handle_and_route(
@@ -4577,12 +4669,14 @@ async fn configured_runtime_versions() -> SnapshotRuntimeVersions {
     .await
     .unwrap_or_default();
     SnapshotRuntimeVersions::new(
-        kernel.release.unwrap_or_else(|| "unknown".to_string()),
+        kernel
+            .release
+            .unwrap_or_else(|| config.resolved_kernel_version().to_string()),
         config
             .firecracker
             .version
             .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
+            .unwrap_or_else(|| config.bundled_firecracker_version().to_string()),
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )

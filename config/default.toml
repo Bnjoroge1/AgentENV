@@ -258,6 +258,62 @@ poll_ms = 3
 # clone_reseal = true
 # Hard deadline for one reseal, in seconds.
 # clone_reseal_timeout_secs = 10
+
+[vsock]
+# Opt-in virtio-vsock transport. Off by default: no device is attached and no
+# host listener is bound. Only newly created sandboxes gain a device; existing
+# snapshots, templates and paused sandboxes keep using TCP. KVM only (not
+# validated on PVM). If enabled and the per-sandbox setup fails, the launch fails.
+enabled = false
+# Fail closed instead of treating vsock as optional. Requires `enabled` and at
+# least one consumer (`proxy_envd` or a `[vsock.forward]` target); it never
+# turns the transport on by itself. Cold boots pass `aenv.vsock=required` to the
+# guest, which refuses to start runsv or the user init when AF_VSOCK is
+# unavailable. Snapshots are refused unless they record a vsock device, this
+# node's supported kernel version and a capture-time relay probe.
+required = false
+# Carry reverse-proxy traffic addressed to envd over vsock. Requires `enabled`.
+# Proxy streams are reset when a running sandbox is captured, forked or paused.
+proxy_envd = false
+# Per-sandbox cap on concurrent guest-initiated connections (all services).
+# max_guest_connections + max_host_connections must be <= 1023 (Firecracker's
+# per-device limit).
+max_guest_connections = 768
+# Per-sandbox, per-service cap on concurrent guest-initiated connections.
+max_connections_per_service = 256
+# Per-sandbox cap on concurrent host-initiated connections (proxy, shell).
+max_host_connections = 192
+# Node-wide cap on concurrent guest-initiated connections across sandboxes.
+max_node_guest_connections = 8192
+# Guest-to-host idle policies (seconds): HTTP git/cache 60, host-services RPC
+# 300. EnvD and shell are long-lived and have no transport idle cutoff.
+git_idle_timeout_secs = 60
+cache_idle_timeout_secs = 60
+host_services_idle_timeout_secs = 300
+envd_idle_timeout_secs = 0
+shell_idle_timeout_secs = 0
+# Optional hostile-guest hard lifetime backstop. Zero leaves long-lived
+# envd/Connect/SSH streams governed by application keepalive/deadlines.
+max_connection_lifetime_secs = 0
+# Maximum time to reach a guest service (connect + Firecracker "OK") and to
+# dial a [vsock.forward] host socket and write its identity preamble, in ms.
+connect_timeout_ms = 5000
+# Process-wide descriptor budget for guest-initiated connections: this percent
+# of the soft RLIMIT_NOFILE, minus the reserve, at two descriptors per
+# connection. Exhaustion sheds by closing. Size the service's LimitNOFILE for
+# the expected sandbox count (see docs/src/internals/vsock.md).
+process_fd_budget_percent = 40
+process_fd_reserve = 128
+# Optional guest-to-host host-service forwarding. Each entry dials a host Unix
+# socket for the guest relay port (5000 git, 5001 cache, 5003 host services) and
+# writes `PRELOOP-HOST-SERVICE/1 <sandbox id>` before copying bytes. Values must
+# be absolute paths; a target that is a symlink or not a socket is refused at
+# connect time. Entries are unused while `enabled = false`.
+[vsock.forward]
+# git = "/run/preloop/host/git.sock"
+# cache = "/run/preloop/host/cache.sock"
+# services = "/run/preloop/host/services.sock"
+
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).
 max_size_mb = 262144
