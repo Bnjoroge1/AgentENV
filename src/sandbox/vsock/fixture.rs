@@ -69,9 +69,17 @@ struct Shared {
     next_host_port: AtomicU32,
     stop: AtomicBool,
     guest_listeners: Mutex<HashMap<u32, PathBuf>>,
-    live: Mutex<HashMap<u64, Vec<StdUnixStream>>>,
+    live: Mutex<HashMap<u64, LiveConnection>>,
     ack_reply: Mutex<Option<Vec<u8>>>,
     ack_delay: Mutex<Duration>,
+}
+
+/// One live device-table entry: the streams to shut down on reset and the
+/// slot it occupies. Tracking the slot lets `reset_all` free the table without
+/// waiting for the owning `GuestStream` (or its peer watcher) to be dropped.
+struct LiveConnection {
+    streams: Vec<StdUnixStream>,
+    slot: Arc<ConnectionSlot>,
 }
 
 /// A fake Firecracker vsock device.
@@ -218,7 +226,13 @@ impl FakeMuxer {
             .live
             .lock()
             .expect("fixture mutex poisoned")
-            .insert(live_id, vec![monitor]);
+            .insert(
+                live_id,
+                LiveConnection {
+                    streams: vec![monitor],
+                    slot: Arc::clone(&slot),
+                },
+            );
         Ok(GuestStream {
             inner,
             shared: Arc::clone(&self.shared),
@@ -229,11 +243,17 @@ impl FakeMuxer {
     }
 
     /// Emulates Firecracker's snapshot `TRANSPORT_RESET`: every live stream is
-    /// shut down, registered guest listeners keep accepting.
+    /// shut down, every device-table slot is released immediately (guest
+    /// streams may hold their fd well past the reset), and registered guest
+    /// listeners keep accepting.
     pub fn reset_all(&self) {
         let live = std::mem::take(&mut *self.shared.live.lock().expect("fixture mutex poisoned"));
-        for streams in live.values() {
-            for stream in streams {
+        for connection in live.values() {
+            // Release before shutting the streams down: a reset frees the
+            // table at once, so a guest reconnecting right after it must not
+            // be refused by slots owned by the previous connections.
+            connection.slot.release();
+            for stream in &connection.streams {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
         }
@@ -501,23 +521,25 @@ fn accept_loop(listener: StdUnixListener, mut wake: StdUnixStream, shared: Arc<S
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return;
         }
-        let count = shared.active.fetch_add(1, Ordering::SeqCst);
-        if count >= shared.max_conns {
-            shared.active.fetch_sub(1, Ordering::SeqCst);
-            // Excess connections are dropped without a handshake, matching a
-            // device that has exhausted its connection table.
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            continue;
-        }
+        let slot = match ConnectionSlot::acquire(&shared) {
+            Ok(slot) => slot,
+            Err(_) => {
+                // Excess connections are dropped without a handshake,
+                // matching a device that has exhausted its connection table.
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                continue;
+            }
+        };
         let connection_shared = Arc::clone(&shared);
-        thread::spawn(move || {
-            handle_host_connection(stream, &connection_shared);
-            connection_shared.active.fetch_sub(1, Ordering::SeqCst);
-        });
+        thread::spawn(move || handle_host_connection(stream, &connection_shared, slot));
     }
 }
 
-fn handle_host_connection(mut host: StdUnixStream, shared: &Arc<Shared>) {
+fn handle_host_connection(
+    mut host: StdUnixStream,
+    shared: &Arc<Shared>,
+    slot: Arc<ConnectionSlot>,
+) {
     let _ = host.set_read_timeout(Some(shared.handshake_timeout));
     let port = match read_connect_request(&mut host) {
         Ok(port) => port,
@@ -557,11 +579,13 @@ fn handle_host_connection(mut host: StdUnixStream, shared: &Arc<Shared>) {
         .try_clone()
         .and_then(|host_clone| Ok(vec![host_clone, guest.try_clone()?]));
     if let Ok(monitors) = monitors {
-        shared
-            .live
-            .lock()
-            .expect("fixture mutex poisoned")
-            .insert(live_id, monitors);
+        shared.live.lock().expect("fixture mutex poisoned").insert(
+            live_id,
+            LiveConnection {
+                streams: monitors,
+                slot: Arc::clone(&slot),
+            },
+        );
     }
     relay_pair(host, guest, shared.kill_timeout);
     shared
@@ -580,7 +604,7 @@ fn read_connect_request(stream: &mut StdUnixStream) -> io::Result<u32> {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "host closed before sending CONNECT",
-                ))
+                ));
             }
             Ok(_) => {
                 if byte[0] == b'\n' {

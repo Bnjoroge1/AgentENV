@@ -229,6 +229,36 @@ fn socket_is_live(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Longest temporary basename that still fits under `dir` in `sun_path`.
+fn temp_name_budget(dir: &Path) -> io::Result<usize> {
+    let dir_len = dir.as_os_str().as_bytes().len();
+    // The joined path is `dir` + `/` + basename.
+    MAX_SUN_PATH
+        .checked_sub(dir_len)
+        .and_then(|remaining| remaining.checked_sub(1))
+        .filter(|budget| *budget > 0)
+        .ok_or_else(|| {
+            invalid_input(format!(
+                "vsock socket directory {} leaves no room for a temporary socket",
+                dir.display()
+            ))
+        })
+}
+
+/// Temporary basename that always fits under `dir`.
+///
+/// Only uniqueness within `dir` matters: the trailing pid/sequence digits
+/// carry it, so a tight budget keeps the tail of the name instead of
+/// producing a path longer than the final one.
+fn temp_socket_name(seq: u64, budget: usize) -> String {
+    let full = format!(".vsock-tmp-{}-{seq}", std::process::id());
+    if full.len() <= budget {
+        return full;
+    }
+    // `full` is ASCII, so slicing at a byte boundary cannot split a character.
+    full[full.len() - budget..].to_owned()
+}
+
 /// Binds under a unique temporary name, tightens permissions, then publishes
 /// the socket at `path` with a hard link. `link(2)` fails atomically with
 /// `EEXIST` instead of replacing an existing name, so a racing binder cannot
@@ -239,19 +269,39 @@ fn bind_private_then_publish(
     backlog: i32,
 ) -> io::Result<std::os::unix::net::UnixListener> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    // Keep the temporary name short and independent of the final path: the
-    // final name may sit exactly at the sun_path limit, and binding a socket
-    // at such a name is rejected by the standard library even though link(2)
-    // can publish it.
-    let temp = dir.join(format!(
-        ".vsock-tmp-{}-{}",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Remove a leftover from a previous crashed run with the same PID/sequence.
-    let _ = fs::remove_file(&temp);
-
-    let listener = bind_unix_listener(&temp, backlog)?;
+    const TEMP_ATTEMPTS: u64 = 64;
+    // The final name may sit exactly at the sun_path limit, and binding a
+    // socket at such a name is rejected by the standard library even though
+    // link(2) can publish it. Fit the temporary name to the budget left under
+    // `dir`; a stale socket or a truncated-name collision only means this
+    // candidate is taken, so advance to the next one rather than unlinking a
+    // name another binder may be about to publish.
+    let budget = temp_name_budget(dir)?;
+    let mut bound = None;
+    let mut last_err = None;
+    for _ in 0..TEMP_ATTEMPTS {
+        let name = temp_socket_name(NEXT_TEMP.fetch_add(1, Ordering::Relaxed), budget);
+        let temp = dir.join(name);
+        match bind_unix_listener(&temp, backlog) {
+            Ok(listener) => {
+                bound = Some((listener, temp));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => last_err = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    let (listener, temp) = bound.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "no free temporary vsock socket name under {}",
+                    dir.display()
+                ),
+            )
+        })
+    })?;
     let publish = (|| -> io::Result<()> {
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
         fs::hard_link(&temp, path)?;
@@ -446,7 +496,7 @@ fn write_all_deadline(
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "failed to write the vsock CONNECT request",
-                ))
+                ));
             }
             Ok(written) => bytes = &bytes[written..],
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -471,7 +521,7 @@ fn read_ack(stream: &mut UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "Firecracker closed the vsock connection before the CONNECT acknowledgement",
-                ))
+                ));
             }
             Ok(_) => {
                 ack.push(byte[0]);
@@ -628,6 +678,50 @@ mod tests {
         );
         let listener = bind_service(&base, 5000).expect("bind at exact limit");
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn bind_service_fits_the_temp_name_under_a_long_parent() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.write().await;
+        let dir = TestDir::new("tmplen");
+        // The old fixed-length temporary basename (".vsock-tmp-<pid>-<seq>")
+        // is at least 14 bytes, so a parent this long made the temporary path
+        // exceed MAX_SUN_PATH even though the final path fits. Derive the
+        // length from this process so the regression is deterministic.
+        let old_temp_len = format!(".vsock-tmp-{}-0", std::process::id()).len();
+        let parent_len = MAX_SUN_PATH - old_temp_len;
+        let root_len = dir.path().as_os_str().as_bytes().len();
+        assert!(
+            parent_len > root_len + 1,
+            "test temp dir is {root_len} bytes, leaving no room for the fixture"
+        );
+        let parent = dir.path().join("d".repeat(parent_len - root_len - 1));
+        fs::create_dir_all(&parent).unwrap();
+        assert_eq!(parent.as_os_str().as_bytes().len(), parent_len);
+
+        // Short final basename: "vsock_5000" is 10 bytes, so the published
+        // path stays under the limit while the old temp path was over it.
+        let base = parent.join("vsock");
+        let published = service_socket_path(&base, 5000);
+        assert_eq!(published.as_os_str().as_bytes().len(), parent_len + 11);
+        assert!(published.as_os_str().as_bytes().len() <= MAX_SUN_PATH);
+        assert!(parent.as_os_str().as_bytes().len() + 1 + old_temp_len > MAX_SUN_PATH);
+
+        let listener = bind_service(&base, 5000).expect("bind with a long parent directory");
+        let client = StdUnixStream::connect(&published).unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        drop((client, accepted));
+
+        // Publishing removes the temporary socket on every path.
+        let leftovers: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.as_bytes().starts_with(b".vsock-tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary sockets left behind: {leftovers:?}"
+        );
     }
 
     #[tokio::test]
@@ -1207,5 +1301,40 @@ mod tests {
         second_guest.write_all(b"y").await.unwrap();
         second_host.read_exact(&mut byte).await.unwrap();
         assert_eq!(&byte, b"y");
+    }
+
+    #[tokio::test]
+    async fn fixture_reset_releases_connection_slots_immediately() {
+        let _guard = crate::sandbox::vsock::FD_HEAVY.write().await;
+        let dir = TestDir::new("resetslots");
+        // Duration::MAX disables the peer watcher, so only reset_all or a drop
+        // can free these slots: the regression under test is that a snapshot
+        // reset must not leave a guest connection counted against the cap.
+        let muxer =
+            FakeMuxer::with_kill_timeout(dir.path(), 2, Duration::from_secs(2), Duration::MAX)
+                .unwrap();
+        let host = StdUnixListener::bind(fixture::service_path(&muxer.uds_path(), 5000)).unwrap();
+
+        let first = muxer.guest_dial(5000).await.unwrap();
+        let second = muxer.guest_dial(5000).await.unwrap();
+        assert_eq!(muxer.table_len(), 2);
+        let err = muxer.guest_dial(5000).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        muxer.reset_all();
+        assert_eq!(
+            muxer.table_len(),
+            0,
+            "reset must release slots owned by still-open guest streams"
+        );
+
+        // No sleeping or waiting for a kill timeout: the next guest dial is
+        // admitted immediately after the reset.
+        let third = muxer
+            .guest_dial(5000)
+            .await
+            .expect("guest connection after reset must be admitted");
+        assert_eq!(muxer.table_len(), 1);
+        drop((first, second, third, host));
     }
 }

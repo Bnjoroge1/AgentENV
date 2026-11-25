@@ -13,11 +13,13 @@ Policies:
 
 Run after `./run.sh --setup-only`:
   RELAY_SRC=... python3 flood.py
+
+The flood-window filter can be checked without a VM:
+  python3 flood.py --self-test
 """
 import os
-import re
 import socket
-import statistics
+import sys
 import threading
 import time
 
@@ -124,7 +126,7 @@ def probe(uds, stop, samples):
             stream.close()
         except Exception:
             ok = False
-        samples.append((time.perf_counter_ns() - started, ok))
+        samples.append((started, time.perf_counter_ns() - started, ok))
         time.sleep(PROBE_INTERVAL)
 
 
@@ -133,6 +135,39 @@ def percentile(values, fraction):
         return 0
     index = min(len(values) - 1, int(len(values) * fraction))
     return values[index]
+
+
+def window_summary(samples, start_ns, end_ns):
+    """Latency and success counts for probes started inside the flood window.
+
+    Invariant: only samples with a probe timestamp in [start_ns, end_ns] count
+    toward latency or the success rate. Recovery probes after the flood,
+    including the drain period, must not be able to make a shedding policy look
+    healthy; filtering on probe duration instead of probe time (the old bug)
+    both admitted recovery probes and dropped slow in-flood ones.
+    """
+    window = [
+        (latency, ok)
+        for timestamp, latency, ok in samples
+        if start_ns <= timestamp <= end_ns
+    ]
+    latencies = sorted(latency for latency, ok in window if ok)
+    success = sum(1 for _, ok in window if ok)
+    return latencies, success, len(window)
+
+
+def self_test():
+    """Deterministic check of the flood-window filter; no VM required."""
+    samples = [
+        (10, 1_000, True),    # before the flood
+        (20, 90_000, True),   # in-window; longer than every recovery probe
+        (30, 2_000, False),   # in-window failure
+        (40, 1_500, True),    # after the flood (recovery)
+    ]
+    latencies, success, total = window_summary(samples, 20, 30)
+    assert latencies == [90_000], latencies
+    assert (success, total) == (1, 2), (success, total)
+    print("flood.py self-test ok")
 
 
 def run_policy(uds, mode):
@@ -150,9 +185,12 @@ def run_policy(uds, mode):
     probe_thread.start()
     time.sleep(0.3)
 
-    started = time.time()
+    # Record the flood window on the same monotonic clock the probes use.
+    # Everything outside [flood_start_ns, flood_end_ns] is drain/recovery and
+    # must not enter the success rate or latency percentiles.
+    flood_start_ns = time.perf_counter_ns()
     flood_line = bench.guest_command(uds, f"flood 7000 {FLOOD_MS}", timeout=120)
-    flooded_until = time.time()
+    flood_end_ns = time.perf_counter_ns()
     stats = dict(item.split("=") for item in flood_line.split()[1:])
     opened = int(stats["opened"])
     failed = int(stats["failed"])
@@ -174,18 +212,11 @@ def run_policy(uds, mode):
     policy_thread.join(timeout=5)
     probe_thread.join(timeout=5)
 
-    during = [latency for latency, ok in samples if ok]
-    during_all = [ok for _, ok in samples]
-    # Keep only probes during the flood window plus 0.5 s after it.
-    end_ns = int((flooded_until - started) * 1e9)
-    during = [latency for latency, ok in samples if ok and latency <= end_ns]
-    success = sum(1 for _, ok in samples if ok)
-    total = len(samples)
-    during.sort()
+    during, success, total = window_summary(samples, flood_start_ns, flood_end_ns)
     row = {
         "policy": mode,
         "cap": CAP,
-        "duration_s": round(flooded_until - started, 2),
+        "duration_s": round((flood_end_ns - flood_start_ns) / 1e9, 2),
         "guest_connects_opened": opened,
         "guest_connects_failed": failed,
         "host_accepted": accepted,
@@ -226,4 +257,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--self-test" in sys.argv:
+        self_test()
+    else:
+        main()
