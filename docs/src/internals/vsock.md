@@ -279,12 +279,15 @@ Gateway`; there is no silent TCP fallback that could mask a vsock failure.
 Non-envd proxy ports, readiness/init traffic, volume sync, and all traffic when
 the flags are off remain TCP.
 
-The endpoint owns accept loops and guest-handler tasks. A host-side
-`VsockStream` returned to a proxy/exec caller is caller-owned after return:
-`VsockEndpoint::shutdown()` cannot asynchronously revoke that already-returned
-stream. Normal sandbox stop kills Firecracker before endpoint teardown, which
-closes those streams; callers must also drop/timeout streams when a capture,
-pause or request cancellation requires an immediate reset.
+The endpoint owns accept loops, guest-handler tasks, and a reset handle for
+every live host-side `VsockStream`. `VsockEndpoint::shutdown()` and the capture
+path (`reset_connections()`, which binds a fresh endpoint afterwards and whose
+route the orchestrator republishes) shut those host sockets down, so in-flight
+reads and writes on a returned stream fail promptly instead of waiting for the
+guest. A connect that completes after a reset is rejected. A dropped stream
+releases its reset handle and the next connect prunes the stale entry, so
+tracking is bounded by live connections. Callers still own their streams and
+should drop or time them out on request cancellation.
 
 ### Threat model and trust boundaries
 

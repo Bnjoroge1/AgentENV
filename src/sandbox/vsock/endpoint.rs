@@ -663,6 +663,7 @@ impl VsockEndpoint {
         bind_gate: Arc<Mutex<()>>,
     ) -> io::Result<Self> {
         let uds_path = work_dir.join(UDS_FILE_NAME);
+        uds::validate_dial_path(&uds_path)?;
         let counters = Arc::new(Counters::default());
         let registered = services.registered();
         let queued_reserve = registered
@@ -864,6 +865,9 @@ impl VsockEndpoint {
                         "vsock connection was reset during capture",
                     ));
                 }
+                // Streams drop their handle on close; without pruning here the
+                // list would grow with every request until the next reset.
+                host_streams.retain(|weak| weak.strong_count() > 0);
                 host_streams.push(Arc::downgrade(&reset));
                 inner
                     .counters
@@ -1855,6 +1859,52 @@ mod muxer_tests {
 
         assert_eq!(&reply, b"PING");
         assert_eq!(endpoint.stats().host_connected, 1);
+    }
+
+    #[tokio::test]
+    async fn closed_host_connections_are_not_tracked_for_reset() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        spawn_guest_echo(muxer.guest_listen(u32::from(ENVD_PORT)).unwrap());
+
+        for _ in 0..64 {
+            let mut stream = endpoint.connect(HostService::Envd).await.unwrap();
+            stream.write_all(b"x").await.unwrap();
+            let mut reply = [0_u8; 1];
+            stream.read_exact(&mut reply).await.unwrap();
+        }
+
+        let tracked = endpoint.inner.host_streams.lock().unwrap().len();
+        assert!(
+            tracked <= 1,
+            "tracking grew with request count: {tracked} entries after 64 sequential requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_a_work_dir_whose_dial_path_exceeds_sun_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        while deep.as_os_str().len() < 100 {
+            deep.push("d".repeat(20));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+
+        // No guest-to-host services are registered, so the only socket the
+        // host ever dials is `<work dir>/vsock.sock`.
+        let error = VsockEndpoint::bind(
+            SandboxId::new(),
+            &deep,
+            ENVD_PORT,
+            &limits(8, 4, 4),
+            &VsockServices::new(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("sun_path"), "{error}");
     }
 
     #[tokio::test]

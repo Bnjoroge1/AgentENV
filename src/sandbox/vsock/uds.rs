@@ -316,6 +316,17 @@ fn bind_private_then_publish(
     Ok(listener)
 }
 
+/// Checks that the Firecracker device socket can be dialled by its full path.
+///
+/// Firecracker binds `vsock.sock` relative to its working directory, so it
+/// tolerates a deep work directory; the host dials the absolute path and is
+/// limited by `sun_path`. Validate at bind time so an over-long path fails the
+/// launch with a diagnostic instead of publishing a route whose every dial
+/// fails.
+pub(crate) fn validate_dial_path(vsock_uds: &Path) -> io::Result<()> {
+    unix_sockaddr(vsock_uds).map(drop)
+}
+
 /// Opens a host-initiated connection to `port` through the Firecracker device
 /// socket, performing the `CONNECT`/`OK` handshake within `timeout`.
 ///
