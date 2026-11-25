@@ -27,7 +27,7 @@ TOOLS_SRC="${VSOCK_E2E_TOOLS_DRIVE:-$HOME/vsock-impl/artifacts/tools-0.1.0-vsock
 TOOLS_VERSION="0.1.0-vsock.2"
 
 COMMIT="" RUN_ID="" GROUPS_ARG="all" REPEAT="" KEEP=0 REBUILD=0
-FC_VERSION="1.15.1-patch-v1" KERNEL="default" TIMEOUT=14400 CPUS=16 MEM=12g
+FC_VERSION="v1.17.0-preloop.1" KERNEL="default" TIMEOUT=14400 CPUS=16 MEM=12g
 while (($#)); do
   case "$1" in
     --commit) COMMIT=$2; shift 2 ;;

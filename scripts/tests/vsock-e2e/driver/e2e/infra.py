@@ -97,9 +97,10 @@ class Variant:
     """One server configuration."""
 
     def __init__(self, name, vsock=False, proxy_envd=False, tools_v2=False, instr=False, extra_vsock=None,
-                 pool=False, fc=None, kernel=None):
+                 pool=False, fc=None, kernel=None, forward=None):
         self.name, self.vsock, self.proxy_envd, self.tools_v2 = name, vsock, proxy_envd, tools_v2
         self.instr, self.extra_vsock, self.pool = instr, extra_vsock or {}, pool
+        self.forward = forward or {}
         self.fc, self.kernel = fc or FC_VERSION, kernel or KERNEL
 
     def toml(self):
@@ -122,6 +123,8 @@ class Variant:
         v = {"enabled": str(self.vsock).lower(), "proxy_envd": str(self.proxy_envd).lower()}
         v.update({k: str(x).lower() if isinstance(x, bool) else x for k, x in self.extra_vsock.items()})
         t.append("[vsock]\n" + "".join("%s = %s\n" % kv for kv in v.items()))
+        if self.forward:
+            t.append("[vsock.forward]\n" + "".join('%s = "%s"\n' % kv for kv in self.forward.items()))
         t.append('[orchestrator]\ndefault_sandbox_timeout_secs = 3600\nauto_evict_interval_ms = 1000\n')
         t.append('[snapshot]\np2p_enabled = false\n')
         t.append('[observability]\nenabled = false\n')

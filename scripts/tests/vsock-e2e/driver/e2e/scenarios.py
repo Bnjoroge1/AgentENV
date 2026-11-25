@@ -1,7 +1,9 @@
 """Scenario implementations. Each takes (ctx, world) and records checks on ctx."""
 import json
 import os
+import queue
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -1117,3 +1119,106 @@ def s9(ctx, w):
             pass
     a.sh(sid, "rm -f /root/bulk.bin /root/up.bin", timeout=60)
     w.delete(sid)
+
+
+# ========================================================================= S10
+class HostService:
+    """A host Unix-socket service that records the forwarder's preamble."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(self.path))
+        self.sock.listen(16)
+        self.preambles = queue.Queue()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            line = b""
+            while len(line) < 512 and not line.endswith(b"\n"):
+                chunk = conn.recv(1)
+                if not chunk:
+                    return
+                line += chunk
+            self.preambles.put(line.decode("utf-8", "replace"))
+            conn.sendall(b"FORWARD " + line)
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                conn.sendall(data)
+        except OSError:
+            return
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def wait(self, timeout=15):
+        try:
+            return self.preambles.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def s10(ctx, w):
+    """The product forwarder dials host Unix sockets and writes the sandbox preamble."""
+    a = w.aenv
+    svc = HostService(STATE / "hostsvc" / "git.sock")
+    # The cache mapping points at a regular file: a non-socket target must be
+    # refused at connect time, not forwarded.
+    (STATE / "hostsvc" / "cache.bin").write_bytes(b"not a socket\n")
+    tpl = ensure_new(w)
+    try:
+        sid = w.fresh(tpl)
+        helper_install(a, sid)
+        j = helper_json(a, sid, "echo unix:/run/aenv/host/git.sock", timeout=60)
+        ctx.check("guest reached the forwarder-published unix socket", j.get("connected") is True, json.dumps(j))
+        preamble = svc.wait(15)
+        ctx.check("forwarder wrote the sandbox preamble to the host service",
+                  preamble == "PRELOOP-HOST-SERVICE/1 %s\n" % sid, repr(preamble))
+        ctx.check("host service reply carried the preamble back to the guest",
+                  sid in (j.get("reply") or ""), json.dumps(j))
+
+        sid2 = w.fresh(tpl)
+        helper_install(a, sid2)
+        j2 = helper_json(a, sid2, "echo unix:/run/aenv/host/git.sock", timeout=60)
+        preamble2 = svc.wait(15)
+        ctx.check("second sandbox got its own preamble",
+                  preamble2 == "PRELOOP-HOST-SERVICE/1 %s\n" % sid2, repr(preamble2))
+        ctx.check("second sandbox never presents the first sandbox's id",
+                  sid not in (preamble2 or "") and sid2 in (j2.get("reply") or ""), json.dumps(j2))
+
+        j3 = helper_json(a, sid, "echo unix:/run/aenv/host/cache.sock", timeout=30)
+        ctx.check("non-socket forward target is refused (no bytes forwarded)",
+                  not j3.get("reply") and j3.get("bytes", 0) == 0, json.dumps(j3))
+        ctx.check("server alive after the refused target", a.exec(sid, "echo", "alive").ok, "")
+        w.delete(sid2)
+        w.delete(sid)
+    finally:
+        svc.close()

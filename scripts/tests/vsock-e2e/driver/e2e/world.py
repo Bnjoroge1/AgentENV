@@ -165,6 +165,11 @@ V_LOWNODE_I = Variant("vsock_lownode_instr", vsock=True, proxy_envd=True, tools_
                       extra_vsock={"max_node_guest_connections": 200})
 V_TCP_S = Variant("devtcp_stock", vsock=True, proxy_envd=False, tools_v2=True)
 V_VS_S = Variant("vsock_stock", vsock=True, proxy_envd=True, tools_v2=True)
+# Stock server plus the product forwarder (PR 3/4). The targets are host Unix
+# sockets inside the container; the scenario starts the git one and creates a
+# regular file at the cache path to prove non-socket targets are refused.
+V_FWD = Variant("vsock_forward", vsock=True, proxy_envd=True, tools_v2=True,
+                forward={"git": "/state/hostsvc/git.sock", "cache": "/state/hostsvc/cache.bin"})
 
 
 def ensure_old(w):

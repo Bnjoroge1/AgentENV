@@ -93,6 +93,7 @@ connection open, including ones the host closed, and can dial continuously.
 | S7 | 10 sandboxes x 3 exec loops, then a hold-everything-open guest flood on one sandbox while exec and PTY probes run every 100 ms on it and on the others; server CPU/fd/permits sampled |
 | S8 | hostile guest: unusual ports/CIDs, garbage/oversize/partial/slowloris/RST/half-close/silent patterns direct and via relay, idle policy, per-service (256), per-sandbox (768) and node-wide caps; host-services 300 s is mapped to 10 s in the isolated S8 config and reported as such |
 | S9 | `aenv exec echo` p50/p99 (N=200) TCP vs vsock, file throughput, control latency while bulk transfers run |
+| S10 | product `[vsock.forward]`: guest reaches a host Unix socket and the host receives `PRELOOP-HOST-SERVICE/1 <sandbox-id>`; a second sandbox gets only its own id; a non-socket target is refused |
 
 Raw-vsock reference numbers (device level, from the G0 bench): 22-25 us echo p50,
 p99 about 116 us under guest->host bulk and about 750 us under host->guest bulk,
