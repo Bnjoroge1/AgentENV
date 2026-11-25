@@ -168,7 +168,7 @@ fi
 stage_deps() {
   local up=/var/lib/aenv/deps
   mkdir -p "$DEPS/firecracker" "$DEPS/kernel" "$DEPS/tools"
-  for v in 1.15.1-patch-v1 v1.17.0-preloop.1; do
+  for v in 1.15.1-patch-v1 1.16.1-preloop1 v1.17.0-preloop.1; do
     [[ -x "$DEPS/firecracker/$v/firecracker" ]] || { mkdir -p "$DEPS/firecracker/$v"; cp -a "$up/firecracker/$v/." "$DEPS/firecracker/$v/"; }
   done
   [[ -f "$DEPS/kernel/6.18.0-preloop3/vmlinux.bin" ]] || { mkdir -p "$DEPS/kernel/6.18.0-preloop3"; cp "$up/kernel/6.18.0-preloop3/vmlinux.bin" "$DEPS/kernel/6.18.0-preloop3/"; }

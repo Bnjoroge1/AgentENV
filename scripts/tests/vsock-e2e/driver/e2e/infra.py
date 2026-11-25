@@ -115,8 +115,10 @@ class Variant:
         # Always pin the kernel explicitly: the harness's default arm used to
         # rely on the tree's deps manifest, which still names 6.1.175.
         t.append('[kernel]\nimage_path = "%s"\n' % KERNEL_IMAGE)
-        if self.tools_v2:
-            t.append('[tools]\nversion = "%s"\ndrive_path = "%s"\n' % (TOOLS_V2, ASSETS / ("tools-%s.ext4" % TOOLS_V2)))
+        # Every variant uses the staged drive: the container has no network, so
+        # the manifest's ghcr tools release can never be pulled. The vsock drive
+        # is also the only one whose envd matches this tree's client.
+        t.append('[tools]\nversion = "%s"\ndrive_path = "%s"\n' % (TOOLS_V2, ASSETS / ("tools-%s.ext4" % TOOLS_V2)))
         v = {"enabled": str(self.vsock).lower(), "proxy_envd": str(self.proxy_envd).lower()}
         v.update({k: str(x).lower() if isinstance(x, bool) else x for k, x in self.extra_vsock.items()})
         t.append("[vsock]\n" + "".join("%s = %s\n" % kv for kv in v.items()))
