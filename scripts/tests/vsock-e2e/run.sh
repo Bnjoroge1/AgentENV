@@ -23,6 +23,10 @@ REPO="$(cd "$HERE/../../.." && pwd)"
 HOST="${VSOCK_E2E_HOST:-bnjoroge@cpane}"
 SSH_OPTS=(-o ConnectTimeout=15 -o IdentityAgent=none -o IdentitiesOnly=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20 -i "${VSOCK_E2E_SSH_KEY:-$HOME/.ssh/id_ed25519}")
 BASE_REMOTE='$HOME/vsock-impl/e2e'
+# Disk gates travel to the host explicitly: ssh does not forward the caller's
+# environment, and the node may legitimately run this harness with less free
+# space than the historical default.
+REMOTE_ENV="VSOCK_E2E_MIN_FREE_GB_START=${VSOCK_E2E_MIN_FREE_GB_START:-38} VSOCK_E2E_ABORT_FREE_GB=${VSOCK_E2E_ABORT_FREE_GB:-35}"
 LOCAL=0 COMMIT_REF="" RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)" RESULTS_DIR="$HERE/results"
 REMOTE_ARGS=()
 
@@ -64,7 +68,7 @@ else
   fi
   tar -C "$HERE" --exclude=./results --exclude='__pycache__' -c . | ssh "${SSH_OPTS[@]}" "$HOST" "tar -x -C $BASE_REMOTE/harness-stage-$RUN_ID"
   set +e
-  ssh "${SSH_OPTS[@]}" "$HOST" "bash $BASE_REMOTE/harness-stage-$RUN_ID/host/remote.sh --commit $COMMIT --run-id $RUN_ID ${REMOTE_ARGS[*]-}" 2>&1 | tee -a "$LOCAL_OUT/run.log"
+  ssh "${SSH_OPTS[@]}" "$HOST" "env $REMOTE_ENV bash $BASE_REMOTE/harness-stage-$RUN_ID/host/remote.sh --commit $COMMIT --run-id $RUN_ID ${REMOTE_ARGS[*]-}" 2>&1 | tee -a "$LOCAL_OUT/run.log"
   rc=${PIPESTATUS[0]}
   set -e
   ssh "${SSH_OPTS[@]}" "$HOST" "tar -C $BASE_REMOTE/runs/$RUN_ID/results -c ." | tar -x -C "$LOCAL_OUT" || echo "WARNING: could not fetch results" >&2
