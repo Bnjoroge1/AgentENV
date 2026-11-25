@@ -3410,7 +3410,7 @@ fn configured_runtime_versions() -> SnapshotRuntimeVersions {
             .firecracker
             .version
             .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
+            .unwrap_or_else(|| config.bundled_firecracker_version().to_string()),
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )

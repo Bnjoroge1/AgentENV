@@ -1972,6 +1972,11 @@ fn configured_runtime_versions_uses_the_resolved_kernel_when_unset() {
     let versions = super::configured_runtime_versions();
     assert_eq!(versions.kernel_version, config.resolved_kernel_version());
     assert_ne!(versions.kernel_version, "unknown");
+    assert_eq!(
+        versions.firecracker_version,
+        config.bundled_firecracker_version()
+    );
+    assert_ne!(versions.firecracker_version, "unknown");
 }
 
 #[tokio::test]
