@@ -10,8 +10,9 @@ TITLES = {
     "s4": "S4 pause -> resume", "s5": "S5 capture / fork isolation", "s6": "S6 delete / cleanup (30 cycles)",
     "s7": "S7 concurrency + guest flood", "s8": "S8 hostile guest", "s9": "S9 perf",
     "s10": "S10 product forwarder: host Unix sockets + preamble",
+    "s11": "S11 required mode accepts a captured vsock snapshot",
 }
-ORDER = ["baseline", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10"]
+ORDER = ["baseline", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"]
 
 
 def _verdict(cells):

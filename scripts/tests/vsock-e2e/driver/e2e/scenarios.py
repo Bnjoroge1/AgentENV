@@ -1222,3 +1222,8 @@ def s10(ctx, w):
         w.delete(sid)
     finally:
         svc.close()
+
+
+def s11(ctx, w):
+    """Required mode must accept a snapshot captured with the relay and kernel."""
+    _s1_positive(ctx, w, ensure_new(w))

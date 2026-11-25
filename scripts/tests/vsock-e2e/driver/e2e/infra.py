@@ -38,7 +38,8 @@ KERNEL = os.environ.get("E2E_KERNEL", "default")
 # node deps tree; the supported guest kernel is 6.18.0-preloop3. The image is
 # passed explicitly for both --kernel arms so the tree's manifest pin is never
 # used to download anything.
-KERNEL_IMAGE = DEPS / "kernel" / os.environ.get("E2E_KERNEL_DIR", "6.18.0-preloop3") / "vmlinux.bin"
+KERNEL_VERSION = os.environ.get("E2E_KERNEL_DIR", "6.18.0-preloop3")
+KERNEL_IMAGE = DEPS / "kernel" / KERNEL_VERSION / "vmlinux.bin"
 _FC_SHA256 = {}
 
 
@@ -115,7 +116,7 @@ class Variant:
             self.fc, fc_bin, firecracker_sha256(fc_bin)))
         # Always pin the kernel explicitly: the harness's default arm used to
         # rely on the tree's deps manifest, which still names 6.1.175.
-        t.append('[kernel]\nimage_path = "%s"\n' % KERNEL_IMAGE)
+        t.append('[kernel]\nversion = "%s"\nimage_path = "%s"\n' % (KERNEL_VERSION, KERNEL_IMAGE))
         # Every variant uses the staged drive: the container has no network, so
         # the manifest's ghcr tools release can never be pulled. The vsock drive
         # is also the only one whose envd matches this tree's client.

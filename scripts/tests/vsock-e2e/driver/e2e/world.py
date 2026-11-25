@@ -170,6 +170,10 @@ V_VS_S = Variant("vsock_stock", vsock=True, proxy_envd=True, tools_v2=True)
 # regular file at the cache path to prove non-socket targets are refused.
 V_FWD = Variant("vsock_forward", vsock=True, proxy_envd=True, tools_v2=True,
                 forward={"git": "/state/hostsvc/git.sock", "cache": "/state/hostsvc/cache.bin"})
+# Greenfield required mode: the host gate must accept a snapshot captured with
+# the relay and the supported kernel, and the positive S1 arm must still pass.
+V_VS_REQ = Variant("vsock_required", vsock=True, proxy_envd=True, tools_v2=True, instr=True,
+                   extra_vsock={"required": True, "host_services_idle_timeout_secs": 10})
 
 
 def ensure_old(w):
