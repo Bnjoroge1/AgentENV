@@ -1,15 +1,19 @@
-# The supported preloop runtime is the locally built 1.16.1-preloop1
-# (executable sha256 b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766),
-# selected with [firecracker] binary_path + a matching runtimes entry.
-# preloopdev/firecracker publishes no 1.16.1-preloop1 release artifact, so this
-# entry has no downloadable archive or archive sha256: a host without
-# binary_path fails with "no pinned sha256" instead of fetching a different
-# build. A host that sets binary_path never reads this entry
-# (src/deps/mod.rs, ensure_firecracker).
+# Default downloadable Firecracker runtime: the preloopdev/firecracker release
+# v1.17.0-preloop.1. Every pin below was checked against the published release
+# assets, and the executable is the build the vsock end-to-end suite ran on
+# (boot, pause/resume, capture and fork, S1-S11).
+#
+# Hosts that keep goldens captured on the locally built 1.16.1-preloop1
+# (executable sha256 b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766)
+# select it with [firecracker] binary_path + runtime_id and a matching
+# [firecracker.runtimes."1.16.1-preloop1"] entry, and never read this entry
+# (src/deps/mod.rs, ensure_firecracker). A snapshot resumes only on the runtime
+# that captured it, so register both builds while old captures exist.
 [firecracker.kvm]
-version = "1.16.1-preloop1"
+version = "v1.17.0-preloop.1"
 url = "https://github.com/preloopdev/firecracker/releases/download/{version}/firecracker-{version}-{arch}.tgz"
-executable_sha256 = { x86_64 = "b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766" }
+sha256 = { x86_64 = "0a6c9cfccfcfe313367b924337b394fb54f29e04a437903838e217de96846ce5", aarch64 = "5d6ddf44ee9ae6e88ef5626903d445fbe884ccfffd21459cac4b5b3a2fc5aaa7" }
+executable_sha256 = { x86_64 = "7273833e90ff5a0fead7ad5d6f27d63f92a963c3ef4b422f89772a0a64a36dcf", aarch64 = "4ec5040456dd6bee5943023cef8ba0178dc028dafa9b2cb80a14a9cca1d1becd" }
 
 [firecracker.pvm]
 version = "v1.17.0-next.1"
@@ -17,21 +21,31 @@ url = "https://github.com/kvcache-ai/firecracker-next/releases/download/{version
 sha256 = { x86_64 = "20428821e71280f1f0473a3831b5d460ad371d55df1cc472471e27137c25d657" }
 executable_sha256 = { x86_64 = "d131032525de9409c8e5d52ac526e968fd91fe88ead039ef2049174acdce0b58" }
 
-# The supported guest kernel is the preloop 6.18 build. It is installed locally
-# at <deps>/kernel/6.18.0-preloop3/vmlinux.bin (or set [kernel] image_path);
-# no published artifact exists for it, so there is no downloadable sha256.
+# The supported guest kernel is the preloop 6.18 build, installed at
+# <deps>/kernel/6.18.0-preloop3/vmlinux.bin (or set [kernel] image_path). The
+# pin below names the build the vsock end-to-end suite ran on. A kernel build
+# embeds its build time, so a rebuild hashes differently: upload the file this
+# pin names (asset 6.18.0-preloop3-x86_64 on the aenv-deps release) and change
+# the pin together with the file. No aarch64 kernel is built.
 [kernel.kvm]
 version = "6.18.0-preloop3"
-url = "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/{version}-{arch}"
+url = "https://github.com/preloopdev/firecracker/releases/download/aenv-deps/{version}-{arch}"
+sha256 = { x86_64 = "0aa2ab126ff10798804f49fa7a1b8437351bcb14a03fe15bae9dc718686547f7" }
 
 [kernel.pvm]
 version = "6.12.33-pvm"
 url = "https://github.com/kvcache-ai/linux/releases/download/pvm-kernel-6.12.33/vmlinux-guest-6.12.33-pvm"
 sha256 = { x86_64 = "3fe503e7b89a2b28da1d48c5973914f148a99f05e181fd8e904a73bf624a4686" }
 
+# The guest tools drive: BusyBox, init, envd and the vsock relay, built from
+# tools-image/ and published by .github/workflows/publish-tools-image.yml to
+# ghcr.io/<owner>/agentenv-tools. Nodes cache a converted drive per version and
+# snapshots record the version they booted, so changed contents need a new
+# version, and every version a retained snapshot references must stay pullable
+# from this registry (mirror 0.1.0 and 0.1.1 from ghcr.io/kvcache-ai).
 [tools]
-version = "0.1.1"
-url = "ghcr.io/kvcache-ai/agentenv-tools:{version}"
+version = "0.1.1-preloop.1"
+url = "ghcr.io/preloopdev/agentenv-tools:{version}"
 
 [overlaybd]
 version = "v1.0.18-aenv.1"

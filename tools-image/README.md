@@ -144,7 +144,7 @@ The build accepts these Make variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `TOOLS_VERSION` | `0.1.1` | Immutable SemVer release of the complete tools drive |
+| `TOOLS_VERSION` | `0.1.1-preloop.1` | Immutable SemVer release of the complete tools drive |
 | `ENVD_REF` | `2026.17` | Tag, branch, or fetchable commit to build from the envd upstream repository |
 | `ENVD_UPSTREAM_REPO` | `https://github.com/e2b-dev/infra.git` | Repository containing `packages/envd` |
 | `ARCH` | host architecture, normalized to `amd64` or `arm64` | Target architecture |
@@ -156,11 +156,11 @@ The build accepts these Make variables:
 Examples:
 
 ```bash
-make TOOLS_VERSION=0.1.1 ENVD_REF=2026.17 ARCH=amd64
+make TOOLS_VERSION=0.1.1-preloop.1 ENVD_REF=2026.17 ARCH=amd64
 
 make \
   ENVD_UPSTREAM_REPO=https://github.com/e2b-dev/infra.git \
-  TOOLS_VERSION=0.1.1 \
+  TOOLS_VERSION=0.1.1-preloop.1 \
   ENVD_REF=2026.17 \
   ARCH=amd64
 ```
@@ -175,9 +175,9 @@ tags to prevent concurrent or external publishers from replacing a release.
 
 ```bash
 make publish \
-  TOOLS_VERSION=0.1.1 \
+  TOOLS_VERSION=0.1.1-preloop.1 \
   ENVD_REF=2026.17 \
-  IMAGE=ghcr.io/kvcache-ai/agentenv-tools:0.1.1
+  IMAGE=ghcr.io/preloopdev/agentenv-tools:0.1.1-preloop.1
 
 make publish \
   TOOLS_VERSION=0.1.1-custom.1 \
@@ -189,7 +189,7 @@ The **Publish Tools Image** workflow also publishes a selected version. Its
 `tools_version` default only prefills the publication form; it does not select
 the runtime's default tools version.
 
-After publishing and validating a release (for example `0.1.1`), update
+After publishing and validating a release (for example `0.1.1-preloop.1`), update
 `[tools].version` in `config/deps_manifest.toml` to that version, then build and
 roll out AgentENV through the existing deployment process. The manifest is
 embedded in the binary; `server --setup-only` prepares the default tools release
@@ -210,6 +210,22 @@ directory, independently of image-cache eviction. Cold nodes reconstruct old
 releases from the tools URL; keep those releases immutable and available while
 snapshots use them. Tools are not uploaded to snapshot storage. Native OverlayBD
 images also work and automatically download tools layers in the background.
+
+The default tools URL is `ghcr.io/preloopdev/agentenv-tools`. A cold node
+resolves every version a retained snapshot records against that template, so
+moving the template strands the releases published elsewhere. Copy each one
+across before cutting over:
+
+```bash
+for version in 0.1.0 0.1.1; do
+  regctl image copy \
+    "ghcr.io/kvcache-ai/agentenv-tools:$version" \
+    "ghcr.io/preloopdev/agentenv-tools:$version"
+done
+```
+
+Nodes pull with the runtime user's Docker credentials, so check the package's
+visibility: a private package needs them on every node.
 
 ## Local Verification
 
