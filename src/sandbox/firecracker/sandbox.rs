@@ -1699,6 +1699,12 @@ impl FirecrackerSandbox {
     /// source that had a token (secure v2 sandboxes and their snapshots/forks).
     /// `init` does not expose the guest to traffic; it only sets env, workdir,
     /// user and the token.
+    ///
+    /// A launch that has a vsock broker also probes the guest relay's envd path
+    /// after the handshake, before the initial drive mounts: a tools drive
+    /// without the relay would otherwise publish a route that answers 502 for
+    /// every request while TCP readiness passed. The failure names the tools
+    /// drive version, and the caller's rollback tears the sandbox down.
     #[tracing::instrument(skip(self))]
     pub(crate) async fn wait_for_ready(&self) -> Result<()> {
         let Some(envd_instance) = self.envd_instance.as_ref() else {
@@ -1774,6 +1780,30 @@ impl FirecrackerSandbox {
             reseal_attempts = report.reseal.map(|report| report.attempts),
             "sandbox readiness phases"
         );
+
+        // A broker exists whenever the guest launched with a vsock device. The
+        // relay it reaches also carries the guest -> host forwards, so one envd
+        // probe covers both. Without it, a tools drive lacking the relay (or a
+        // kernel without AF_VSOCK, where the relay parks) would publish a route
+        // that answers 502 forever while TCP readiness still passed.
+        if let Some(endpoint) = self.vsock.as_ref() {
+            endpoint
+                .probe_envd(
+                    self.runtime_policy.envd_timeout,
+                    self.runtime_policy.envd_poll_interval,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "sandbox {} did not answer envd on the vsock path (tools drive {}); \
+                         the tools drive probably predates the guest vsock relay, or the guest \
+                         kernel lacks AF_VSOCK; select a relay-capable tools release or disable \
+                         `[vsock] enabled`",
+                        self.id,
+                        self.tools_drive_version()
+                    )
+                })?;
+        }
 
         // The snapshot already carries mount state for its existing drives,
         // and init mounts fresh drives except read-only volumes. Only the

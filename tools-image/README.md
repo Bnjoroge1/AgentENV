@@ -82,7 +82,9 @@ before starting runsv when `/proc/cmdline` carries `aenv.vsock=required`,
 writes `unsupported` to `/run/aenv/vsock-status` and stops the boot on failure,
 and passes `--require-vsock` to the supervised relay on success. Drives built
 before vsock support contain no relay; `pivot-init` skips supervision and the
-guest continues to use TCP.
+guest continues to use TCP, but a launch with `[vsock] enabled` fails its
+readiness probe because the guest never answers on the vsock path to envd (see
+`docs/src/internals/vsock.md`).
 
 The relay propagates half-closes at its own socket boundaries, but Firecracker
 1.15's UDS muxer turns any one-sided shutdown into a full teardown: a guest

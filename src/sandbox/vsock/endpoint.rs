@@ -892,6 +892,104 @@ impl VsockEndpoint {
         }
     }
 
+    /// Verifies that the guest's vsock relay reaches envd.
+    ///
+    /// Opens an envd connection through the broker, sends one `GET /health`,
+    /// and accepts any `HTTP/1.x 2xx` status line. On a cold boot the relay
+    /// starts just after envd, so connect and read failures are retried every
+    /// `poll` until `deadline`. Each attempt is bounded so a stalled guest
+    /// cannot hold the budget, and its stream is dropped before the next one so
+    /// its host-connection permit is released.
+    pub async fn probe_envd(&self, deadline: Duration, poll: Duration) -> io::Result<()> {
+        const MAX_ATTEMPT: Duration = Duration::from_secs(2);
+        let started = Instant::now();
+        let poll = poll.max(Duration::from_millis(1));
+        let mut last: Option<io::Error> = None;
+        while started.elapsed() < deadline {
+            let budget = deadline.saturating_sub(started.elapsed()).min(MAX_ATTEMPT);
+            match timeout(budget, self.probe_envd_once()).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => last = Some(err),
+                Err(_) => {
+                    last = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("envd health probe attempt exceeded {budget:?}"),
+                    ));
+                }
+            }
+            let pause = poll.min(deadline.saturating_sub(started.elapsed()));
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
+        }
+        let cause = last.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("envd probe deadline {deadline:?} elapsed before the first attempt"),
+            )
+        });
+        Err(io::Error::new(
+            cause.kind(),
+            format!("guest did not answer envd over vsock within {deadline:?}: {cause}"),
+        ))
+    }
+
+    async fn probe_envd_once(&self) -> io::Result<()> {
+        const MAX_STATUS_LINE: usize = 1024;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = self.connect(HostService::Envd).await?;
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: envd\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut line = Vec::with_capacity(32);
+        let mut byte = [0u8; 1];
+        loop {
+            if stream.read(&mut byte).await? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "guest closed the vsock connection before an HTTP status line",
+                ));
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+            if line.len() >= MAX_STATUS_LINE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "guest sent an oversized HTTP status line",
+                ));
+            }
+        }
+        let line =
+            std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(&line)).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "guest sent a non-UTF-8 HTTP status line",
+                )
+            })?;
+        let mut fields = line.split(' ');
+        let version = fields.next().unwrap_or_default();
+        let http_1x = version
+            .strip_prefix("HTTP/1.")
+            .is_some_and(|minor| minor.len() == 1 && minor.as_bytes()[0].is_ascii_digit());
+        if !http_1x {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("guest envd health check answered a non-HTTP/1.x status line: {line:?}"),
+            ));
+        }
+        let code = fields.next().and_then(|code| code.parse::<u16>().ok());
+        match code {
+            Some(code) if (200..300).contains(&code) => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("guest envd health check answered {line:?}"),
+            )),
+        }
+    }
+
     /// Shuts this endpoint down and binds a fresh one in the same work dir,
     /// reusing the bind gate so an old accept loop cannot rebind behind it.
     /// Callers must publish the returned endpoint (route refresh after
@@ -1859,6 +1957,145 @@ mod muxer_tests {
 
         assert_eq!(&reply, b"PING");
         assert_eq!(endpoint.stats().host_connected, 1);
+    }
+
+    /// Guest side of the relay: answers one request per connection with `status`.
+    fn spawn_guest_health(
+        listener: crate::sandbox::vsock::fixture::GuestListener,
+        status: &'static str,
+    ) {
+        tokio::spawn(async move {
+            while let Ok(mut stream) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(status.as_bytes()).await;
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn envd_probe_accepts_a_2xx_status() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        spawn_guest_health(
+            muxer.guest_listen(u32::from(ENVD_PORT)).unwrap(),
+            "HTTP/1.1 204 No Content\r\n\r\n",
+        );
+
+        endpoint
+            .probe_envd(Duration::from_secs(2), Duration::from_millis(20))
+            .await
+            .expect("a guest relay that answers 204 must pass the probe");
+        assert!(endpoint.stats().host_connected >= 1);
+    }
+
+    #[tokio::test]
+    async fn envd_probe_retries_until_the_relay_starts() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = Arc::new(FakeMuxer::new(dir.path()).unwrap());
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        let delayed = Arc::clone(&muxer);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            spawn_guest_health(
+                delayed.guest_listen(u32::from(ENVD_PORT)).unwrap(),
+                "HTTP/1.1 204 No Content\r\n\r\n",
+            );
+        });
+
+        let started = Instant::now();
+        endpoint
+            .probe_envd(Duration::from_secs(2), Duration::from_millis(20))
+            .await
+            .expect("the probe must retry until the relay listener exists");
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "the probe succeeded before the listener appeared"
+        );
+    }
+
+    #[tokio::test]
+    async fn envd_probe_fails_with_the_connect_cause_when_nothing_listens() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+
+        let started = Instant::now();
+        let err = endpoint
+            .probe_envd(Duration::from_millis(400), Duration::from_millis(20))
+            .await
+            .expect_err("no guest relay must fail the probe");
+        assert!(started.elapsed() >= Duration::from_millis(350));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the probe overran its deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("CONNECT acknowledgement"),
+            "the probe must keep the last attempt's cause: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn envd_probe_rejects_a_non_2xx_status() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 4));
+        spawn_guest_health(
+            muxer.guest_listen(u32::from(ENVD_PORT)).unwrap(),
+            "HTTP/1.1 502 Bad Gateway\r\n\r\n",
+        );
+
+        let err = endpoint
+            .probe_envd(Duration::from_millis(150), Duration::from_millis(20))
+            .await
+            .expect_err("a 502 must fail the probe");
+        assert!(
+            err.to_string().contains("502"),
+            "the error must name the answered status: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn envd_probe_releases_its_host_permit() {
+        let _light = HEAVY.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let muxer = FakeMuxer::new(dir.path()).unwrap();
+        let endpoint = broker(dir.path(), &limits(8, 4, 1));
+        let permits = Arc::clone(&endpoint.inner.host_permits);
+        assert_eq!(permits.available_permits(), 1);
+
+        endpoint
+            .probe_envd(Duration::from_millis(120), Duration::from_millis(20))
+            .await
+            .expect_err("nothing listens in the guest");
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "a failed probe leaked its host permit"
+        );
+
+        spawn_guest_health(
+            muxer.guest_listen(u32::from(ENVD_PORT)).unwrap(),
+            "HTTP/1.1 204 No Content\r\n\r\n",
+        );
+        endpoint
+            .probe_envd(Duration::from_secs(1), Duration::from_millis(20))
+            .await
+            .expect("the probe must pass once the guest answers");
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "a successful probe leaked its host permit"
+        );
     }
 
     #[tokio::test]

@@ -110,6 +110,18 @@ running VM resets in-flight transport connections (Firecracker's virtio
 `TRANSPORT_RESET`), while guest listeners survive. The relay consequently
 dials a fresh connection for every request/session.
 
+### Launch verification
+
+Every launch that binds a broker probes the guest relay before publishing the
+sandbox. After envd's TCP readiness and the init-then-reseal handshake,
+`wait_for_ready` opens one envd connection through the broker and requires an
+`HTTP/1.x 2xx` from `GET /health`, retrying within `[envd].init_timeout_secs` at
+`[envd].poll_ms`. Failure fails the launch with a diagnostic that names the
+tools drive version: a drive without the relay, or a guest kernel without
+AF_VSOCK (where the relay parks), would otherwise leave every envd and
+forwarded request answering 502. The same relay carries the guest -> host
+forwards, so one envd probe covers both.
+
 ## Required mode
 
 `vsock.required = true` turns the transport from optional into a boot-time
