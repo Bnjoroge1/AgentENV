@@ -63,7 +63,7 @@ pub struct SandboxSnapshotManifest {
     /// cannot be added after boot, so a snapshot without this field (including
     /// every snapshot created before vsock existed) never has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vsock: Option<crate::sandbox::vsock::VsockDevice>,
+    pub vsock: Option<crate::vsock_spec::VsockDevice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

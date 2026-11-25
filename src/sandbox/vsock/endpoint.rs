@@ -31,18 +31,11 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 
-use super::registry::{GuestConnection, ServicePort, VsockService, VsockServices, SHELL_PORT};
+use super::registry::{GuestConnection, VsockService, VsockServices};
 use super::uds;
 use crate::cfg::{ConfigManager, VsockConfig};
 use crate::types::SandboxId;
-
-/// File name of Firecracker's host-side vsock socket inside the work dir.
-///
-/// The path is relative on purpose: Firecracker runs with the sandbox work dir
-/// as its working directory, stores the literal string in snapshots and
-/// re-binds it relative to the restored process's directory, so every restored
-/// or forked child gets its own socket.
-pub const UDS_FILE_NAME: &str = "vsock.sock";
+use crate::vsock_spec::{ServicePort, SHELL_PORT, UDS_FILE_NAME};
 
 /// Accept errors that clear on their own (fd or buffer exhaustion).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);

@@ -17,58 +17,7 @@ use tokio::net::UnixStream;
 
 use super::endpoint::{Activity, AdmissionPermits};
 use crate::types::SandboxId;
-
-/// Guest CID used by every sandbox. Isolation comes from the per-sandbox host
-/// socket path, not from the CID.
-pub const GUEST_CID: u32 = 3;
-
-/// Host-initiated shell/SSH relay port inside the guest (127.0.0.1:22).
-pub const SHELL_PORT: u32 = 5004;
-
-/// Port reserved for a future guest-to-host service; never bound.
-const RESERVED_PORT: u32 = 5002;
-
-/// Guest-to-host service ports. The numeric values are part of the guest relay
-/// contract (baked into the tools drive).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ServicePort {
-    GitMirror = 5000,
-    CacheProxy = 5001,
-    HostServices = 5003,
-}
-
-impl ServicePort {
-    pub const ALL: [ServicePort; 3] = [
-        ServicePort::GitMirror,
-        ServicePort::CacheProxy,
-        ServicePort::HostServices,
-    ];
-
-    /// The vsock port number the guest dials.
-    pub const fn port(self) -> u32 {
-        self as u32
-    }
-
-    /// Low-cardinality metric/log label.
-    pub const fn name(self) -> &'static str {
-        match self {
-            ServicePort::GitMirror => "git",
-            ServicePort::CacheProxy => "cache",
-            ServicePort::HostServices => "services",
-        }
-    }
-}
-
-/// Whether `port` can carry envd without colliding with a fixed service port.
-pub fn envd_port_is_usable(port: u16) -> bool {
-    let port = u32::from(port);
-    port != 0
-        && port != RESERVED_PORT
-        && port != SHELL_PORT
-        && ServicePort::ALL
-            .iter()
-            .all(|service| service.port() != port)
-}
+use crate::vsock_spec::ServicePort;
 
 /// A guest-initiated connection admitted by the broker.
 ///
@@ -195,26 +144,5 @@ impl VsockServices {
             .collect();
         handlers.sort_by_key(|(port, _)| *port);
         handlers
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn service_ports_match_the_guest_contract() {
-        assert_eq!(ServicePort::GitMirror.port(), 5000);
-        assert_eq!(ServicePort::CacheProxy.port(), 5001);
-        assert_eq!(ServicePort::HostServices.port(), 5003);
-        assert!(ServicePort::ALL.iter().all(|p| p.port() < 1 << 30));
-    }
-
-    #[test]
-    fn envd_port_cannot_shadow_fixed_ports() {
-        assert!(envd_port_is_usable(49983));
-        for port in [0u16, 5000, 5001, 5002, 5003, 5004] {
-            assert!(!envd_port_is_usable(port), "{port}");
-        }
     }
 }

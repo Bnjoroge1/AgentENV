@@ -729,7 +729,7 @@ impl VsockConfig {
                 Self::FIRECRACKER_MAX_CONNECTIONS
             );
         }
-        if !crate::sandbox::vsock::envd_port_is_usable(control_plane_port) {
+        if !crate::vsock_spec::envd_port_is_usable(control_plane_port) {
             bail!(
                 "tools.control_plane_port {control_plane_port} collides with a reserved vsock service port"
             );
