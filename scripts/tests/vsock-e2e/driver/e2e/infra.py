@@ -327,7 +327,24 @@ class Api:
 
     def snapshot(self, sid, name=None):
         _, b = self.req("POST", "/sandboxes/%s/snapshots" % sid, {"name": name} if name else {}, timeout=600)
-        return b["snapshotID"]
+        return self.wait_snapshot_ready(b["snapshotID"])
+
+    def snapshot_status(self, snap):
+        return self.req("GET", "/snapshots/%s" % snap)[1] or {}
+
+    def wait_snapshot_ready(self, snap, timeout=600):
+        """Publication is asynchronous: poll until the snapshot is launchable."""
+        deadline = time.monotonic() + timeout
+        while True:
+            info = self.snapshot_status(snap)
+            status = info.get("status")
+            if status == "ready":
+                return snap
+            if status == "failed":
+                raise ApiError(500, "snapshot %s failed to publish: %s" % (snap, info.get("error")))
+            if time.monotonic() >= deadline:
+                raise ApiError(500, "snapshot %s still %r after %ss" % (snap, status, timeout))
+            time.sleep(0.5)
 
     def fork(self, sid, count=1, timeout=3600):
         _, b = self.req("POST", "/sandboxes/%s/fork" % sid, {"count": count, "timeout": timeout}, timeout=600)
