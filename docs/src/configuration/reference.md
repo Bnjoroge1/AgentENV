@@ -353,6 +353,56 @@ The managed seed is node-local persistent state and must be included in backups 
 
 Configure `AENV_SANDBOX_ACCESS_TOKEN_HASH_SEED` with the same value on every runtime node in a clustered deployment. Standalone runtime nodes use their managed seed when it is unset.
 
+## `[vsock]`
+
+Opt-in virtio-vsock transport for KVM sandboxes. All traffic remains on TCP
+when `enabled = false` (the default). This feature is not validated on PVM.
+Only newly booted sandboxes whose common config records a vsock device use it;
+existing snapshots and paused states without that field remain TCP-only.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Attach one Firecracker vsock device and start the host broker for newly booted sandboxes. A setup failure fails the launch closed. |
+| `proxy_envd` | boolean | `false` | Use vsock only for reverse-proxy requests whose target is the sandbox control-plane port. Requires `enabled` and `tools.control_plane_port = 49983` because the shipped relay is fixed to 49983; other proxy traffic remains TCP. |
+| `max_guest_connections` | integer | `768` | Per-sandbox cap for guest-initiated connections across all registered services. Leaves headroom below Firecracker's 1023-device limit. |
+| `max_connections_per_service` | integer | `256` | Per-sandbox cap for one guest-to-host service. Excess connections are closed immediately; accept loops never wait. |
+| `max_host_connections` | integer | `192` | Per-sandbox cap for host-initiated envd and shell connections, reserved from guest floods. |
+| `max_node_guest_connections` | integer | `8192` | Node-wide cap for guest-initiated connections. |
+| `git_idle_timeout_secs` | integer | `60` | Inactivity cutoff for smart-HTTP git connections. |
+| `cache_idle_timeout_secs` | integer | `60` | Inactivity cutoff for cache HTTP connections. |
+| `host_services_idle_timeout_secs` | integer | `300` | Inactivity cutoff for host-services RPC connections. |
+| `envd_idle_timeout_secs` | integer | `0` | Reserved for relay-side policy; envd/Connect streams are not transport-idle-cut off by the host broker. |
+| `shell_idle_timeout_secs` | integer | `0` | Reserved for relay-side policy; shell/SSH sessions are not transport-idle-cut off by the host broker. |
+| `max_connection_lifetime_secs` | integer | `0` | Optional hostile-guest backstop. Zero keeps long-lived envd/Connect/SSH streams governed by application deadlines and keepalives. |
+| `connect_timeout_ms` | integer | `5000` | Deadline for a host-to-guest Firecracker CONNECT handshake, and for dialing a `[vsock.forward]` target and writing its preamble. |
+| `process_fd_budget_percent` | integer | `40` | Percent (1-90) of the process soft `RLIMIT_NOFILE` available to guest-initiated broker connections, two descriptors each. Exhaustion sheds by closing; host-initiated connections are not charged. |
+| `process_fd_reserve` | integer | `128` | Descriptors subtracted from the budget for the API, Firecracker, logs and other node work. |
+
+The guest relay's fixed ports are 5000 (git mirror), 5001 (cache), and 5003
+(host services); 5002 is reserved, 5004 is shell/SSH, and envd uses
+`tools.control_plane_port` (normally 49983). Ports at or above `2^30` are
+never accepted. Guest services are a fixed allowlist; the guest cannot select
+an arbitrary host path or port.
+
+## `[vsock.forward]`
+
+Optional guest-to-host host-service forwarding. Each entry is the absolute
+path of a host Unix socket owned by a host service; the broker dials it for
+connections arriving on that guest relay port and writes the identity preamble
+`PRELOOP-HOST-SERVICE/1 <sandbox id>\n` before copying bytes full-duplex.
+Entries are unused while `vsock.enabled = false`. A target that is a symlink or
+not a Unix socket is refused at connect time, and a failed dial closes the
+guest connection (the sandbox itself keeps running).
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `git` | string | unset | Host Unix socket for the git mirror port (5000). |
+| `cache` | string | unset | Host Unix socket for the cache proxy port (5001). |
+| `services` | string | unset | Host Unix socket for the host-services RPC port (5003). |
+
+Paths must be absolute. A guest dial to a port without a configured target is
+reset because no host listener is bound for it.
+
 ## `[volume]`
 
 | Key | Type | Default | Description |

@@ -43,6 +43,10 @@ flowchart LR
 
 The process contains one global `NetworkManager` and one global `EgressProxy` registry. The registry is shared for lifecycle and policy bookkeeping, but each namespace that uses proxy-backed policy has its own listener socket and listener thread. The fixed port `15000` is therefore reusable across namespaces without a host-port collision.
 
+The optional vsock data path is independent of this namespace/TAP topology.
+See [Virtio-vsock transport](./vsock.md) for the Firecracker UDS broker,
+guest relay, fixed ports, lifecycle reset behavior, and hostile-guest limits.
+
 ## Ownership
 
 | Owner | Source | Responsibility |

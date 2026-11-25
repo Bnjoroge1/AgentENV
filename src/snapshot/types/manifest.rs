@@ -59,6 +59,11 @@ pub struct SandboxSnapshotManifest {
     /// disabled consumption, and best-effort manifest resolution failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_startup_pack: Option<crate::snapshot::ResolvedStartupPack>,
+    /// vsock device the snapshot's VM was booted with. Firecracker devices
+    /// cannot be added after boot, so a snapshot without this field (including
+    /// every snapshot created before vsock existed) never has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock: Option<crate::sandbox::vsock::VsockDevice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +142,7 @@ impl SandboxSnapshotManifest {
                 .filter(|drive| !drive.uses_reserved_slot())
                 .count(),
             memory_startup_pack: None,
+            vsock: None,
         }
         .with_extra_drives(attached_drives)
     }
@@ -310,6 +316,7 @@ mod tests {
             volume_drive_slots: 0,
             physical_extra_drive_count: 1,
             memory_startup_pack: None,
+            vsock: None,
         };
 
         let drives = manifest.extra_drives();

@@ -16,6 +16,13 @@ pub struct SnapshotRuntimeVersions {
     /// records. Kernel identity is metadata only: restore never consults it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_image_digest: Option<String>,
+    /// Whether the capture's guest had the vsock relay executable
+    /// (`/agentenv/aenv-vsock-relay`). Required-mode launches refuse a snapshot
+    /// whose relay availability was not proven, because a resume never probes
+    /// the guest and a device without a relay cannot carry traffic. Records
+    /// written before the probe existed deserialize to `false`.
+    #[serde(default)]
+    pub vsock_relay: bool,
 }
 
 impl SnapshotRuntimeVersions {
@@ -32,6 +39,7 @@ impl SnapshotRuntimeVersions {
             tools_drive_version,
             kernel_deps_version: None,
             kernel_image_digest: None,
+            vsock_relay: false,
         }
     }
 
@@ -43,6 +51,13 @@ impl SnapshotRuntimeVersions {
     ) -> Self {
         self.kernel_deps_version = kernel_deps_version;
         self.kernel_image_digest = kernel_image_digest;
+        self
+    }
+
+    /// Record whether the guest image ships the vsock relay. Set from the
+    /// capture-time guest probe; never inferred from host configuration.
+    pub fn with_vsock_relay(mut self, vsock_relay: bool) -> Self {
+        self.vsock_relay = vsock_relay;
         self
     }
 }
@@ -65,6 +80,7 @@ mod tests {
         assert_eq!(versions.kernel_version, "6.1.175");
         assert_eq!(versions.kernel_deps_version, None);
         assert_eq!(versions.kernel_image_digest, None);
+        assert!(!versions.vsock_relay);
     }
 
     #[test]
@@ -80,6 +96,7 @@ mod tests {
 
         assert!(serialized.get("kernel_deps_version").is_none());
         assert!(serialized.get("kernel_image_digest").is_none());
+        assert_eq!(serialized.get("vsock_relay"), Some(&serde_json::json!(false)));
     }
 
     #[test]
@@ -103,5 +120,21 @@ mod tests {
             Some("6.18.0-preloop3")
         );
         assert_eq!(restored.kernel_image_digest, versions.kernel_image_digest);
+    }
+
+    #[test]
+    fn vsock_relay_round_trips() {
+        let versions = SnapshotRuntimeVersions::new(
+            "6.18.0-preloop3".to_string(),
+            "1.16.1".to_string(),
+            "0.5.15".to_string(),
+            "0.1.0-vsock.3".to_string(),
+        )
+        .with_vsock_relay(true);
+
+        let json = serde_json::to_string(&versions).unwrap();
+        let restored: SnapshotRuntimeVersions = serde_json::from_str(&json).unwrap();
+
+        assert!(restored.vsock_relay);
     }
 }

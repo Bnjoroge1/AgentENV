@@ -54,6 +54,11 @@ const DEFAULT_BOOT_ARGS: &str = "\
     damon_reclaim.wmarks_interval=1000000";
 pub(super) const MAX_EXTRA_DRIVES: usize = (b'z' - b'c' + 1) as usize;
 
+/// Guest kernel command-line token telling `pivot-init` that this boot must
+/// have AF_VSOCK. Host-owned configuration, never part of the user-supplied
+/// `extra_boot_args`.
+const VSOCK_REQUIRED_BOOT_ARG: &str = "aenv.vsock=required";
+
 #[derive(Debug)]
 pub(crate) struct PersistentSnapshotRootGuard {
     path: PathBuf,
@@ -175,6 +180,13 @@ pub struct FirecrackerCommonConfig {
     /// the process-global config.
     #[serde(default)]
     pub disk_rate_limit: crate::cfg::DiskRateLimitConfig,
+    /// The vsock device this sandbox boots with, if any. Firecracker devices
+    /// are fixed before boot, so this is decided when the sandbox is first
+    /// created and carried unchanged through snapshots, forks and pause/resume.
+    /// `None` (also what records written before vsock deserialize to) means
+    /// the sandbox never had a device and uses TCP only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock: Option<crate::sandbox::vsock::VsockDevice>,
     /// Runtime-only envd credential. It is re-derived from sandbox metadata on
     /// resume and is intentionally excluded from persisted snapshot configs.
     #[serde(skip)]
@@ -223,6 +235,7 @@ impl FirecrackerCommonConfig {
             network_policy: None,
             custom_extension_params: None,
             disk_rate_limit: crate::cfg::DiskRateLimitConfig::default(),
+            vsock: None,
             envd_access_token: None,
             memory_autoscaling: crate::cfg::MemoryAutoscalingConfig::default(),
             memory_policy: None,
@@ -241,6 +254,10 @@ impl FirecrackerCommonConfig {
         common.track_dirty_pages = config.memory_snapshot.track_dirty_pages;
         common.rootfs_allow_shrink = config.ublk.overlaybd.allow_shrink;
         common.control_plane_port = config.tools.control_plane_port;
+        // PVM is not validated with vsock: the flag never changes PVM behavior.
+        common.vsock = (config.vsock.enabled
+            && config.virtualization_mode == crate::virtualization::VirtualizationMode::Kvm)
+            .then(crate::sandbox::vsock::VsockDevice::standard);
         common.firecracker_work_base_dir = config.firecracker.work_dir.clone();
         common.serial_output_base_dir =
             Self::resolve_serial_output_dir(config.firecracker.serial_dir.clone())?;
@@ -402,14 +419,25 @@ impl FirecrackerSandboxConfig {
             runtime_upper_mode,
         ));
 
+        let mut boot_args = config
+            .firecracker
+            .boot_args
+            .clone()
+            .or_else(|| Some(DEFAULT_BOOT_ARGS.to_string()));
+        // Host-owned token, independent of the user's `extra_boot_args`
+        // allowlist. It is part of the booted kernel command line, so a
+        // template capture taken from this VM records it and every resume
+        // restores the same /proc/cmdline.
+        if config.vsock.required {
+            boot_args = Some(match boot_args {
+                Some(existing) => format!("{existing} {VSOCK_REQUIRED_BOOT_ARG}"),
+                None => VSOCK_REQUIRED_BOOT_ARG.to_string(),
+            });
+        }
         Ok(Self {
             common,
             kernel_image,
-            boot_args: config
-                .firecracker
-                .boot_args
-                .clone()
-                .or_else(|| Some(DEFAULT_BOOT_ARGS.to_string())),
+            boot_args,
             vcpu_count: config.machine.vcpu_count,
             mem_size_mib: config.machine.mem_size_mib,
         })
@@ -524,6 +552,15 @@ impl FirecrackerSnapshotConfig {
                 "snapshot does not record a tools drive version; migrate its metadata before launching it"
             );
         }
+        // Required mode is a metadata gate on this path: create-from-template
+        // and resume both arrive here, and a resume never boots the guest to
+        // probe it, so the recorded device, kernel and relay probe decide.
+        crate::sandbox::vsock::policy::ensure_snapshot_supported(
+            app_config.vsock.required,
+            app_config.resolved_kernel_version(),
+            manifest,
+            &snapshot.committed().runtime_versions,
+        )?;
         base_common.tools_drive_version = tools_drive_version.clone();
         let rootfs_image_config = OverlaybdConfig {
             image_config_path: manifest.rootfs.image_config_path.clone(),
@@ -556,6 +593,7 @@ impl FirecrackerSnapshotConfig {
             extra_drives,
             physical_extra_drive_count,
             volume_drive_slots: manifest.volume_drive_slots,
+            vsock: manifest.vsock.clone(),
             ..base_common
         };
 
@@ -950,6 +988,40 @@ mod tests {
         fs::write(&rootfs_path, b"rootfs")?;
         snapshot.validate_persisted()?;
         Ok(())
+    }
+
+    #[test]
+    fn required_vsock_adds_the_guest_gate_boot_arg() {
+        let mut app_config = AppConfig::default();
+        app_config.vsock.enabled = true;
+        app_config.vsock.required = true;
+        let image = OverlaybdConfig {
+            image_config_path: PathBuf::from("/tmp/rootfs.json"),
+            read_only: false,
+            runtime_upper_mode: UpperMode::LogStructured,
+        };
+
+        let config =
+            FirecrackerSandboxConfig::from_app_config_with_user_image(&app_config, image.clone())
+                .expect("build config");
+        let boot_args = config.boot_args.expect("boot args");
+        assert!(
+            boot_args
+                .split_whitespace()
+                .any(|arg| arg == "aenv.vsock=required"),
+            "required mode must pass its guest gate: {boot_args}"
+        );
+
+        app_config.vsock.required = false;
+        let config = FirecrackerSandboxConfig::from_app_config_with_user_image(&app_config, image)
+            .expect("build optional config");
+        assert!(
+            !config
+                .boot_args
+                .expect("boot args")
+                .contains("aenv.vsock=required"),
+            "optional mode must not claim the guest gate"
+        );
     }
 
     #[test]

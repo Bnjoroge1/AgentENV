@@ -286,6 +286,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub sandbox_proxy: SandboxProxyConfig,
     #[config(nested)]
+    pub vsock: VsockConfig,
+    #[config(nested)]
     pub network: NetworkConfig,
     #[config(nested)]
     pub custom_extension: CustomExtensionConfig,
@@ -550,6 +552,195 @@ pub struct EnvdConfig {
     pub init_timeout_secs: u64,
     #[config(default = 3u64)]
     pub poll_ms: u64,
+}
+
+/// Guest-to-host host-service forwarding targets (`[vsock.forward]`).
+///
+/// Each entry maps one fixed guest relay port to a host Unix socket owned by a
+/// host service process. Every forwarded connection starts with the identity
+/// line `PRELOOP-HOST-SERVICE/1 <sandbox_id>\n`. Entries are unused unless
+/// `vsock.enabled = true`.
+#[derive(Debug, Config, Clone, Default)]
+pub struct VsockForwardConfig {
+    /// Target for the git mirror port (5000).
+    pub git: Option<PathBuf>,
+    /// Target for the cache proxy port (5001).
+    pub cache: Option<PathBuf>,
+    /// Target for the host-services RPC port (5003).
+    pub services: Option<PathBuf>,
+}
+
+/// Opt-in virtio-vsock transport. Every key defaults to the pre-vsock behavior.
+#[derive(Debug, Config, Clone)]
+pub struct VsockConfig {
+    /// Attach one virtio-vsock device to each newly created sandbox and run the
+    /// host-side broker for it. Existing snapshots and paused sandboxes never
+    /// gain a device. KVM only; not validated on PVM.
+    #[config(default = false)]
+    pub enabled: bool,
+    /// Require vsock to work rather than treating it as an optional transport.
+    /// Requires `enabled`. Also requires at least one consumer: `proxy_envd` or
+    /// a `[vsock.forward]` target. Required mode never auto-enables the
+    /// transport; it fails closed instead:
+    ///
+    /// - cold boots add `aenv.vsock=required` to the kernel command line, and
+    ///   the guest refuses to start runsv or the user init when AF_VSOCK is
+    ///   unavailable;
+    /// - snapshots are refused unless they record a vsock device, this node's
+    ///   supported kernel version, and a capture-time relay probe; and
+    /// - a resume performs no guest probe, so only recorded metadata gates it.
+    #[config(default = false)]
+    pub required: bool,
+    /// Carry reverse-proxy traffic addressed to envd over vsock instead of the
+    /// interaction network. Requires `enabled`; other proxied ports stay on TCP.
+    #[config(default = false)]
+    pub proxy_envd: bool,
+    /// Per-sandbox cap on concurrent guest-initiated connections, all services
+    /// combined. Firecracker allows 1023 connections per device in total, so this
+    /// plus `max_host_connections` must stay within that budget.
+    #[config(default = 768usize)]
+    pub max_guest_connections: usize,
+    /// Per-sandbox, per-service cap on concurrent guest-initiated connections.
+    #[config(default = 256usize)]
+    pub max_connections_per_service: usize,
+    /// Per-sandbox cap on concurrent host-initiated connections (proxy, shell).
+    #[config(default = 192usize)]
+    pub max_host_connections: usize,
+    /// Node-wide cap on concurrent guest-initiated connections across sandboxes.
+    #[config(default = 8192usize)]
+    pub max_node_guest_connections: usize,
+    /// Per-service inactivity policies for guest-to-host streams. Git and
+    /// cache are bounded HTTP request/response services; host-services has a
+    /// longer RPC budget. Zero disables the idle cutoff for a service.
+    #[config(default = 60u64)]
+    pub git_idle_timeout_secs: u64,
+    #[config(default = 60u64)]
+    pub cache_idle_timeout_secs: u64,
+    #[config(default = 300u64)]
+    pub host_services_idle_timeout_secs: u64,
+    /// Reserved for host-to-guest policy documentation and future relay-side
+    /// enforcement; envd and shell are intentionally unbounded here.
+    #[config(default = 0u64)]
+    pub envd_idle_timeout_secs: u64,
+    #[config(default = 0u64)]
+    pub shell_idle_timeout_secs: u64,
+    /// Optional hostile-guest backstop. Zero (the default) means no transport
+    /// lifetime cutoff; application deadlines/keepalives govern long-lived
+    /// envd/Connect/SSH sessions.
+    #[config(default = 0u64)]
+    pub max_connection_lifetime_secs: u64,
+    /// Maximum time to connect to a guest service and receive Firecracker's
+    /// `OK` acknowledgement, or to dial a `[vsock.forward]` host socket and
+    /// write its identity preamble, in milliseconds.
+    #[config(default = 5000u64)]
+    pub connect_timeout_ms: u64,
+    /// Fraction of the process soft RLIMIT_NOFILE reserved for vsock broker
+    /// connections. Each connection consumes two budget units.
+    #[config(default = 40usize)]
+    pub process_fd_budget_percent: usize,
+    /// File-descriptor units held back for the API, Firecracker, logs, and
+    /// unrelated node work.
+    #[config(default = 128usize)]
+    pub process_fd_reserve: usize,
+    /// Optional guest-to-host forwarding targets. Keyed by guest relay service:
+    /// `git` (5000), `cache` (5001), `services` (5003). Each value is an
+    /// absolute Unix socket path and is refused at connect time if it is a
+    /// symlink or not a socket.
+    #[config(nested)]
+    pub forward: VsockForwardConfig,
+}
+
+impl VsockConfig {
+    /// Firecracker's connection budget for one vsock device.
+    pub const FIRECRACKER_MAX_CONNECTIONS: usize = 1023;
+
+    fn validate(&self, control_plane_port: u16) -> Result<()> {
+        if self.proxy_envd && !self.enabled {
+            bail!("vsock.proxy_envd requires vsock.enabled = true");
+        }
+        if self.required && !self.enabled {
+            bail!("vsock.required requires vsock.enabled = true; required mode never enables the transport implicitly");
+        }
+        if self.required
+            && !self.proxy_envd
+            && self.forward.git.is_none()
+            && self.forward.cache.is_none()
+            && self.forward.services.is_none()
+        {
+            bail!(
+                "vsock.required needs a consumer: enable vsock.proxy_envd or set at least one [vsock.forward] target"
+            );
+        }
+        for (name, target) in [
+            ("git", self.forward.git.as_deref()),
+            ("cache", self.forward.cache.as_deref()),
+            ("services", self.forward.services.as_deref()),
+        ] {
+            let Some(target) = target else {
+                continue;
+            };
+            if target.as_os_str().is_empty() || !target.is_absolute() {
+                bail!(
+                    "vsock.forward.{name} must be an absolute Unix socket path, got {}",
+                    target.display()
+                );
+            }
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        let limits = [
+            ("max_guest_connections", self.max_guest_connections),
+            (
+                "max_connections_per_service",
+                self.max_connections_per_service,
+            ),
+            ("max_host_connections", self.max_host_connections),
+            (
+                "max_node_guest_connections",
+                self.max_node_guest_connections,
+            ),
+        ];
+        for (name, value) in limits {
+            if value == 0 {
+                bail!("vsock.{name} must be greater than 0");
+            }
+        }
+        if self.git_idle_timeout_secs == 0
+            || self.cache_idle_timeout_secs == 0
+            || self.host_services_idle_timeout_secs == 0
+            || self.connect_timeout_ms == 0
+        {
+            bail!(
+                "vsock git/cache/host_services idle timeouts and connect_timeout_ms must be greater than 0"
+            );
+        }
+        if self.max_connections_per_service > self.max_guest_connections {
+            bail!("vsock.max_connections_per_service must not exceed max_guest_connections");
+        }
+        if !(1..=90).contains(&self.process_fd_budget_percent) {
+            bail!("vsock.process_fd_budget_percent must be between 1 and 90");
+        }
+        if self.max_guest_connections + self.max_host_connections
+            > Self::FIRECRACKER_MAX_CONNECTIONS
+        {
+            bail!(
+                "vsock.max_guest_connections + max_host_connections must not exceed {} (Firecracker's per-device limit)",
+                Self::FIRECRACKER_MAX_CONNECTIONS
+            );
+        }
+        if !crate::sandbox::vsock::envd_port_is_usable(control_plane_port) {
+            bail!(
+                "tools.control_plane_port {control_plane_port} collides with a reserved vsock service port"
+            );
+        }
+        if self.proxy_envd && control_plane_port != 49_983 {
+            bail!(
+                "vsock.proxy_envd requires tools.control_plane_port = 49983 because the shipped guest relay is fixed to port 49983; configured {control_plane_port}"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Config)]
@@ -1259,6 +1450,17 @@ impl AppConfig {
         }))
     }
 
+    /// Kernel version this node supports: an explicit `[kernel] version`, or
+    /// the bundled deps manifest entry for the active virtualization mode.
+    /// Used by required-mode snapshot admission, which cannot accept an
+    /// empty or `unknown` answer.
+    pub fn resolved_kernel_version(&self) -> &str {
+        self.kernel
+            .version
+            .as_deref()
+            .unwrap_or(&self.manifest_kernel().version)
+    }
+
     pub fn resolved_kernel_image_path(&self) -> PathBuf {
         self.kernel.image_path.clone().unwrap_or_else(|| {
             let version = self
@@ -1555,6 +1757,7 @@ impl AppConfig {
         if self.sandbox.clone_reseal_timeout_secs == 0 {
             bail!("sandbox.clone_reseal_timeout_secs must be greater than 0");
         }
+        self.vsock.validate(self.tools.control_plane_port)?;
         Ok(())
     }
 
@@ -2283,6 +2486,51 @@ mod tests {
             unknown.is_empty(),
             "config/default.toml sets keys that src/cfg.rs does not read: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn vsock_forward_targets_must_be_absolute() {
+        let mut config = AppConfig::default();
+        config.vsock.forward.cache = Some(PathBuf::from("relative/cache.sock"));
+        assert!(config.validate().is_err());
+        config.vsock.forward.cache = Some(PathBuf::from("/run/preloop/host/cache.sock"));
+        config.validate().unwrap();
+
+        // The check does not depend on the transport being enabled, so a typo
+        // is caught before the feature is turned on.
+        config.vsock.forward.git = Some(PathBuf::from(""));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn vsock_required_needs_enabled_and_a_consumer() {
+        let mut config = AppConfig::default();
+        config.vsock.required = true;
+        let error = config.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("vsock.required requires vsock.enabled"),
+            "{error}"
+        );
+
+        // Required mode never flips enabled on by itself.
+        config.vsock.enabled = true;
+        let error = config.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("vsock.required needs a consumer"),
+            "{error}"
+        );
+
+        config.vsock.proxy_envd = true;
+        config.validate().unwrap();
+
+        // A forward target is an alternative consumer.
+        config.vsock.proxy_envd = false;
+        config.vsock.forward.services = Some(PathBuf::from("/run/preloop/host/services.sock"));
+        config.validate().unwrap();
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod reseal;
 mod runtime_versions;
 mod tools_image;
 mod ublk;
+pub mod vsock;
 
 use std::{collections::HashMap, path::PathBuf};
 

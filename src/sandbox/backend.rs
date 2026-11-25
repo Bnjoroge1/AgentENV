@@ -24,7 +24,7 @@ use crate::repository::RepositoryResult;
 use crate::sandbox::CustomExtensionParams;
 use crate::snapshot::{
     RunnableSnapshot, SandboxSnapshotManifest, SnapshotManager, SnapshotPublishMetadata,
-    SnapshotRecord, StartupRecording,
+    SnapshotRecord, SnapshotRuntimeVersions, StartupRecording,
 };
 use crate::types::{RuntimeArtifactSet, SandboxId};
 
@@ -467,6 +467,22 @@ pub trait SandboxBackend: Send + 'static {
     /// as safely runnable.
     async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot>;
 
+    /// Probe the running guest for facts that must be recorded at capture but
+    /// cannot be recovered on resume: the running kernel version, the VMM and
+    /// envd versions, the tools drive version, and whether the tools drive
+    /// ships `/agentenv/aenv-vsock-relay`.
+    ///
+    /// The caller invokes this on the running sandbox immediately before
+    /// [`snapshot`][Self::snapshot] and replaces the configured capture
+    /// metadata with the result. Returning `None` (a probe failure, or a
+    /// backend that cannot probe) keeps the configured metadata; required-mode
+    /// snapshot admission then fails closed rather than trusting a guess.
+    ///
+    /// Default: no probe.
+    async fn probe_capture_runtime_versions(&mut self) -> Option<SnapshotRuntimeVersions> {
+        None
+    }
+
     /// Flush and seal writable persistent-volume upper layers while keeping
     /// the sandbox running.
     ///
@@ -524,6 +540,12 @@ pub trait SandboxBackend: Send + 'static {
 
     /// Obtain the IP address that the sandbox can use to interact with the host.
     fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr>;
+
+    /// vsock broker handle for this sandbox. `None` unless the sandbox booted
+    /// with a vsock device and the host runs the broker for it.
+    fn vsock_endpoint(&self) -> Option<crate::sandbox::vsock::VsockEndpoint> {
+        None
+    }
 
     /// Return runtime facts that are only known after the backend has started.
     fn runtime_info(&self) -> SandboxRuntimeInfo;

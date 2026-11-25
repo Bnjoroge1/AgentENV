@@ -2741,27 +2741,75 @@ where
     ) -> Result<SnapshotCaptureResult> {
         info!("capturing sandbox snapshot");
         let handle = self.begin_snapshot_operation(sandbox_id).await?;
-        let result = {
+        let (result, probed_runtime_versions) = {
             let mut sandbox = handle.lock().await;
-            sandbox.snapshot().await
+            // Probe while the guest is still running. `snapshot` pauses the
+            // VM, and a resume never probes, so this is the only point where
+            // the recorded kernel and tools-drive state can be observed.
+            let probed_runtime_versions = sandbox.probe_capture_runtime_versions().await;
+            let result = sandbox.snapshot().await;
+            (result, probed_runtime_versions)
         };
         let captured_snapshot = match result {
             Ok(captured_snapshot) => captured_snapshot,
             Err(error) => {
+                // A failed capture can leave the endpoint unchanged or shut
+                // down; publish whatever target the sandbox now has so the
+                // cached route never points at a dead broker.
+                let proxy_target = {
+                    let sandbox = handle.lock().await;
+                    Self::proxy_target_from_sandbox(sandbox.as_ref())
+                };
+                if let Ok(proxy_target) = proxy_target {
+                    if !self
+                        .upsert_proxy_route_if_current_handle(sandbox_id, &handle, proxy_target)
+                        .await
+                    {
+                        debug!("skipping failed-capture route publication because sandbox handle is stale");
+                    }
+                }
                 return self
                     .fail_snapshot_operation(sandbox_id, &handle, error, SandboxOperation::Snapshot)
                     .await;
             }
         };
 
+        // Capture replaces the sandbox's vsock endpoint. Republish the runtime
+        // route so proxy traffic does not keep dialing the shut-down endpoint.
+        let proxy_target = {
+            let sandbox = handle.lock().await;
+            Self::proxy_target_from_sandbox(sandbox.as_ref())
+        };
+        match proxy_target {
+            Ok(proxy_target) => {
+                if !self
+                    .upsert_proxy_route_if_current_handle(sandbox_id, &handle, proxy_target)
+                    .await
+                {
+                    debug!("skipping post-capture proxy route publication because sandbox handle is stale");
+                }
+            }
+            Err(error) => {
+                warn!(error = %format_args!("{error:#}"), "sandbox has no proxy target after capture");
+            }
+        }
+
         self.finish_snapshot_operation(sandbox_id).await?;
-        let metadata = match self.store.get(&sandbox_id).await? {
+        let mut metadata = match self.store.get(&sandbox_id).await? {
             Some(metadata) => metadata,
             None => {
                 warn!("sandbox disappeared after snapshotting");
                 return Err(OrchestratorError::SandboxNotFound(sandbox_id));
             }
         };
+        if let Some(runtime_versions) = probed_runtime_versions {
+            debug!(
+                kernel_version = %runtime_versions.kernel_version,
+                vsock_relay = runtime_versions.vsock_relay,
+                "recording capture-time runtime versions"
+            );
+            metadata.runtime_versions = runtime_versions;
+        }
         record_lifecycle_attrs(&metadata);
 
         info!("snapshot captured");
@@ -3704,9 +3752,16 @@ where
     }
 
     fn proxy_target_from_sandbox(sandbox: &dyn SandboxBackend) -> Result<ProxyTarget> {
+        // Only envd proxy traffic rides vsock, and only when the operator opted
+        // in: everything else keeps the interaction-network route.
+        let vsock = crate::cfg::ConfigManager::global_config()
+            .vsock
+            .proxy_envd
+            .then(|| sandbox.vsock_endpoint())
+            .flatten();
         sandbox
             .host_interaction_ip()
-            .map(ProxyTarget::new)
+            .map(|ip| ProxyTarget::new(ip).with_vsock(vsock))
             .ok_or_else(|| {
                 warn!("sandbox started without an interaction IP");
                 OrchestratorError::InternalError(
@@ -4577,12 +4632,14 @@ async fn configured_runtime_versions() -> SnapshotRuntimeVersions {
     .await
     .unwrap_or_default();
     SnapshotRuntimeVersions::new(
-        kernel.release.unwrap_or_else(|| "unknown".to_string()),
+        kernel
+            .release
+            .unwrap_or_else(|| config.resolved_kernel_version().to_string()),
         config
             .firecracker
             .version
             .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
+            .unwrap_or_else(|| config.bundled_firecracker_version().to_string()),
         config.envd.version.clone(),
         config.resolved_tools_version().to_string(),
     )

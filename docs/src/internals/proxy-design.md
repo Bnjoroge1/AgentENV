@@ -88,6 +88,13 @@ Lookup behavior (`proxy_lookup_for`):
 
 This keeps hot-path reads lock-light and avoids reading sandbox instance internals in API request paths.
 
+When `[vsock].proxy_envd = true`, a route may also carry the sandbox-scoped
+vsock endpoint. Only requests whose target port equals the persisted envd
+control-plane port use it; all other ports and all routes without an endpoint
+use TCP exactly as before. See [Virtio-vsock transport](./vsock.md) for
+handshake failures, connection caps, transport reset, and the Firecracker
+1.15.1 half-close limitation.
+
 ## Paused Sandbox Auto-Resume
 
 `/proxy` can auto-resume paused sandboxes when lifecycle policy enables it.

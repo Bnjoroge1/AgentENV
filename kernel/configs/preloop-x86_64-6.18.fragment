@@ -318,6 +318,12 @@ CONFIG_MODULES=y
 CONFIG_VIRTIO_MMIO=y
 # CONFIG_X86_MPPARSE is not set
 # CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES is not set
+# virtio-vsock carries the guest relay's AF_VSOCK traffic. Required mode fails
+# the boot in-guest when these are missing, so the checked fragment enforces
+# them instead of relying on the generated defconfig.
+CONFIG_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS_COMMON=y
 
 # --- Tier 6: 6.18 legacy iptables/ebtables parity ---------------------------
 # 6.18 gates the classic tables behind *_LEGACY knobs whose defaults are `m`,
