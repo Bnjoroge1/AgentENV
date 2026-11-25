@@ -441,6 +441,19 @@ pub struct VsockConfig {
     /// gain a device. KVM only; not validated on PVM.
     #[config(default = false)]
     pub enabled: bool,
+    /// Require vsock to work rather than treating it as an optional transport.
+    /// Requires `enabled`. Also requires at least one consumer: `proxy_envd` or
+    /// a `[vsock.forward]` target. Required mode never auto-enables the
+    /// transport; it fails closed instead:
+    ///
+    /// - cold boots add `aenv.vsock=required` to the kernel command line, and
+    ///   the guest refuses to start runsv or the user init when AF_VSOCK is
+    ///   unavailable;
+    /// - snapshots are refused unless they record a vsock device, this node's
+    ///   supported kernel version, and a capture-time relay probe; and
+    /// - a resume performs no guest probe, so only recorded metadata gates it.
+    #[config(default = false)]
+    pub required: bool,
     /// Carry reverse-proxy traffic addressed to envd over vsock instead of the
     /// interaction network. Requires `enabled`; other proxied ports stay on TCP.
     #[config(default = false)]
@@ -507,6 +520,19 @@ impl VsockConfig {
     fn validate(&self, control_plane_port: u16) -> Result<()> {
         if self.proxy_envd && !self.enabled {
             bail!("vsock.proxy_envd requires vsock.enabled = true");
+        }
+        if self.required && !self.enabled {
+            bail!("vsock.required requires vsock.enabled = true; required mode never enables the transport implicitly");
+        }
+        if self.required
+            && !self.proxy_envd
+            && self.forward.git.is_none()
+            && self.forward.cache.is_none()
+            && self.forward.services.is_none()
+        {
+            bail!(
+                "vsock.required needs a consumer: enable vsock.proxy_envd or set at least one [vsock.forward] target"
+            );
         }
         for (name, target) in [
             ("git", self.forward.git.as_deref()),
@@ -1169,6 +1195,17 @@ impl AppConfig {
                 .as_deref()
                 .unwrap_or(&self.manifest_firecracker().version)
         }))
+    }
+
+    /// Kernel version this node supports: an explicit `[kernel] version`, or
+    /// the bundled deps manifest entry for the active virtualization mode.
+    /// Used by required-mode snapshot admission, which cannot accept an
+    /// empty or `unknown` answer.
+    pub fn resolved_kernel_version(&self) -> &str {
+        self.kernel
+            .version
+            .as_deref()
+            .unwrap_or(&self.manifest_kernel().version)
     }
 
     pub fn resolved_kernel_image_path(&self) -> PathBuf {
@@ -2095,6 +2132,37 @@ mod tests {
         // is caught before the feature is turned on.
         config.vsock.forward.git = Some(PathBuf::from(""));
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn vsock_required_needs_enabled_and_a_consumer() {
+        let mut config = AppConfig::default();
+        config.vsock.required = true;
+        let error = config.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("vsock.required requires vsock.enabled"),
+            "{error}"
+        );
+
+        // Required mode never flips enabled on by itself.
+        config.vsock.enabled = true;
+        let error = config.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("vsock.required needs a consumer"),
+            "{error}"
+        );
+
+        config.vsock.proxy_envd = true;
+        config.validate().unwrap();
+
+        // A forward target is an alternative consumer.
+        config.vsock.proxy_envd = false;
+        config.vsock.forward.services = Some(PathBuf::from("/run/preloop/host/services.sock"));
+        config.validate().unwrap();
     }
 
     #[test]

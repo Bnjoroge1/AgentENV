@@ -66,9 +66,15 @@ and the host-side broker authenticates every connection. The relay caps
 concurrent connections (`--max-conns`, default 768) to stay below
 Firecracker's 1023-connection device limit, closes excess connections
 immediately, and supports an optional `--idle-timeout`. If the guest kernel
-lacks AF_VSOCK, the relay logs once and parks instead of crash-looping under
-runsv. Drives built before vsock support contain no relay; `pivot-init` skips
-supervision and the guest continues to use TCP.
+lacks AF_VSOCK, the default mode logs once and parks instead of crash-looping
+under runsv; `--require-vsock` instead writes the same line to stderr and
+`/dev/console` and exits 78 (never parks). `--probe-only` starts no listener: it
+exits 0 when AF_VSOCK is supported and 75 when it is not. `pivot-init` runs
+`--probe-only` before starting runsv when `/proc/cmdline` carries
+`aenv.vsock=required`, writes `unsupported` to `/run/aenv/vsock-status` and
+stops the boot on failure, and passes `--require-vsock` to the supervised relay
+on success. Drives built before vsock support contain no relay; `pivot-init`
+skips supervision and the guest continues to use TCP.
 
 The relay propagates half-closes at its own socket boundaries, but Firecracker
 1.15's UDS muxer turns any one-sided shutdown into a full teardown: a guest

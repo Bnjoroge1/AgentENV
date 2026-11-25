@@ -266,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
                     firecracker_version: "mock".into(),
                     envd_version: "mock".into(),
                     tools_drive_version: "mock".into(),
+                    vsock_relay: false,
                 },
                 virtualization_mode: config.virtualization_mode,
                 image_configs: agentenv::types::ImageConfigs::new(),

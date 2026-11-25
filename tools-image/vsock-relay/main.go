@@ -35,6 +35,14 @@ const (
 	defaultHostCID  = 2
 	defaultMaxConns = 768
 	guestPortLimit  = 1 << 30
+
+	// exitVsockUnsupported is sysexits EX_TEMPFAIL: the probe found no
+	// AF_VSOCK support. pivot-init treats any non-zero probe result as
+	// unsupported and fails the boot closed.
+	exitVsockUnsupported = 75
+	// exitVsockRequired is sysexits EX_CONFIG: required mode was requested
+	// and the kernel cannot honour it.
+	exitVsockRequired = 78
 )
 
 type repeatedFlag []string
@@ -70,8 +78,19 @@ func main() {
 	idleTimeout := flags.Duration("idle-timeout", 0, "close connections idle for longer than this (0 disables)")
 	drainGrace := flags.Duration("drain-grace", 250*time.Millisecond,
 		"after either direction ends, how long the opposite direction may finish before both close")
+	probeOnly := flags.Bool("probe-only", false,
+		"probe AF_VSOCK and exit 0 when supported, 75 when not")
+	requireVsock := flags.Bool("require-vsock", false,
+		"write the failure to /dev/console and exit 78 instead of parking when AF_VSOCK is unavailable")
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
+	}
+	if *probeOnly {
+		if err := probeVsock(); err != nil {
+			log.Printf("AF_VSOCK is unavailable on this kernel (%v)", err)
+			os.Exit(exitVsockUnsupported)
+		}
+		return
 	}
 	if *maxConns <= 0 || *maxConns > 1023 {
 		log.Fatalf("--max-conns must be in 1..1023, got %d", *maxConns)
@@ -99,10 +118,7 @@ func main() {
 
 	if err := probeVsock(); err != nil {
 		if isUnsupported(err) {
-			// A guest kernel without AF_VSOCK must not leave runsv in a
-			// restart loop: log once and stay parked until termination.
-			log.Printf("AF_VSOCK is unavailable on this kernel (%v); parking", err)
-			waitForSignal()
+			unavailable(err, *requireVsock)
 			return
 		}
 		log.Fatalf("probing AF_VSOCK: %v", err)
@@ -113,8 +129,7 @@ func main() {
 	if err != nil {
 		closeAll(listeners)
 		if isUnsupported(err) {
-			log.Printf("AF_VSOCK is unavailable on this kernel (%v); parking", err)
-			waitForSignal()
+			unavailable(err, *requireVsock)
 			return
 		}
 		log.Fatalf("startup: %v", err)
@@ -184,6 +199,26 @@ func waitForSignal() {
 	<-signals
 }
 
+// unavailable handles a kernel without AF_VSOCK. Optional mode logs once and
+// parks so runsv does not restart-loop. Required mode fails closed: the same
+// line goes to stderr and /dev/console (pivot-init captures stderr to a log
+// file, so the console is what makes the failure visible), and the process
+// exits 78.
+func unavailable(err error, requireVsock bool) {
+	message := fmt.Sprintf("AF_VSOCK is unavailable on this kernel (%v)", err)
+	if !requireVsock {
+		log.Printf("%s; parking", message)
+		waitForSignal()
+		return
+	}
+	log.Printf("%s; failing closed", message)
+	if console, openErr := os.OpenFile("/dev/console", os.O_WRONLY, 0); openErr == nil {
+		_, _ = fmt.Fprintf(console, "aenv-vsock-relay: %s; failing closed\n", message)
+		_ = console.Close()
+	}
+	os.Exit(exitVsockRequired)
+}
+
 func parseServes(values []string) ([]serveSpec, error) {
 	specs := make([]serveSpec, 0, len(values))
 	for _, value := range values {
@@ -205,6 +240,7 @@ func parseServes(values []string) ([]serveSpec, error) {
 
 func parsePublishes(values []string) ([]publishSpec, error) {
 	specs := make([]publishSpec, 0, len(values))
+	seen := make(map[string]uint32, len(values))
 	for _, value := range values {
 		path, portText, ok := strings.Cut(value, "=")
 		if !ok || path == "" {
@@ -213,10 +249,22 @@ func parsePublishes(values []string) ([]publishSpec, error) {
 		if !filepath.IsAbs(path) {
 			return nil, fmt.Errorf("--publish %q: Unix socket path must be absolute", value)
 		}
+		// Two listeners on one path would make the second bind unlink the
+		// first listener's socket, leaving a socket that accepts on one
+		// listener while another goroutine owns the path. Reject any pair that
+		// names the same path after cleaning.
+		path = filepath.Clean(path)
+		if previousPort, duplicate := seen[path]; duplicate {
+			return nil, fmt.Errorf(
+				"--publish %q: duplicate Unix socket path %q (already published to vsock port %d)",
+				value, path, previousPort,
+			)
+		}
 		port, err := parsePort(portText)
 		if err != nil {
 			return nil, fmt.Errorf("--publish %q: %w", value, err)
 		}
+		seen[path] = port
 		specs = append(specs, publishSpec{path: path, port: port})
 	}
 	return specs, nil

@@ -110,6 +110,67 @@ running VM resets in-flight transport connections (Firecracker's virtio
 `TRANSPORT_RESET`), while guest listeners survive. The relay consequently
 dials a fresh connection for every request/session.
 
+## Required mode
+
+`vsock.required = true` turns the transport from optional into a boot-time
+contract. It requires `vsock.enabled = true` and at least one consumer
+(`vsock.proxy_envd` or a `[vsock.forward]` target), and it never enables the
+transport implicitly. Required mode adds three gates and no runtime fallback.
+
+### Bake gate
+
+The guest kernel must be built with `CONFIG_VSOCKETS`,
+`CONFIG_VIRTIO_VSOCKETS` and `CONFIG_VIRTIO_VSOCKETS_COMMON`. Both checked
+fragments (`kernel/configs/preloop-base-x86_64.fragment` and
+`kernel/configs/preloop-x86_64-6.18.fragment`) request them, and the
+guest-kernel parity check in CI covers AF_VSOCK (`probe_vsock`) on main. A
+release kernel without the transport therefore fails CI instead of reaching a
+required-mode launch.
+
+### Snapshot gate
+
+Create-from-template and resume both restore through
+`FirecrackerSnapshotConfig::from_runnable_snapshot`
+(`src/sandbox/firecracker/config.rs`), which calls
+`src/sandbox/vsock/policy.rs`. Required mode refuses a snapshot unless all of
+the following hold:
+
+- the manifest records a vsock device — Firecracker's device set is fixed at
+  boot, so a device-less snapshot can never gain one;
+- the recorded kernel version equals the node's supported kernel version from
+  the deps manifest (`[kernel] version`, or the bundled entry for the active
+  virtualization mode); empty and `unknown` are refused; and
+- the recorded `runtime_versions.vsock_relay` is `true`. Capture sets it from a
+  `test -x /agentenv/aenv-vsock-relay` probe inside the guest; a probe failure
+  records `false`.
+
+Each rejection names the condition, the snapshot's recorded value and the
+value required mode supports. A snapshot recorded before this probe existed has
+`vsock_relay = false` and is refused.
+
+### Cold-boot fail-closed
+
+When the transport is required, the host appends `aenv.vsock=required` to the
+Firecracker kernel command line as an internal argument, not through the user
+`extra_boot_args` allowlist. `pivot-init` reads that token from `/proc/cmdline`
+before starting any supervisor and runs `aenv-vsock-relay --probe-only` (exit 0
+when AF_VSOCK is supported, 75 when not). On failure it writes
+`/run/aenv/vsock-status` with `unsupported`, prints one line to
+`/dev/console`, and starts neither runsv nor the user init, so the host
+readiness gate fails instead of running a TCP-only sandbox. On success the
+relay is supervised with `--require-vsock`, which writes the same diagnostic to
+stderr and `/dev/console` and exits 78 — never parks — if AF_VSOCK is
+unavailable.
+
+### Resume performs no probe
+
+A resume restores the captured memory and kernel command line; it never boots a
+guest and never runs the pivot-init gate. Required-mode resumes are decided
+entirely by the snapshot metadata gate above. That is why relay availability is
+recorded at capture: **there is no per-resume AF_VSOCK probe**. Adding one
+would only duplicate the bake gate and could not repair a snapshot that was
+captured without a device or with an unverified kernel.
+
 ## Connection accounting and hostile guests
 
 Firecracker permits at most 1023 concurrent connections on one device, shared

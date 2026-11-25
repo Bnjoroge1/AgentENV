@@ -10,6 +10,7 @@
 
 mod endpoint;
 mod forward;
+pub(crate) mod policy;
 mod registry;
 pub(crate) mod uds;
 

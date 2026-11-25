@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseServes(t *testing.T) {
 	specs, err := parseServes([]string{
@@ -57,6 +60,42 @@ func TestParsePublishes(t *testing.T) {
 		if _, err := parsePublishes([]string{invalid}); err == nil {
 			t.Errorf("parsePublishes(%q) accepted an invalid mapping", invalid)
 		}
+	}
+}
+
+func TestParsePublishesRejectsDuplicatePaths(t *testing.T) {
+	for _, mappings := range [][]string{
+		{
+			"/run/aenv/host/git.sock=5000",
+			"/run/aenv/host/git.sock=5001",
+		},
+		{
+			"/run/aenv/host/git.sock=5000",
+			"/run/aenv/host/./git.sock=5001",
+		},
+		{
+			"/run/aenv/host/git.sock=5000",
+			"/run/aenv//host/git.sock=5001",
+		},
+	} {
+		specs, err := parsePublishes(mappings)
+		if err == nil {
+			t.Fatalf("parsePublishes(%q) accepted duplicate paths: %+v", mappings, specs)
+		}
+		if !strings.Contains(err.Error(), "duplicate Unix socket path") {
+			t.Fatalf("parsePublishes(%q) error does not name the duplicate: %v", mappings, err)
+		}
+	}
+
+	specs, err := parsePublishes([]string{
+		"/run/aenv/host/git.sock=5000",
+		"/run/aenv/host/cache.sock=5001",
+	})
+	if err != nil {
+		t.Fatalf("parsePublishes with distinct paths: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("got %d specs", len(specs))
 	}
 }
 
