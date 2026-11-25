@@ -32,9 +32,10 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use super::registry::{GuestConnection, ServicePort, VsockService, VsockServices};
+use super::registry::{GuestConnection, VsockService, VsockServices};
 use crate::cfg::VsockConfig;
 use crate::types::SandboxId;
+use crate::vsock_spec::ServicePort;
 
 /// Identity line every forwarded connection starts with.
 ///

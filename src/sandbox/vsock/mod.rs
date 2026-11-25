@@ -23,36 +23,11 @@ pub(crate) mod fixture;
 #[cfg(test)]
 pub(crate) static FD_HEAVY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-use serde::{Deserialize, Serialize};
-
-pub use endpoint::{
-    FdBudget, HostService, VsockEndpoint, VsockLimits, VsockStats, VsockStream, UDS_FILE_NAME,
-};
+pub use endpoint::{FdBudget, HostService, VsockEndpoint, VsockLimits, VsockStats, VsockStream};
 pub use forward::{register_forward_services, ForwardService};
-pub use registry::{
-    envd_port_is_usable, GuestConnection, ServicePort, VsockService, VsockServices, GUEST_CID,
-    SHELL_PORT,
+pub use registry::{GuestConnection, VsockService, VsockServices};
+// Defined in the leaf `vsock_spec` module so `cfg` and snapshot manifests can
+// name them without depending on the sandbox runtime; this is their public path.
+pub use crate::vsock_spec::{
+    envd_port_is_usable, ServicePort, VsockDevice, GUEST_CID, SHELL_PORT, UDS_FILE_NAME,
 };
-
-/// The vsock device a sandbox was booted with.
-///
-/// Persisted in Firecracker common/snapshot configs and snapshot manifests.
-/// Firecracker devices are fixed before boot, so a snapshot either has this
-/// device or can never gain it; records written before vsock existed
-/// deserialize to `None` and keep working over TCP.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VsockDevice {
-    pub guest_cid: u32,
-    /// Relative to the Firecracker working directory.
-    pub uds_path: String,
-}
-
-impl VsockDevice {
-    pub fn standard() -> Self {
-        Self {
-            guest_cid: GUEST_CID,
-            uds_path: UDS_FILE_NAME.to_string(),
-        }
-    }
-}

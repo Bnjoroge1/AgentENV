@@ -28,6 +28,7 @@ pub mod template;
 pub mod types;
 pub mod virtualization;
 pub mod volume;
+mod vsock_spec;
 
 /// The library test binary runs hundreds of socket-heavy tests in parallel.
 /// Raise only that test process's soft descriptor limit to its hard limit;
