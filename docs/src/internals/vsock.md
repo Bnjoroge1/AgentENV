@@ -39,12 +39,47 @@ retries transient `EAGAIN` errors caused by a full Firecracker AF_UNIX backlog.
 Host listeners accept promptly and shed excess connections by closing them;
 they never wait for a permit or handler before returning to `accept`.
 
-The repository currently registers no production handler for the guest-to-host
-git, cache, or host-services ports; those ports are extension points for the
-node integration. The reverse-proxy envd consumer is the production host-side
-vsock user. End-to-end flood tests install shim handlers explicitly and must
-not be read as proof that those three application services are wired in
-production.
+The repository registers no guest-to-host handler by default. The reverse-proxy
+envd consumer is the production host-to-guest vsock user. End-to-end flood
+tests install shim handlers explicitly and must not be read as proof that the
+git, cache, and host-services application services are wired in production.
+
+## Host-service forwarding
+
+`[vsock.forward]` wires the three guest-to-host service ports to host Unix
+sockets owned by host services: `git` (5000), `cache` (5001), and `services`
+(5003). Every entry is optional and must be an absolute path:
+
+```toml
+[vsock.forward]
+git = "/run/preloop/host/git.sock"
+cache = "/run/preloop/host/cache.sock"
+services = "/run/preloop/host/services.sock"
+```
+
+`agentenv server` registers one `ForwardService`
+(`src/sandbox/vsock/forward.rs`) per configured entry during startup, before
+the API can launch any sandbox, so every launch (including one that reuses a
+warm-pool Firecracker process) binds exactly the configured ports. The broker
+therefore exposes exactly the ports the operator named and nothing else; unset
+ports stay unbound and a guest dial to them is reset.
+
+For each admitted guest connection the forwarder:
+
+1. refuses a target that is a symlink or not a Unix socket, at connect time;
+2. dials it within `connect_timeout_ms`;
+3. writes `PRELOOP-HOST-SERVICE/1 <sandbox_id>\n` (at most 256 bytes); and
+4. copies bytes full-duplex until either side closes.
+
+The preamble is the host service's only identity input: the sandbox id comes
+from the broker's own connection record, never from a guest-supplied value, so
+one sandbox cannot address another sandbox's binding. A refused target, a
+failed dial, or a failed preamble write closes the guest connection and is
+counted in `agentenv_vsock_forward_total{service,outcome}`. The handler never
+panics and never blocks the accept loop, so one failing host service cannot
+stall the VMM thread or other sandboxes. Because the device does not preserve
+half-close, the first observed close ends the forwarded session; HTTP/1.1
+keepalive and Connect/gRPC streams are the supported protocols.
 
 ## Lifecycle and persistence
 
@@ -200,6 +235,8 @@ boundary is enforced by:
 - a private 0700 sandbox work directory and 0600 service socket files;
 - relative per-sandbox UDS paths rather than a shared CID or global socket;
 - fixed service ports and no arbitrary host-path/port API;
+- `[vsock.forward]` targets are host configuration only, validated as absolute
+  paths and re-checked as a socket that is not a symlink on every connect;
 - host-side per-service, per-sandbox, and node-wide admission caps;
 - handshake, idle, and hard-lifetime deadlines;
 - prompt accept loops that shed instead of blocking Firecracker's VMM thread;
@@ -216,10 +253,13 @@ has already violated the work-directory permission boundary.
 The broker emits `agentenv_vsock_connections_total` labelled by direction,
 service, and outcome; `agentenv_vsock_active_connections`,
 `agentenv_vsock_endpoints`, `agentenv_vsock_accept_errors_total`,
-`agentenv_vsock_connect_duration_seconds`, and
-`agentenv_vsock_proxy_requests_total`. Endpoint bind/shutdown and shedding are
-traced with the sandbox ID and endpoint generation. These metrics make the
-vsock path distinguishable from TCP during proxy and flood tests.
+`agentenv_vsock_connect_duration_seconds`,
+`agentenv_vsock_proxy_requests_total`, and
+`agentenv_vsock_forward_total` (service, outcome: `accepted`, `connect_error`,
+`target_refused`, `invalid_preamble`) for `[vsock.forward]` traffic. Endpoint
+bind/shutdown and shedding are traced with the sandbox ID and endpoint
+generation. These metrics make the vsock path distinguishable from TCP during
+proxy and flood tests.
 
 ## Performance reference
 

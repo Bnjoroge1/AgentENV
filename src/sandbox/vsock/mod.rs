@@ -9,6 +9,7 @@
 //! See `docs/src/internals/vsock.md` for the design, limits and threat model.
 
 mod endpoint;
+mod forward;
 mod registry;
 pub(crate) mod uds;
 
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 pub use endpoint::{
     FdBudget, HostService, VsockEndpoint, VsockLimits, VsockStats, VsockStream, UDS_FILE_NAME,
 };
+pub use forward::{register_forward_services, ForwardService};
 pub use registry::{
     envd_port_is_usable, GuestConnection, ServicePort, VsockService, VsockServices, GUEST_CID,
     SHELL_PORT,

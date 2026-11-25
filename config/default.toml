@@ -253,7 +253,8 @@ shell_idle_timeout_secs = 0
 # Optional hostile-guest hard lifetime backstop. Zero leaves long-lived
 # envd/Connect/SSH streams governed by application keepalive/deadlines.
 max_connection_lifetime_secs = 0
-# Maximum time to reach a guest service (connect + Firecracker "OK"), in ms.
+# Maximum time to reach a guest service (connect + Firecracker "OK") and to
+# dial a [vsock.forward] host socket and write its identity preamble, in ms.
 connect_timeout_ms = 5000
 # Process-wide descriptor budget for guest-initiated connections: this percent
 # of the soft RLIMIT_NOFILE, minus the reserve, at two descriptors per
@@ -261,6 +262,15 @@ connect_timeout_ms = 5000
 # the expected sandbox count (see docs/src/internals/vsock.md).
 process_fd_budget_percent = 40
 process_fd_reserve = 128
+# Optional guest-to-host host-service forwarding. Each entry dials a host Unix
+# socket for the guest relay port (5000 git, 5001 cache, 5003 host services) and
+# writes `PRELOOP-HOST-SERVICE/1 <sandbox id>` before copying bytes. Values must
+# be absolute paths; a target that is a symlink or not a socket is refused at
+# connect time. Entries are unused while `enabled = false`.
+[vsock.forward]
+# git = "/run/preloop/host/git.sock"
+# cache = "/run/preloop/host/cache.sock"
+# services = "/run/preloop/host/services.sock"
 
 [volume]
 # Maximum persistent volume size in MiB (256 GiB by default).
