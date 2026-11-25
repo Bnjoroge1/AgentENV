@@ -27,7 +27,7 @@ BASE_REMOTE='$HOME/vsock-impl/e2e'
 # Disk gates travel to the host explicitly: ssh does not forward the caller's
 # environment, and the node may legitimately run this harness with less free
 # space than the historical default.
-REMOTE_ENV="VSOCK_E2E_MIN_FREE_GB_START=${VSOCK_E2E_MIN_FREE_GB_START:-38} VSOCK_E2E_ABORT_FREE_GB=${VSOCK_E2E_ABORT_FREE_GB:-35}"
+REMOTE_ENV="VSOCK_E2E_MIN_FREE_GB_START=${VSOCK_E2E_MIN_FREE_GB_START:-38} VSOCK_E2E_ABORT_FREE_GB=${VSOCK_E2E_ABORT_FREE_GB:-35} VSOCK_E2E_TOOLS_VERSION=${VSOCK_E2E_TOOLS_VERSION:-} VSOCK_E2E_TOOLS_SHA256=${VSOCK_E2E_TOOLS_SHA256:-} VSOCK_E2E_TOOLS_DRIVE=${VSOCK_E2E_TOOLS_DRIVE:-}"
 LOCAL=0 COMMIT_REF="" RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)" RESULTS_DIR="$HERE/results"
 REMOTE_ARGS=()
 
