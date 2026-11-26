@@ -2,7 +2,7 @@ SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := build
 
-TOOLS_VERSION ?= 0.1.1
+TOOLS_VERSION ?= 0.1.1-preloop.1
 ENVD_REF ?= 2026.17
 ENVD_UPSTREAM_REPO ?= https://github.com/e2b-dev/infra.git
 HOST_MACHINE := $(shell uname -m)
@@ -49,7 +49,7 @@ check-publish-image:
 		*/*) ;; \
 		*) \
 			echo "IMAGE must include a registry/repository for publish, got '$(IMAGE)'." >&2; \
-			echo "Example: make publish IMAGE=ghcr.io/kvcache-ai/agentenv-tools:$(TOOLS_VERSION)" >&2; \
+			echo "Example: make publish IMAGE=ghcr.io/preloopdev/agentenv-tools:$(TOOLS_VERSION)" >&2; \
 			exit 1; \
 		;; \
 	esac

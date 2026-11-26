@@ -16,7 +16,8 @@ Setup provides one uncompressed `vmlinux.bin` per kernel version. The packaged d
 ```toml
 [kernel.kvm]
 version = "6.18.0-preloop3"
-url = "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/{version}-{arch}"
+url = "https://github.com/preloopdev/firecracker/releases/download/aenv-deps/{version}-{arch}"
+sha256 = { x86_64 = "0aa2ab126ff10798804f49fa7a1b8437351bcb14a03fe15bae9dc718686547f7" }
 ```
 
 Setup resolves the file in this order:
@@ -25,9 +26,9 @@ Setup resolves the file in this order:
 2. `<deps_path>/kernel/<version>/vmlinux.bin`, where `<version>` is `[kernel] version` when set and the manifest version otherwise.
 3. Setup downloads from the `url` template only when that path is missing or empty. A non-empty file already in place is used as is.
 
-The supported install is `<deps_path>/kernel/6.18.0-preloop3/vmlinux.bin`, built locally; no published artifact exists for it, so the manifest has no downloadable sha256 and setup fails clearly rather than fetching a different kernel. `deps_path` defaults to `$AENV_HOME/deps`, and `AENV_DEPS_PATH` overrides it. See the [`[kernel]` reference](../configuration/reference.md#kernel) and the [environment variables](../configuration/env-vars.md). Each sandbox passes this path to Firecracker as its boot source, and sandbox creation fails if the file is missing (`src/cfg.rs` `resolved_kernel_image_path`, `src/setup/deps.rs` `ensure_kernel`, `src/sandbox/firecracker/config.rs`).
+The supported install is `<deps_path>/kernel/6.18.0-preloop3/vmlinux.bin`. The manifest pins the sha256 of the build the vsock end-to-end suite ran on, and setup downloads that file from the `aenv-deps` release of `preloopdev/firecracker` (asset `6.18.0-preloop3-x86_64`), refusing any other bytes. A kernel build embeds its build time, so a rebuild hashes differently: upload the file the pin names and change the pin together with the file. A host that already holds a non-empty file at the install path uses it without checking the hash, and the golden build's hash in `.github/kernel-baselines.json` is a reference, not an enforced pin. `deps_path` defaults to `$AENV_HOME/deps`, and `AENV_DEPS_PATH` overrides it. See the [`[kernel]` reference](../configuration/reference.md#kernel) and the [environment variables](../configuration/env-vars.md). Each sandbox passes this path to Firecracker as its boot source, and sandbox creation fails if the file is missing (`src/cfg.rs` `resolved_kernel_image_path`, `src/setup/deps.rs` `ensure_kernel`, `src/sandbox/firecracker/config.rs`).
 
-The runtime is paired with the kernel. The supported Firecracker build is the locally built `1.16.1-preloop1` (executable sha256 `b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766`), selected with `[firecracker] binary_path` and a matching `[firecracker.runtimes."1.16.1-preloop1"]` entry (see D5). `preloopdev/firecracker` publishes no release artifact for that build, so the manifest carries its executable sha256 but no downloadable archive; `binary_path` is the supported configuration.
+The runtime is paired with the kernel. Fresh installs download the published `v1.17.0-preloop.1` runtime pinned in `[firecracker.kvm]`, the build the vsock end-to-end suite ran on. Hosts whose goldens were captured on the locally built `1.16.1-preloop1` (executable sha256 `b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766`) keep it with `[firecracker] binary_path`, `runtime_id`, and a matching `[firecracker.runtimes."1.16.1-preloop1"]` entry (see D5). `preloopdev/firecracker` publishes no release artifact for that build, so the manifest does not carry it.
 
 ### Why the rootfs's own kernel is never booted
 
