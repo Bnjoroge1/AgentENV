@@ -103,6 +103,7 @@ check_probe ebpf_maps maps
 check_probe ebpf_prog_types prog-types
 check_probe ebpf_raw_tp_attach raw-tp
 check_probe ebpf_sched_fork_tracepoint tracepoint
+check_probe ebpf_block_rq_issue_tracepoint block-tp
 check pfkey_registered 'test -e /proc/net/pfkey'
 check tcp_cong_dctcp_listed 'grep -qw dctcp /proc/sys/net/ipv4/tcp_available_congestion_control'
 check sctp_proc_dir 'test -d /proc/net/sctp'

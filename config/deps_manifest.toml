@@ -18,11 +18,16 @@ sha256 = { x86_64 = "20428821e71280f1f0473a3831b5d460ad371d55df1cc472471e27137c2
 executable_sha256 = { x86_64 = "d131032525de9409c8e5d52ac526e968fd91fe88ead039ef2049174acdce0b58" }
 
 # The supported guest kernel is the preloop 6.18 build. It is installed locally
-# at <deps>/kernel/6.18.0-preloop3/vmlinux.bin (or set [kernel] image_path);
-# no published artifact exists for it, so there is no downloadable sha256.
+# at <deps>/kernel/6.18.0-preloop4/vmlinux.bin (or set [kernel] image_path);
+# no artifact is published, so a host must install the image. The sha256 below
+# records the image this manifest was verified against.
 [kernel.kvm]
-version = "6.18.0-preloop3"
+version = "6.18.0-preloop4"
 url = "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/{version}-{arch}"
+# SHA-256 of the locally built vmlinux.bin. No artifact is published, so a host
+# that has not installed the file fails the download; the hash records the
+# image this manifest was verified against.
+sha256 = { x86_64 = "403ff4646408fb61f8b042011c4c88bea21f9d527b51765f0c7977fffa16348d" }
 
 [kernel.pvm]
 version = "6.12.33-pvm"

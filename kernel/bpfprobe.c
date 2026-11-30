@@ -16,6 +16,9 @@
  *   bpfprobe tracepoint           tracefs sched/sched_process_fork id +
  *                                 perf_event_open(PERF_TYPE_TRACEPOINT) +
  *                                 PERF_EVENT_IOC_SET_BPF + PERF_EVENT_IOC_ENABLE
+ *   bpfprobe block-tp             the same attach path for
+ *                                 block/block_rq_issue (needs
+ *                                 CONFIG_BLK_DEV_IO_TRACE)
  *   bpfprobe all                  every mode above
  */
 #define _GNU_SOURCE
@@ -202,18 +205,18 @@ static int find_tracepoint_id(const char *sys, const char *event, char *path,
 	return -1;
 }
 
-static void tracepoint_mode(void)
+static void tracepoint_attach_mode(const char *sys, const char *event)
 {
-	const char *sys = "sched";
-	const char *event = "sched_process_fork";
 	struct perf_event_attr pea;
 	char path[256];
+	char label[128];
 	int id, prog, pfd, err;
 
 	errno = 0;
 	id = find_tracepoint_id(sys, event, path, sizeof(path));
 	err = id > 0 ? 0 : (errno ? errno : ENOENT);
-	report("tracepoint_id_sched_process_fork", id > 0, err);
+	snprintf(label, sizeof(label), "tracepoint_id_%s", event);
+	report(label, id > 0, err);
 	if (id <= 0) {
 		printf("INFO no id file for %s/%s under tracefs or debugfs tracing\n",
 		       sys, event);
@@ -221,7 +224,8 @@ static void tracepoint_mode(void)
 	}
 	printf("INFO tracepoint_id_path=%s id=%d\n", path, id);
 
-	prog = load_prog("prog_tracepoint", BPF_PROG_TYPE_TRACEPOINT);
+	snprintf(label, sizeof(label), "prog_tracepoint_%s", event);
+	prog = load_prog(label, BPF_PROG_TYPE_TRACEPOINT);
 	if (prog < 0)
 		return;
 
@@ -235,26 +239,42 @@ static void tracepoint_mode(void)
 
 	pfd = (int)syscall(__NR_perf_event_open, &pea, 0, -1, -1, 0);
 	err = pfd < 0 ? errno : 0;
-	report("perf_open_sched_process_fork", pfd >= 0, err);
+	snprintf(label, sizeof(label), "perf_open_%s", event);
+	report(label, pfd >= 0, err);
 	if (pfd < 0) {
 		close(prog);
 		return;
 	}
 
 	errno = 0;
+	snprintf(label, sizeof(label), "perf_set_bpf_%s", event);
 	if (ioctl(pfd, PERF_EVENT_IOC_SET_BPF, prog) < 0)
-		report("perf_set_bpf_sched_process_fork", 0, errno);
+		report(label, 0, errno);
 	else
-		report("perf_set_bpf_sched_process_fork", 1, 0);
+		report(label, 1, 0);
 
 	errno = 0;
+	snprintf(label, sizeof(label), "perf_enable_%s", event);
 	if (ioctl(pfd, PERF_EVENT_IOC_ENABLE, 0) < 0)
-		report("perf_enable_sched_process_fork", 0, errno);
+		report(label, 0, errno);
 	else
-		report("perf_enable_sched_process_fork", 1, 0);
+		report(label, 1, 0);
 
 	close(pfd);
 	close(prog);
+}
+
+static void tracepoint_mode(void)
+{
+	tracepoint_attach_mode("sched", "sched_process_fork");
+}
+
+/* The guest observer's BLOCK_IO class attaches to block_rq_issue; the
+ * tracepoint only exists when CONFIG_BLK_DEV_IO_TRACE is set. This proves the
+ * option produced a usable attach point, not just a config line. */
+static void block_tracepoint_mode(void)
+{
+	tracepoint_attach_mode("block", "block_rq_issue");
 }
 
 int main(int argc, char **argv)
@@ -274,14 +294,17 @@ int main(int argc, char **argv)
 		raw_tp_mode();
 	} else if (!strcmp(mode, "tracepoint")) {
 		tracepoint_mode();
+	} else if (!strcmp(mode, "block-tp")) {
+		block_tracepoint_mode();
 	} else if (!strcmp(mode, "all")) {
 		maps_mode();
 		prog_types_mode();
 		raw_tp_mode();
 		tracepoint_mode();
+		block_tracepoint_mode();
 	} else {
 		fprintf(stderr,
-			"usage: %s maps|prog-types|raw-tp|tracepoint|all\n",
+			"usage: %s maps|prog-types|raw-tp|tracepoint|block-tp|all\n",
 			argv[0]);
 		return 2;
 	}

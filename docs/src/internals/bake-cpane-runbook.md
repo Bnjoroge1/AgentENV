@@ -22,10 +22,10 @@ relying on `~`.
 
 The bake needs:
 
-- pinned guest kernel `/var/lib/aenv/deps/kernel/6.18.0-preloop3/vmlinux.bin`
+- pinned guest kernel `/var/lib/aenv/deps/kernel/6.18.0-preloop4/vmlinux.bin`
   with `modules.builtin`/`modules.builtin.modinfo` beside it. The current
   wrapper uses the built-in-metadata mode (`--modules-metadata-dir`, no
-  `--modules-dir`), and `--expected-kernel 6.18.0-preloop3` must equal both the
+  `--modules-dir`), and `--expected-kernel 6.18.0-preloop4` must equal both the
   kernel image directory name and the guest's `uname -r`;
 - Firecracker `/var/lib/aenv/deps/firecracker/1.16.1-preloop1/firecracker`;
 - regctl and the AgentENV repository config that selects the authenticated
@@ -189,7 +189,7 @@ for hours.
 snapshot forever. Overrides: `BAKE_HOME`, `BAKE_TMPDIR`, `PRELOOP_BUILD`,
 `BAKE_RUNNER_BUNDLE`, `BAKE_KERNEL`.
 
-`BAKE_KERNEL` defaults to `6.18.0-preloop3` and names both the kernel image
+`BAKE_KERNEL` defaults to `6.18.0-preloop4` and names both the kernel image
 directory (`/var/lib/aenv/deps/kernel/$BAKE_KERNEL/vmlinux.bin`) and
 `--expected-kernel`. The supported kernel is the latest preloop release; use
 `BAKE_KERNEL` only to select a different installed release. The wrapper parses

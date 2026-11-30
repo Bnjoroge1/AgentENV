@@ -13,7 +13,7 @@
 # Tier 8 enables ACPI so the Firecracker VMGenID device can reseed the guest
 # CRNG after a snapshot restore.
 
-CONFIG_LOCALVERSION="-preloop3"
+CONFIG_LOCALVERSION="-preloop4"
 
 # --- Tier 1: observed workflow failures -------------------------------------
 # prettier prod-test.yml writes 0 here before Chromium; the image's
@@ -369,6 +369,11 @@ CONFIG_FTRACE=y
 CONFIG_TRACEPOINTS=y
 CONFIG_KPROBE_EVENTS=y
 CONFIG_UPROBE_EVENTS=y
+# Block layer tracepoints (block_rq_issue/block_rq_complete), which
+# preloop-instrument's BLOCK_IO class attaches to for per-cgroup IO bytes and
+# latency. trace_block_* does not exist without this; the observer then loads
+# with the class disabled and reports it as missing.
+CONFIG_BLK_DEV_IO_TRACE=y
 
 # --- Tier 8: VMGenID and VMClock (preloop3) ---------------------------------
 # Firecracker 1.16.1 keeps a 128-bit generation ID in guest memory and, on

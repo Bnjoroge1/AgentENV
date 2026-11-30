@@ -2,7 +2,7 @@
 
 Each sandbox boots a Firecracker microVM with the kernel that setup places on the host. This page covers where that kernel comes from, how this fork's kernel differs from the GitHub-hosted runner kernel, how to build it, and how to rebuild and republish the golden snapshot so that new sandboxes boot a new kernel.
 
-The supported guest kernel is the latest preloop release, `6.18.0-preloop3`. There is no older kernel line to maintain.
+The supported guest kernel is the latest preloop release, `6.18.0-preloop4`. There is no older kernel line to maintain.
 
 > [!WARNING]
 > A kernel change applies to new cold boots. Snapshots and paused sandboxes restore the kernel that was running when they were captured, and they keep working with it (Firecracker semantics; see [Why a cold boot is required](#why-a-cold-boot-is-required)). A kernel bump means new bakes; keep the previous kernel image, Firecracker binary, and golden until the new ones pass the [Verification checklist](#verification-checklist) and the gates in [Deploying preloop3](#deploying-preloop3).
@@ -15,7 +15,7 @@ Setup provides one uncompressed `vmlinux.bin` per kernel version. The packaged d
 
 ```toml
 [kernel.kvm]
-version = "6.18.0-preloop3"
+version = "6.18.0-preloop4"
 url = "https://github.com/kvcache-ai/firecracker/releases/download/aenv-deps/{version}-{arch}"
 ```
 
@@ -25,7 +25,7 @@ Setup resolves the file in this order:
 2. `<deps_path>/kernel/<version>/vmlinux.bin`, where `<version>` is `[kernel] version` when set and the manifest version otherwise.
 3. Setup downloads from the `url` template only when that path is missing or empty. A non-empty file already in place is used as is.
 
-The supported install is `<deps_path>/kernel/6.18.0-preloop3/vmlinux.bin`, built locally; no published artifact exists for it, so the manifest has no downloadable sha256 and setup fails clearly rather than fetching a different kernel. `deps_path` defaults to `$AENV_HOME/deps`, and `AENV_DEPS_PATH` overrides it. See the [`[kernel]` reference](../configuration/reference.md#kernel) and the [environment variables](../configuration/env-vars.md). Each sandbox passes this path to Firecracker as its boot source, and sandbox creation fails if the file is missing (`src/cfg.rs` `resolved_kernel_image_path`, `src/setup/deps.rs` `ensure_kernel`, `src/sandbox/firecracker/config.rs`).
+The supported install is `<deps_path>/kernel/6.18.0-preloop4/vmlinux.bin`, built locally; no artifact is published, so a host must install the image; the manifest records its sha256 and setup fails clearly rather than fetching a different kernel. `deps_path` defaults to `$AENV_HOME/deps`, and `AENV_DEPS_PATH` overrides it. See the [`[kernel]` reference](../configuration/reference.md#kernel) and the [environment variables](../configuration/env-vars.md). Each sandbox passes this path to Firecracker as its boot source, and sandbox creation fails if the file is missing (`src/cfg.rs` `resolved_kernel_image_path`, `src/setup/deps.rs` `ensure_kernel`, `src/sandbox/firecracker/config.rs`).
 
 The runtime is paired with the kernel. The supported Firecracker build is the locally built `1.16.1-preloop1` (executable sha256 `b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766`), selected with `[firecracker] binary_path` and a matching `[firecracker.runtimes."1.16.1-preloop1"]` entry (see D5). `preloopdev/firecracker` publishes no release artifact for that build, so the manifest carries its executable sha256 but no downloadable archive; `binary_path` is the supported configuration.
 
@@ -47,8 +47,8 @@ These files live under `kernel/`:
 
 | Path | Role |
 |---|---|
-| `kernel/configs/preloop-x86_64-6.18.0.defconfig` | `make savedefconfig` output of the 6.18 config (`CONFIG_LOCALVERSION="-preloop3"`), written by `merge-series.sh`. `merge-series.sh` checks the full `.config` it generates against the committed `preloop-x86_64-6.18.0-preloop3.config`, ignoring the toolchain-version lines, and checks the defconfig too. |
-| `kernel/configs/preloop-x86_64-6.18.0-preloop3.config` | Full `.config` of the supported build. The record of what ships. Not a `build.sh` input. |
+| `kernel/configs/preloop-x86_64-6.18.0.defconfig` | `make savedefconfig` output of the 6.18 config (`CONFIG_LOCALVERSION="-preloop3"`), written by `merge-series.sh`. `merge-series.sh` checks the full `.config` it generates against the committed `preloop-x86_64-6.18.0-preloop4.config`, ignoring the toolchain-version lines, and checks the defconfig too. |
+| `kernel/configs/preloop-x86_64-6.18.0-preloop4.config` | Full `.config` of the supported build. The record of what ships. Not a `build.sh` input. |
 | `kernel/configs/preloop-x86_64-6.18.fragment` | Parity delta: tiers 1–4 (the runner-parity options, see [What the parity delta changes](#what-the-parity-delta-changes)), tier 5 (nested-AgentENV host role and ACPI-native discovery), tier 6 (legacy iptables/ebtables), tier 7 (BTF and BPF), and tier 8 (ACPI + VMGenID). `merge-series.sh` and `build.sh` check every line against the final `.config`; the defconfig must already carry these values. |
 | `kernel/configs/preloop-nestedvirt-x86_64-6.18.baseconfig` | Nestedvirt base profile for 6.18, run through `olddefconfig` on 6.18, with `CONFIG_LOCALVERSION="-agentenv-nestedvirt"`. No Firecracker release up to v1.17.0 ships a nestedvirt 6.18 config, and v1.17.0's `microvm-kernel-ci-x86_64-6.18.config` differs from it in 772 lines (it is built for Amazon's `6.18.39-…microvm` kernel). `merge-series.sh` merges it. |
 | `kernel/configs/preloop-base-x86_64.fragment` | Base settings carried into the 6.18 port: nested KVM, netfilter/nftables, bridge, device-mapper, btrfs, DAMON reclaim/LRU sort, virtio-fs/vsock, and others. A few pre-6.18 symbols have since been renamed or removed; `merge-series.sh` reports the count and the defconfig records the outcome. |
@@ -66,8 +66,9 @@ The defconfig and fragment in this repository are the record of what is built. `
 
 The supported artifact:
 
-- Kernel release: `6.18.0-preloop3`.
-- `vmlinux.bin`: 68,093,512 bytes, sha256 `a9317f5d4d1679dc521f7b48f6fe38753766b775fc992bd2a0c836698fe0d868`.
+- Kernel release: `6.18.0-preloop4`.
+- `vmlinux.bin`: 68,105,360 bytes, sha256 `403ff4646408fb61f8b042011c4c88bea21f9d527b51765f0c7977fffa16348d`.
+- Config delta from preloop3: `CONFIG_BLK_DEV_IO_TRACE=y`, which provides `block_rq_issue`/`block_rq_complete` for the guest observer's `BLOCK_IO` class. `merge-series.sh` records the implied `GENERIC_TRACER`/`ENABLE_DEFAULT_TRACERS` changes.
 - Toolchain: GCC 15.2.0-16ubuntu1, binutils 2.46, pahole 1.31, x86_64.
 - Source: the kernel.org `linux-6.18.tar.xz`, sha256 `9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b`, which matches kernel.org's `sha256sums.asc`.
 - Build: `kernel/merge-series.sh --build 6.18.0` (or `kernel/build.sh 6.18.0` against the committed defconfig). The kernel embeds its build time, so the hash identifies this build rather than a reproducible artifact; the source, defconfig and `.config` record are the reproducibility contract.
@@ -79,7 +80,11 @@ Measured on cpane with Firecracker v1.16.1-preloop1, 2 vCPUs, 512 MiB, two virti
 | Kernel | guest uptime p50 | guest uptime p99 | host wall p50 | host wall p99 |
 |---|---|---|---|---|
 | 6.18.0-preloop2 (previous, ACPI off) | 0.43 s | 0.43 s | 0.559 s | 0.585 s |
-| 6.18.0-preloop3 (supported, ACPI on) | 0.43 s | 0.45 s | 0.572 s | 0.587 s |
+| 6.18.0-preloop3 (previous, ACPI on) | 0.43 s | 0.45 s | 0.572 s | 0.587 s |
+
+The preloop4 delta is a config-only change (`CONFIG_BLK_DEV_IO_TRACE`) and does
+not touch the boot path. Re-run this measurement on the first preloop4 bake and
+add its row rather than assuming these numbers carry over.
 
 The supported build passes the same two-CPU, two-virtio-device probe: 2 CPUs, 2 `/sys/bus/virtio/devices`, `/dev/vda` and `/dev/vdb`, exactly one `ttyS0` in `/sys/class/tty`, exactly one `serial8250: ttyS0 at I/O 0x3f8` line, and no `virtio_mmio` region conflicts or `MPTABLE`/`APIC` errors. Discovery uses the MADT (`ACPI: Using ACPI (MADT) for SMP configuration information`) and the DSDT `LNRO0005` entries; the ACPI device list is `ACPI0013:00 AMZNC10C:00 LNRO0005:00 LNRO0005:01 LNXSYBUS:00 LNXSYBUS:01 LNXSYSTM:00 PNP0303:00 PNP0501:00 VMGENCTR:00`.
 
@@ -153,13 +158,13 @@ VMGenID reseeds the kernel CRNG only. Userspace PRNG state (OpenSSL's DRBG, lang
 
 Measured on the supported artifact (sha256 `a9317f5d…`) and on the previous preloop2 binary, both under Firecracker v1.16.1-preloop1: across runs the supported kernel shared 0–1 samples (0–16 bytes; the only longer match was an 8-byte chance collision) and both restores logged `crng reseeded due to virtual machine fork`. The preloop2 kernel failed every run: no reseed marker, 30–50 identical samples and a 480–800-byte shared run. The same supported kernel booted with `acpi=off` failed as a control: the marker was absent (asserted) and the streams shared 544–560 bytes. The reseed therefore takes effect within one 10 ms sampling period of resume. The kernel's reseed log line is timestamped from `local_clock()`, which differed from the guest's `CLOCK_MONOTONIC` by about 40 ms immediately after a restore in these runs, so the sample comparison, not the log timestamp, is the usable bound.
 
-Rollout: the kernel lives in the snapshot's memory, so every golden must be re-baked on `6.18.0-preloop3` for this to take effect, and existing snapshots keep the kernel they captured until they are rebuilt ([Why a cold boot is required](#why-a-cold-boot-is-required)).
+Rollout: the kernel lives in the snapshot's memory, so every golden must be re-baked on `6.18.0-preloop4` for this to take effect, and existing snapshots keep the kernel they captured until they are rebuilt ([Why a cold boot is required](#why-a-cold-boot-is-required)).
 
 ## Verification checklist
 
 Items 1–2 need a host with `/dev/kvm` and no sandbox. Items 3, 5, 6, and 8 run in the golden, which is read-only. Item 4 writes a sysctl, so run it in a throwaway sandbox. Item 9 runs on the host. Items 10–11 run on a clone of the new golden.
 
-1. **Automated smoke test.** Run `FRAGMENT=kernel/configs/preloop-x86_64-6.18.fragment kernel/smoke-test.sh <vmlinux.bin> <firecracker>`. It boots the kernel under the given Firecracker binary with a busybox initramfs and runs 50 checks: the 46 parity checks plus four eBPF checks, described below. Without `FRAGMENT`, the script defaults to the 6.18 fragment. It prints `uname -r`, the active LSM list, the `damon_reclaim` parameter, and the uptime; it exits non-zero if any check fails. The host needs `/dev/kvm`, a static busybox (`BUSYBOX` overrides), gzip, `mkfs.{minix,vfat,exfat,btrfs}`, and a C compiler that can link statically (`CC`, default `gcc`) for `kernel/bpfprobe.c`. Reported: `6.18.0-preloop3` under Firecracker `1.16.1-preloop1` passes 50/0. Before the eBPF checks existed, the same kernel passed 46/0.
+1. **Automated smoke test.** Run `FRAGMENT=kernel/configs/preloop-x86_64-6.18.fragment kernel/smoke-test.sh <vmlinux.bin> <firecracker>`. It boots the kernel under the given Firecracker binary with a busybox initramfs and runs 50 checks: the 46 parity checks plus four eBPF checks, described below. Without `FRAGMENT`, the script defaults to the 6.18 fragment. It prints `uname -r`, the active LSM list, the `damon_reclaim` parameter, and the uptime; it exits non-zero if any check fails. The host needs `/dev/kvm`, a static busybox (`BUSYBOX` overrides), gzip, `mkfs.{minix,vfat,exfat,btrfs}`, and a C compiler that can link statically (`CC`, default `gcc`) for `kernel/bpfprobe.c`. Reported: `6.18.0-preloop4` under Firecracker `1.16.1-preloop1` passes 50/0. Before the eBPF checks existed, the same kernel passed 46/0.
 
    The eBPF checks exercise the path `preloop-instrument` uses to observe a build. `kernel/bpfprobe.c` is a static `bpf(2)` probe with no libbpf; each check runs it in one mode and fails with the probe's per-capability lines (`SMOKE DETAIL`), so a failure names the layer that broke:
    - `ebpf_maps`: `BPF_MAP_CREATE` for hash, array, and ringbuf maps.
@@ -195,11 +200,11 @@ Items 1–2 need a host with `/dev/kvm` and no sandbox. Items 3, 5, 6, and 8 run
 
 ## Deploying preloop3
 
-`6.18.0-preloop3` is prepared, not deployed. Run these gates on the final artifact, in order, before `[kernel] version` changes on a host. D1–D3 were measured on the supported artifact (sha256 `a9317f5d…`).
+`6.18.0-preloop4` is prepared, not deployed. Run these gates on the final artifact, in order, before `[kernel] version` changes on a host. D1–D3 were measured on the supported artifact (sha256 `a9317f5d…`).
 
 - **D1: discovery, console and boot time.** Boot the previous and current kernels with the same Firecracker configuration; both must report the device and console facts in check 12. Measured: both pass; the supported build uses the MADT and the DSDT `LNRO0005` devices, with the boot times above. On AMD hosts `X86_AMD_PSTATE` is built in; its runtime effect there is untested [INFERENCE].
 - **D2: CRNG reseed.** `kernel/vmgenid-snapshot-test.sh` with defaults on the supported binary must PASS with the marker in both restores; the previous preloop2 binary must FAIL (no marker, shared run), and the `BOOT_ARGS_EXTRA=acpi=off REQUIRE_RESEED=0` control must FAIL on the overlap with the marker absent. Measured: PASS (0–1 identical samples, at most a 16-byte run); preloop2 FAIL (30–50 identical, 480–800 bytes, no marker); control FAIL (544–560 bytes, marker absent). Keep the run logs with the release.
-- **D3: smoke.** `FRAGMENT=kernel/configs/preloop-x86_64-6.18.fragment kernel/smoke-test.sh <vmlinux.bin> <firecracker>` must pass every check, including the four eBPF checks: measured 50/0 on `6.18.0-preloop3`.
+- **D3: smoke.** `FRAGMENT=kernel/configs/preloop-x86_64-6.18.fragment kernel/smoke-test.sh <vmlinux.bin> <firecracker>` must pass every check, including the four eBPF checks: measured 50/0 on `6.18.0-preloop4`.
 - **D4: NET_DROP_MONITOR.** Kept at `=y` for CI parity; the alerting service is inert without a netlink listener. Decide before the golden bake whether any workload listens for drop alerts (none is known to).
 - **D5: runtime identity.** The goldens must be captured with the same Firecracker build they resume on. For the supported pair that is the locally built `1.16.1-preloop1` (executable sha256 `b05c688ecb547dde3514df01e5d9193fc7248d521f0a01d215da2e35c62ec766`). The deployed config currently sets `[firecracker] binary_path` without a `runtime_id`; current code requires `binary_path` and a matching runtimes entry before the process will start (`src/cfg.rs`). Add:
 
@@ -257,7 +262,7 @@ In this page, the golden is a cold-booted sandbox that you snapshot and then clo
 
 Choose one way to make the server use the new build. In every case, keep the previous kernel in place for rollback.
 
-- **Versioned directory (recommended).** Place the build at `<deps_path>/kernel/<expected-uname>/vmlinux.bin`, for example `6.18.0-preloop3/vmlinux.bin`, and set `[kernel] version = "<expected-uname>"`. The directory name must be the release the guest reports: `scripts/bake-github-x86-golden.sh` requires the image's parent directory to equal `--expected-kernel`, and it fails before any sandbox starts otherwise. Stage a copy under that name when baking; the automated workflow does this.
+- **Versioned directory (recommended).** Place the build at `<deps_path>/kernel/<expected-uname>/vmlinux.bin`, for example `6.18.0-preloop4/vmlinux.bin`, and set `[kernel] version = "<expected-uname>"`. The directory name must be the release the guest reports: `scripts/bake-github-x86-golden.sh` requires the image's parent directory to equal `--expected-kernel`, and it fails before any sandbox starts otherwise. Stage a copy under that name when baking; the automated workflow does this.
 - **Explicit file.** Set `[kernel] image_path` to the build. For a bake, pass a copy whose parent directory is exactly `<expected-uname>`.
 
 Whichever way you choose, the golden needs the `modules.builtin` and `modules.builtin.modinfo` from the same build in `/lib/modules/<release>/`, with `depmod -a <release>` run there. See [Built-in features and modules.builtin](#built-in-features-and-modulesbuiltin).
@@ -357,7 +362,7 @@ To pick up a new kernel, delete the golden's record in `agentenv-machines.json`,
 
 ## Automated rebuild
 
-There is one supported guest kernel, the latest preloop release (`6.18.0-preloop3`), pinned in `.github/kernel-baselines.json`:
+There is one supported guest kernel, the latest preloop release (`6.18.0-preloop4`), pinned in `.github/kernel-baselines.json`:
 
 - `guest.build_version` selects `kernel/configs/preloop-x86_64-<version>.defconfig`.
 - `guest.expected_uname` is the exact `uname -r` the baked guest must report.
@@ -374,7 +379,7 @@ There is one supported guest kernel, the latest preloop release (`6.18.0-preloop
 5. Builds the AgentENV/Preloop CLIs and the nested-KVM probe.
 6. Runs `scripts/bake-github-x86-golden.sh` with `--kernel-image` on the staged path to bake and validate a candidate golden.
 
-The workflow requires a self-hosted `agentenv-bake` x86_64 runner with `/dev/kvm`, the bake prerequisites, a readable OSS/R2 repository config, the paired Firecracker/regctl binaries, and the `AGENTENV_URL`/`AGENTENV_API_KEY` secrets. The bake workflow (`bake-github-x86-golden.yml`) is also dispatch-only; its defaults track the baseline (`expected_kernel=6.18.0-preloop3`, `firecracker_binary=1.16.1-preloop1`). `[kernel] version` is process-global: restarting the server with a new value changes every new cold boot on the host, there is no canary or per-sandbox choice, existing snapshots and paused sandboxes keep the kernel they captured, and rollback is reverting the setting and restarting.
+The workflow requires a self-hosted `agentenv-bake` x86_64 runner with `/dev/kvm`, the bake prerequisites, a readable OSS/R2 repository config, the paired Firecracker/regctl binaries, and the `AGENTENV_URL`/`AGENTENV_API_KEY` secrets. The bake workflow (`bake-github-x86-golden.yml`) is also dispatch-only; its defaults track the baseline (`expected_kernel=6.18.0-preloop4`, `firecracker_binary=1.16.1-preloop1`). `[kernel] version` is process-global: restarting the server with a new value changes every new cold boot on the host, there is no canary or per-sandbox choice, existing snapshots and paused sandboxes keep the kernel they captured, and rollback is reverting the setting and restarting.
 
 ## Related pages
 

@@ -18,7 +18,7 @@ esac
 PROTECTED="preloop-x86-24-04-16g"
 [ "$SHORT" = 24 ] && PROTECTED="$PROTECTED,preloop-x86-github24-parity-618-20261101g"
 [ -n "$EXTRA" ] && PROTECTED="$PROTECTED,$EXTRA"
-KERNEL=${BAKE_KERNEL:-6.18.0-preloop3}
+KERNEL=${BAKE_KERNEL:-6.18.0-preloop4}
 # Optional in-bake image gate: when set, the bake scans the rootfs layers with
 # that script before the first VM starts, fails on a dirty image, and records
 # the result in provenance. Images are gated at publish too; this proves the
