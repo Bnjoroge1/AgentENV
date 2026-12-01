@@ -2,16 +2,21 @@
 
 Re-runnable proof, on real Firecracker, of the opt-in virtio-vsock transport.
 It runs the real `server` (proxy included) and the real `aenv` CLI inside an
-isolated privileged container on the KVM test host (cpane) and drives them
-through the scenarios below. Product code is never modified.
+isolated privileged container on the KVM test host and drives them through the
+scenarios below. Product code is never modified.
 
 ## One command
 
 ```sh
-scripts/tests/vsock-e2e/run.sh                         # everything, commit = branch feat/vsock-core
+scripts/tests/vsock-e2e/run.sh                         # everything, on cpane over ssh
 scripts/tests/vsock-e2e/run.sh --commit <sha> --groups s1,s4 --repeat 1
-scripts/tests/vsock-e2e/run.sh --local                 # when you are already on the Linux/KVM host
+make test-vsock-e2e                                    # on this machine; what CI runs
 ```
+
+`ci-run.sh` (behind `make test-vsock-e2e`) builds the tools drive from this
+checkout, provisions the dependencies the manifest names, and calls
+`host/remote.sh` directly. `run.sh` stages a commit on a remote host and drives
+`host/remote.sh` over ssh; `--local` runs it here.
 
 Options: `--commit REF`, `--host USER@HOST` (or `$VSOCK_E2E_HOST`, default
 `bnjoroge@cpane`), `--local`, `--groups baseline,s1..s9`, `--repeat N`,
@@ -103,8 +108,12 @@ overhead on top.
 ## Safety rules enforced by the scripts
 
 - The server never runs in the host network namespace: it runs in the container
-  with `--network none` (own netns for veth/tap/iptables), never `--network=host`
-  or `--pid=host`.
+  with `--network none` (own netns for veth/tap/iptables), never `--network=host`.
+- The container has its own PID namespace unless `VSOCK_E2E_PID_HOST=1` (CI sets
+  it: before kernel 7.0 ublk accepts `START_DEV` only from the pid that opened the
+  device in the init namespace). With a shared namespace every kill pattern is
+  scoped to this run's mounts (`/bin-e2e`, `/assets`, `--api-sock /state/`), so a
+  host process that is not this run's cannot match.
 - Everything lives under `~/vsock-impl/e2e` on the host. Nothing is written to
   `/var/lib/aenv`, `/var/lib/preloop`, other users' directories or containers.
 - Disk: refuses to start below 38 GiB free; a watchdog kills the container and
@@ -114,8 +123,37 @@ overhead on top.
   `host-cleanup.txt` lists leftover processes, mounts, ublk devices.
   The iptables DROP rules live in sandbox netns inside the container and are also
   removed explicitly (`finally` + `atexit`).
-- Seed image provenance: the `ubuntu:24.04` OCI layout is copied (read-only) from
-  `~/incr/DriveE2E/state/seed/oci`; override with `$VSOCK_E2E_SEED_OCI`.
+- Seed image provenance: the `ubuntu:24.04` OCI layout is fetched once into
+  `assets/seed-oci` with the staged regctl (a `docker save` on a containerd
+  image store does not produce a complete layout). `$VSOCK_E2E_SEED_OCI` supplies
+  a prebuilt layout instead.
+
+## Continuous integration
+
+`.github/workflows/vsock-tests.yml` runs, on every change under `src/sandbox/`,
+`tools-image/` or this directory (and on dispatch):
+
+1. `make test-vsock-host`: `tests/vsock_fixture.rs` and `tests/vsock_fd_limit.rs`,
+   the two host-only vsock tests that no other CI job runs.
+2. `make test-vsock-e2e`: `ci-run.sh` with the default groups
+   (`s1,s3,s4,s5,s10,s11`) at one repeat, about three minutes of driver time.
+
+The job builds its tools drive from this checkout rather than pulling the
+published image, so a relay change is exercised before it is published. It sets
+`VSOCK_E2E_PID_HOST=1`, builds the harness image from the managed-drive
+harness's `docker/Dockerfile` when `aenv-drive-e2e:ci` is absent, and provisions
+Firecracker, the guest kernel, regctl and OverlayBD from
+`config/deps_manifest.toml`, so a manifest pin that cannot be downloaded fails
+here, in seconds, with the reason. Results (including `RESULTS.md` and the raw
+logs) are uploaded as an artifact.
+
+A deps tree that is already populated skips provisioning:
+`VSOCK_E2E_UPSTREAM_DEPS=/var/lib/aenv/deps make test-vsock-e2e`.
+
+Not covered by the default groups: `baseline`, `s2`, `s6`-`s9` (bulk transfers,
+30-cycle churn, floods, hostile guests, latency). Dispatch the workflow with
+`groups` set to run them; S2 alone adds about 2 minutes per repeat.
+
 
 ## Reading a failure
 

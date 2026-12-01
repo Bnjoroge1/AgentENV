@@ -29,7 +29,8 @@ API_BASE = "http://127.0.0.1:%d" % API_PORT
 REGISTRY_PORT = 15000
 BASE_IMAGE = "127.0.0.1:%d/library/ubuntu:24.04" % REGISTRY_PORT
 API_KEY = "e2e" + os.urandom(24).hex()
-REGCTL = DEPS / "regctl" / "v0.11.5" / "regctl"
+# The deps tree tracks the manifest's regctl pin, so do not hardcode its version.
+REGCTL = next(iter(sorted((DEPS / "regctl").glob("*/regctl"))), DEPS / "regctl" / "regctl")
 REGCTL_CONFIG = STATE / "regctl" / "config.json"
 TOOLS_V2 = os.environ.get("E2E_TOOLS_VERSION", "0.1.0-vsock.2")
 FC_VERSION = os.environ.get("E2E_FC_VERSION", "1.15.1-patch-v1")

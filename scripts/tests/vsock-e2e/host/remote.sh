@@ -11,9 +11,18 @@
 #   src-<sha>/            product tree for the commit under test (staged by run.sh)
 #   target/               cargo target dir (shared by every commit)
 #   bin/<sha>/            server, vsock_e2e_server, aenv, uvm-ublk-daemon
-#   deps/                 private AENV_DEPS_PATH tree (copied from /var/lib/aenv/deps read-only)
+#   deps/                 private AENV_DEPS_PATH tree (copied read-only from $VSOCK_E2E_UPSTREAM_DEPS)
 #   assets/               registry binary, seed OCI image, vsockhelper
 #   runs/<run-id>/        harness copy, state/ (removed unless --keep), results/
+#
+# Environment, all optional (ci-run.sh sets them for CI):
+#   VSOCK_E2E_BUILD_DIR       use these prebuilt binaries instead of building src-<sha>
+#   VSOCK_E2E_UPSTREAM_DEPS   deps tree to stage from (default /var/lib/aenv/deps)
+#   VSOCK_E2E_SEED_OCI        ubuntu:24.04 OCI layout (default: fetched with the staged regctl)
+#   VSOCK_E2E_PID_HOST=1      share the host PID namespace (see PID_ARGS below)
+#   VSOCK_E2E_KERNEL_VERSION  guest kernel directory under deps (default 6.18.0-preloop3)
+#   VSOCK_E2E_IMAGE, VSOCK_E2E_TOOLS_{VERSION,SHA256,DRIVE},
+#   VSOCK_E2E_MIN_FREE_GB_START, VSOCK_E2E_ABORT_FREE_GB
 set -Eeuo pipefail
 
 HOST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +34,10 @@ ABORT_FREE_GB="${VSOCK_E2E_ABORT_FREE_GB:-35}"
 TOOLS_VERSION="${VSOCK_E2E_TOOLS_VERSION:-0.1.0-vsock.2}"
 TOOLS_SHA256="${VSOCK_E2E_TOOLS_SHA256:-0303a6d6cb047bbe53fffc694ee4441b536bd392f001a8d51914807d9837eed5}"
 TOOLS_SRC="${VSOCK_E2E_TOOLS_DRIVE:-$HOME/vsock-impl/artifacts/tools-$TOOLS_VERSION.ext4}"
+UPSTREAM_DEPS="${VSOCK_E2E_UPSTREAM_DEPS:-/var/lib/aenv/deps}"
+PREBUILT_BIN="${VSOCK_E2E_BUILD_DIR:-}"
+PID_HOST="${VSOCK_E2E_PID_HOST:-0}"
+KERNEL_VERSION="${VSOCK_E2E_KERNEL_VERSION:-6.18.0-preloop3}"
 
 COMMIT="" RUN_ID="" GROUPS_ARG="all" REPEAT="" KEEP=0 REBUILD=0
 FC_VERSION="v1.17.0-preloop.1" KERNEL="default" TIMEOUT=14400 CPUS=16 MEM=12g
@@ -48,7 +61,7 @@ done
 [[ "$RUN_ID" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "bad run id" >&2; exit 64; }
 
 SRC="$BASE/src-$COMMIT"
-BIN="$BASE/bin/$COMMIT"
+BIN="${PREBUILT_BIN:-$BASE/bin/$COMMIT}"
 DEPS="$BASE/deps"
 ASSETS="$BASE/assets"
 RUN_DIR="$BASE/runs/$RUN_ID"
@@ -129,7 +142,7 @@ host_leak_report() {
 
 # ---------------------------------------------------------------- preflight
 log "run=$RUN_ID commit=$COMMIT groups=$GROUPS_ARG fc=$FC_VERSION kernel=$KERNEL"
-[[ -d "$SRC" ]] || die "product source $SRC missing (run.sh stages it)"
+[[ -n "$PREBUILT_BIN" || -d "$SRC" ]] || die "product source $SRC missing (run.sh stages it)"
 for dev in /dev/kvm /dev/net/tun /dev/ublk-control; do [[ -e "$dev" ]] || die "missing $dev"; done
 command -v docker >/dev/null || die "docker missing"
 [[ "$(free_gb)" -ge "$MIN_FREE_GB_START" ]] || die "only $(free_gb) GiB free under $BASE (need $MIN_FREE_GB_START)"
@@ -142,7 +155,12 @@ ls /dev/ublkb* 2>/dev/null | sort >"$RESULTS/ublk-before.txt" || true
 } | tee -a "$HOSTLOG" >&2
 
 # -------------------------------------------------------------------- build
-if [[ ! -f "$BIN/.ok" || "$REBUILD" == 1 ]]; then
+if [[ -n "$PREBUILT_BIN" ]]; then
+  for b in server vsock_e2e_server aenv uvm-ublk-daemon; do
+    [[ -x "$BIN/$b" ]] || die "prebuilt binary missing: $BIN/$b"
+  done
+  log "using prebuilt binaries from $BIN"
+elif [[ ! -f "$BIN/.ok" || "$REBUILD" == 1 ]]; then
   log "building $COMMIT (release, nice -n 10, -j 8)"
   "$HARNESS/server-shim/gen.sh" "$SRC"
   (
@@ -166,21 +184,34 @@ fi
 
 # --------------------------------------------------------------------- deps
 stage_deps() {
-  local up=/var/lib/aenv/deps
+  local up="$UPSTREAM_DEPS" v
+  [[ -d "$up" ]] || die "deps tree $up missing (set VSOCK_E2E_UPSTREAM_DEPS)"
   mkdir -p "$DEPS/firecracker" "$DEPS/kernel" "$DEPS/tools"
-  for v in 1.15.1-patch-v1 1.16.1-preloop1 v1.17.0-preloop.1; do
-    [[ -x "$DEPS/firecracker/$v/firecracker" ]] || { mkdir -p "$DEPS/firecracker/$v"; cp -a "$up/firecracker/$v/." "$DEPS/firecracker/$v/"; }
+  # cpane's tree also carries the older runtimes selectable with --fc; a tree
+  # provisioned from the manifest holds only its own.
+  for v in 1.15.1-patch-v1 1.16.1-preloop1 "$FC_VERSION"; do
+    if [[ ! -x "$DEPS/firecracker/$v/firecracker" && -d "$up/firecracker/$v" ]]; then
+      mkdir -p "$DEPS/firecracker/$v"
+      cp -a "$up/firecracker/$v/." "$DEPS/firecracker/$v/"
+    fi
   done
-  [[ -f "$DEPS/kernel/6.18.0-preloop3/vmlinux.bin" ]] || { mkdir -p "$DEPS/kernel/6.18.0-preloop3"; cp "$up/kernel/6.18.0-preloop3/vmlinux.bin" "$DEPS/kernel/6.18.0-preloop3/"; }
+  [[ -x "$DEPS/firecracker/$FC_VERSION/firecracker" ]] || die "Firecracker $FC_VERSION is not in $up/firecracker"
+  [[ -f "$DEPS/kernel/$KERNEL_VERSION/vmlinux.bin" ]] || { mkdir -p "$DEPS/kernel/$KERNEL_VERSION"; cp "$up/kernel/$KERNEL_VERSION/vmlinux.bin" "$DEPS/kernel/$KERNEL_VERSION/"; }
   [[ -d "$DEPS/overlaybd" ]] || cp -a "$up/overlaybd" "$DEPS/overlaybd"
   [[ -d "$DEPS/regctl" ]] || cp -a "$up/regctl" "$DEPS/regctl"
-  [[ -f "$DEPS/tools/0.1.0/tools.ext4" ]] || { mkdir -p "$DEPS/tools/0.1.0"; cp "$up/tools/0.1.0/tools.ext4" "$DEPS/tools/0.1.0/"; }
+  if [[ ! -f "$DEPS/tools/0.1.0/tools.ext4" && -f "$up/tools/0.1.0/tools.ext4" ]]; then
+    mkdir -p "$DEPS/tools/0.1.0"
+    cp "$up/tools/0.1.0/tools.ext4" "$DEPS/tools/0.1.0/"
+  fi
   local dst="$DEPS/tools/$TOOLS_VERSION/tools.ext4"
-  if [[ ! -f "$dst" ]]; then
-    [[ -f "$TOOLS_SRC" ]] || die "vsock tools drive missing: $TOOLS_SRC"
+  # Install the drive this run declares over any staged copy: reusing a work
+  # area must not pin the previous run's drive, and the digest below is what
+  # the container boots from.
+  if [[ -f "$TOOLS_SRC" ]]; then
     mkdir -p "$(dirname "$dst")"
     cp "$TOOLS_SRC" "$dst"
   fi
+  [[ -f "$dst" ]] || die "vsock tools drive missing: $TOOLS_SRC"
   [[ "$(sha256sum "$dst" | cut -d' ' -f1)" == "$TOOLS_SHA256" ]] || die "tools drive sha256 mismatch for $dst"
   log "deps staged ($(du -sh "$DEPS" | cut -f1)); tools $TOOLS_VERSION sha256 verified"
 }
@@ -199,12 +230,21 @@ stage_assets() {
     [[ -x "$ASSETS/registry" ]] || { chmod 755 "$ASSETS/registry" 2>/dev/null || die "could not extract the registry binary"; }
   fi
   if [[ ! -d "$ASSETS/seed-oci" ]]; then
-    # ubuntu:24.04 as an OCI layout. A complete layout cannot come from `docker
-    # save` on a containerd image store, so reuse the layout staged for the
-    # managed-drive harness (read-only copy; provenance in README).
-    local seed="${VSOCK_E2E_SEED_OCI:-$HOME/incr/DriveE2E/state/seed/oci}"
-    [[ -d "$seed" ]] || die "seed OCI layout not found at $seed (set VSOCK_E2E_SEED_OCI)"
-    cp -a "$seed" "$ASSETS/seed-oci"
+    if [[ -n "${VSOCK_E2E_SEED_OCI:-}" ]]; then
+      [[ -d "$VSOCK_E2E_SEED_OCI" ]] || die "seed OCI layout not found at $VSOCK_E2E_SEED_OCI"
+      cp -a "$VSOCK_E2E_SEED_OCI" "$ASSETS/seed-oci"
+    else
+      # ubuntu:24.04 as an OCI layout, copied from the registry with the staged
+      # regctl: `docker save` on a containerd image store does not write a
+      # complete one. The node itself copies images with `--platform local`.
+      local regctl
+      regctl="$(ls "$DEPS"/regctl/*/regctl 2>/dev/null | head -1 || true)"
+      [[ -x "$regctl" ]] || die "regctl missing under $DEPS/regctl"
+      rm -rf "$ASSETS/seed-oci.tmp"
+      "$regctl" image copy --platform local docker.io/library/ubuntu:24.04 "ocidir://$ASSETS/seed-oci.tmp:ubuntu" >>"$HOSTLOG" 2>&1 \
+        || die "could not fetch ubuntu:24.04 (see $HOSTLOG)"
+      mv "$ASSETS/seed-oci.tmp" "$ASSETS/seed-oci"
+    fi
   fi
   # Static guest helper (hostile-guest tool).
   if [[ ! -x "$ASSETS/vsockhelper" || "$HARNESS/guest/vsockhelper.c" -nt "$ASSETS/vsockhelper" ]]; then
@@ -225,10 +265,17 @@ for d in /dev/kvm /dev/net/tun /dev/ublk-control /dev/loop-control /dev/mapper/c
   [[ -e "$d" ]] && DEVICES+=(--device "$d")
 done
 
+# Kernels before 7.0 accept UBLK_CMD_START_DEV only from the pid recorded when
+# the daemon opened /dev/ublkcN in the init namespace, so on a CI runner the
+# container has to share the host's PID namespace. That is only acceptable on a
+# machine that is dedicated to the run: cpane keeps its private namespace.
+PID_ARGS=()
+if [[ "$PID_HOST" == 1 ]]; then PID_ARGS=(--pid=host); fi
+
 # Hard disk watchdog: the container id is recorded only after a successful
 # `docker create`; no pre-existing resource can be killed by cleanup.
 DOCKER_ARGS=(
-  --rm --init --name "$NAME" --network none --privileged "${DEVICES[@]}"
+  --rm --init --name "$NAME" --network none --privileged "${PID_ARGS[@]}" "${DEVICES[@]}"
   --cpus "$CPUS" --memory "$MEM" --memory-swap "$MEM"
   --mount "type=bind,src=$RUN_DIR/harness,dst=/harness,readonly"
   --mount "type=bind,src=$BIN,dst=/bin-e2e,readonly"
@@ -239,9 +286,9 @@ DOCKER_ARGS=(
   -e "E2E_RUN_ID=$RUN_ID" -e "E2E_COMMIT=$COMMIT" -e "E2E_GROUPS=$GROUPS_ARG"
   -e "E2E_REPEAT=$REPEAT" -e "E2E_FC_VERSION=$FC_VERSION" -e "E2E_KERNEL=$KERNEL"
   -e "E2E_TOOLS_VERSION=$TOOLS_VERSION" -e "E2E_HOST_UID=$(id -u)" -e "E2E_HOST_GID=$(id -g)"
-  -e "E2E_ABORT_FREE_GB=$ABORT_FREE_GB"
+  -e "E2E_ABORT_FREE_GB=$ABORT_FREE_GB" -e "E2E_KERNEL_DIR=$KERNEL_VERSION"
 )
-log "creating container $NAME (cpus=$CPUS mem=$MEM network=none privileged)"
+log "creating container $NAME (cpus=$CPUS mem=$MEM network=none privileged pid=$([[ "$PID_HOST" == 1 ]] && echo host || echo private))"
 set +e
 CONTAINER_ID=$(timeout 90 docker create "${DOCKER_ARGS[@]}" "$IMAGE" bash /harness/host/container-entry.sh)
 create_rc=$?

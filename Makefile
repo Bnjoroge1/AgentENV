@@ -69,6 +69,7 @@ TARGET_PROFILE_DIR = $${CARGO_TARGET_DIR:-$$(pwd)/target}/$(PROFILE)
 	mutants coverage \
 	test test-unit test-integration prepare-test-isolation prepare-agent-test-state test-agent test-agent-integration test-envd test-ublk \
 	test-e2e test-e2e-compose test-e2e-k8s test-e2e-all test-buildkit test-buildkit-users test-drive-e2e \
+	test-vsock-host build-vsock-e2e test-vsock-e2e \
 	bench bench-snapshot bench-ublk bench-orchestrator-store \
 	ci-deps ci-deps-protoc \
 	firecracker-client envd-http-client agentenv-server check-codegen-server custom-extension-client start-server start-server-release \
@@ -192,6 +193,27 @@ test-ublk:
 test-drive-e2e:
 	$(if $(DRIVE_E2E_BUILD_DIR),,$(MAKE) build-server build-aenv build-ublk PROFILE=debug)
 	bash $(TEST_SCRIPTS_DIR)/managed-drive-e2e/scripts/ci-run.sh
+
+# Host-only vsock integration tests: they need no VM, and no other job runs them.
+test-vsock-host: prepare-test-isolation
+	$(TEST_ISOLATION_ENV) $(CARGO) test -p agentenv --test vsock_fixture --test vsock_fd_limit
+
+# The vsock harness drives the stock binaries plus an instrumented server that
+# scripts/tests/vsock-e2e/server-shim generates from src/bin/server.rs. The
+# generated file exists only while this recipe builds it.
+build-vsock-e2e: build-server build-aenv
+	$(MAKE) build-ublk PROFILE=debug
+	trap 'rm -f src/bin/vsock_e2e_server.rs' EXIT; \
+	bash $(TEST_SCRIPTS_DIR)/vsock-e2e/server-shim/gen.sh . && \
+	$(CARGO) build -p agentenv --bin vsock_e2e_server
+
+# Real-Firecracker vsock E2E in the harness container; see
+# scripts/tests/vsock-e2e/README.md. Builds the binaries unless
+# VSOCK_E2E_BUILD_DIR already holds them: CI stages them and frees the cargo
+# target tree to leave the harness its disk, as test-drive-e2e does.
+test-vsock-e2e:
+	$(if $(VSOCK_E2E_BUILD_DIR),,$(MAKE) build-vsock-e2e)
+	bash $(TEST_SCRIPTS_DIR)/vsock-e2e/ci-run.sh
 
 .PHONY: test-runtime-coexistence
 test-runtime-coexistence:

@@ -352,3 +352,22 @@ transport reset, concurrency, shedding, malformed handshakes, idle handling,
 and host-flood headroom. Full server-level `aenv exec`/`aenv connect` validation
 requires a privileged container with its own network namespace on cpane; it
 must not run a second AgentENV server in cpane's production host namespace.
+
+## Continuous integration
+
+`.github/workflows/vsock-tests.yml` runs on changes to the transport, the guest
+tools image and the harness, and on dispatch. It runs the two host-only tests
+(`tests/vsock_fixture.rs`, `tests/vsock_fd_limit.rs`) that no other job covers,
+then `make test-vsock-e2e`: the harness in its privileged container on a runner
+that already has KVM, ublk and tun, with the default groups `s1,s3,s4,s5,s10,s11`
+at one repeat.
+
+The job builds the guest tools drive from `tools-image/` at the change under
+test, so a relay change is exercised before a version is published, and it
+provisions Firecracker, the guest kernel, regctl and OverlayBD from
+`config/deps_manifest.toml`. That makes the manifest's downloadable pins part of
+CI: a kernel or runtime that cannot be fetched, or whose digest does not match,
+fails here. The container shares the runner's PID namespace
+(`VSOCK_E2E_PID_HOST=1`), which ublk needs before kernel 7.0; its kill patterns
+are scoped to the run's own mounts.
+

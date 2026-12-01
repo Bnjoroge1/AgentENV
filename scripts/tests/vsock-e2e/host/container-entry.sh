@@ -9,10 +9,12 @@ finalize() {
   set +e
   # The driver already stopped its servers; make sure nothing of ours survives
   # in the container (it is --rm anyway, but state files must be host-owned).
+  # With a shared PID namespace (VSOCK_E2E_PID_HOST) these patterns also see the
+  # host's processes, so each one is scoped to this run's mounts.
   pkill -TERM -f /bin-e2e/ 2>/dev/null
-  pkill -TERM -f 'firecracker' 2>/dev/null
+  pkill -TERM -f 'firecracker.*--api-sock /state/' 2>/dev/null
   sleep 1
-  pkill -KILL -f 'firecracker' 2>/dev/null
+  pkill -KILL -f 'firecracker.*--api-sock /state/' 2>/dev/null
   pkill -KILL -f /bin-e2e/ 2>/dev/null
   pkill -KILL -f '/assets/registry' 2>/dev/null
   chown -R "${E2E_HOST_UID:-0}:${E2E_HOST_GID:-0}" /state /results /deps 2>/dev/null

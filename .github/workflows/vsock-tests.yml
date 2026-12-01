@@ -1,0 +1,106 @@
+name: vsock Tests
+
+# The host-bound vsock transport on real Firecracker. The job first runs the
+# host-only integration tests (no other job runs them), then the e2e harness in
+# scripts/tests/vsock-e2e: the full server and the aenv CLI in a privileged
+# container with its own network namespace, against a guest tools drive built
+# from this commit so a relay change is exercised before it is published.
+#
+# It needs a runner with /dev/kvm, /dev/net/tun and the ublk module, like the
+# other Firecracker jobs, and the manifest's `[firecracker.kvm]` and
+# `[kernel.kvm]` must name downloadable artifacts with digests. Otherwise the
+# job stops in provisioning, in seconds, with the reason: an unpinned archive
+# or a missing asset is a real defect, not a reason to skip the job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: "Scenario groups: comma list from baseline,s1..s11"
+        required: false
+        default: "s1,s3,s4,s5,s10,s11"
+      repeat:
+        description: "Repeats per group"
+        required: false
+        default: "1"
+  pull_request:
+    paths: &vsock_paths
+      - ".github/workflows/vsock-tests.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Makefile"
+      - "config/**"
+      - "src/api/**"
+      - "src/bin/server.rs"
+      - "src/cfg.rs"
+      - "src/lib.rs"
+      - "src/orchestrator/**"
+      - "src/sandbox/**"
+      - "src/snapshot/**"
+      - "src/vsock_spec.rs"
+      - "tests/vsock_*.rs"
+      - "tools-image/**"
+      - "scripts/tests/vsock-e2e/**"
+      - "scripts/tests/managed-drive-e2e/docker/**"
+  push:
+    branches: [main]
+    paths: *vsock_paths
+
+concurrency:
+  group: vsock-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  vsock-e2e:
+    name: vsock e2e (real Firecracker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-ci-setup
+        with:
+          ci_deps_target: ci-deps
+      - uses: docker/setup-buildx-action@v4
+      - name: Configure ublk test host
+        run: sudo scripts/tests/setup-ublk-access.sh "$(id -un)" "$(id -gn)"
+      - name: Host-only vsock tests
+        run: make test-vsock-host
+      # The harness work area and the staged binaries live under the workspace:
+      # `runner.temp` is the OS temp directory on the preloop guest, which is
+      # not sized for several GiB of dependencies and sandbox state.
+      - name: Build the e2e binaries
+        run: |
+          set -euo pipefail
+          make build-vsock-e2e
+          # The debug tree is large and the harness needs that room, so keep
+          # only the four binaries, as the managed-drive job does. A persistent
+          # self-hosted cache lives outside the workspace and is shared with
+          # other jobs; only reclaim a tree this job owns.
+          target="${CARGO_TARGET_DIR:-$PWD/target}/debug"
+          stage="${{ github.workspace }}/.vsock-e2e-bin"
+          mkdir -p "$stage"
+          cp "$target/server" "$target/vsock_e2e_server" "$target/aenv" "$target/uvm-ublk-daemon" "$stage/"
+          case "$target" in
+            "$GITHUB_WORKSPACE"/*) rm -rf "$target" ;;
+          esac
+          echo "VSOCK_E2E_BUILD_DIR=$stage" >> "$GITHUB_ENV"
+      - name: vsock end-to-end
+        env:
+          VSOCK_E2E_BASE: ${{ github.workspace }}/.vsock-e2e
+          VSOCK_E2E_GROUPS: ${{ inputs.groups || 's1,s3,s4,s5,s10,s11' }}
+          VSOCK_E2E_REPEAT: ${{ inputs.repeat || '1' }}
+          VSOCK_E2E_PID_HOST: "1"
+        run: make test-vsock-e2e
+      - name: Upload results
+        # Always attempt the upload: the results tree is created by the run
+        # itself, so a hashFiles() gate evaluated before the run would skip it.
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: vsock-e2e-results
+          path: scripts/tests/vsock-e2e/results
+          retention-days: 14
+          if-no-files-found: ignore
