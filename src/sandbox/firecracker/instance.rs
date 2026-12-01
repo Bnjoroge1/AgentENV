@@ -906,19 +906,28 @@ mod tests {
         // The child's RSS keeps growing while `sh` finishes forking `sleep`;
         // attribution is what is asserted, so keep sampling until the two
         // reads of the same pid agree instead of racing startup pages.
+        // `Command::spawn` returns once the child is forked, not once it has
+        // exec'd: for a moment its /proc cmdline is empty and the instance
+        // (rightly) identifies no process. Keep sampling instead of failing on
+        // that first read.
+        let mut reported = None;
         for _ in 0..20 {
-            let reported = instance
-                .vmm_rss_bytes()
-                .expect("an api-sock-identified child reports its RSS");
-            assert!(reported > 0);
-            if reported.abs_diff(kernel_vmrss(pid)) <= 64 * 1024 {
-                return Ok(());
+            match instance.vmm_rss_bytes() {
+                Some(value) => {
+                    assert!(value > 0);
+                    if value.abs_diff(kernel_vmrss(pid)) <= 64 * 1024 {
+                        return Ok(());
+                    }
+                    reported = Some(value);
+                }
+                None => {}
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!(
-            "the instance's RSS read never converged with the kernel's on {}",
-            kernel_vmrss(pid)
+            "the instance's RSS read never converged with the kernel's on {} (last reported: {:?})",
+            kernel_vmrss(pid),
+            reported
         );
     }
 
