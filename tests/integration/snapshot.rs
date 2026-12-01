@@ -27,6 +27,7 @@ fn sample_runtime_versions() -> SnapshotRuntimeVersions {
         tools_drive_version: ConfigManager::global_config()
             .resolved_tools_version()
             .to_string(),
+        vsock_relay: false,
     }
 }
 
