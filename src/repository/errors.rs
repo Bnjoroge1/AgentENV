@@ -11,6 +11,13 @@ pub enum RepositoryError {
     #[error("invalid repository request: {reason}")]
     InvalidRequest { reason: String },
 
+    /// A snapshot record exists but cannot be resolved yet: its publication
+    /// is still uploading, its publication failed, or it was never committed.
+    /// This is not caller error, so it carries its own variant (and HTTP
+    /// status) instead of `InvalidRequest`.
+    #[error("snapshot '{id}' is not ready: {reason}")]
+    SnapshotNotReady { id: SnapshotId, reason: String },
+
     #[error("snapshot not found: {lookup}")]
     SnapshotNotFound { lookup: String },
 

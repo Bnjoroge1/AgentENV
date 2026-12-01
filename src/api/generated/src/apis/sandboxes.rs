@@ -310,8 +310,8 @@ pub enum SandboxesSandboxIdResumePostResponse {
 #[must_use]
 #[allow(clippy::large_enum_variant)]
 pub enum SandboxesSandboxIdSnapshotsPostResponse {
-    /// Snapshot record created; publication runs in the background (status `publishing`). Poll GET /snapshots/{snapshotID} until `ready` or `failed`.
-    Status201_SnapshotRecordCreated(models::SnapshotInfo),
+    /// Snapshot created and committed, or (with `async=true`) its record created with the publication running in the background (status `publishing`). Poll GET /snapshots/{snapshotID} until `ready` or `failed`.
+    Status201_SnapshotCreatedAndCommitted(models::SnapshotInfo),
     /// Bad request
     Status400_BadRequest(models::Error),
     /// Authentication error
@@ -675,6 +675,7 @@ pub trait Sandboxes<E: std::fmt::Debug + Send + Sync + 'static = ()>:
         cookies: &CookieJar,
         claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdSnapshotsPostPathParams,
+        query_params: &models::SandboxesSandboxIdSnapshotsPostQueryParams,
         body: &models::SandboxSnapshotRequest,
     ) -> Result<SandboxesSandboxIdSnapshotsPostResponse, E>;
 

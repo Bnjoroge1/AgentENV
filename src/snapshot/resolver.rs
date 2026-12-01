@@ -19,7 +19,7 @@ use super::runtime_support::{
 };
 use super::{
     CommittedAttachedDrive, CommittedSnapshot, OverlaybdLayerRef, ResolvedAttachedDrive,
-    RunnableSnapshot, RuntimeArtifactLease, SnapshotId, SnapshotRecord,
+    RunnableSnapshot, RuntimeArtifactLease, SnapshotId, SnapshotPublicationStatus, SnapshotRecord,
 };
 use crate::image::cache::OverlaybdLayerStore;
 use crate::p2p::P2pTransport;
@@ -66,6 +66,36 @@ pub trait SnapshotRuntimeResolver: Send + Sync {
     }
 }
 
+/// Explains why a record without `committed` cannot be resolved.
+///
+/// A sandbox capture writes its record before its layers upload, so a caller
+/// that reaches the record mid-publication used to see the misleading
+/// `InvalidRequest` ("invalid repository request: snapshot ... is not ready").
+/// Report the real state instead, and point at the poll that waits for it.
+fn snapshot_not_ready(record: &SnapshotRecord) -> RepositoryError {
+    let reason = match record.publication.as_ref() {
+        Some(publication) => match publication.status {
+            SnapshotPublicationStatus::Publishing => format!(
+                "its publication is still in progress; poll GET /snapshots/{} until status is ready",
+                record.id
+            ),
+            SnapshotPublicationStatus::Failed => format!(
+                "its publication failed: {}",
+                publication
+                    .error
+                    .as_deref()
+                    .unwrap_or("no error was recorded")
+            ),
+            SnapshotPublicationStatus::Ready => "the snapshot was never committed".to_string(),
+        },
+        None => "the snapshot was never committed".to_string(),
+    };
+    RepositoryError::SnapshotNotReady {
+        id: record.id.clone(),
+        reason,
+    }
+}
+
 /// Resolves committed snapshots stored in one repository.
 pub(crate) struct RepositoryRuntimeResolver {
     repository: Arc<dyn Repository>,
@@ -105,13 +135,10 @@ impl RepositoryRuntimeResolver {
 impl SnapshotRuntimeResolver for RepositoryRuntimeResolver {
     async fn resolve(&self, snapshot: Arc<SnapshotRecord>) -> RepositoryResult<RunnableSnapshot> {
         let id = &snapshot.id;
-        let committed =
-            snapshot
-                .committed
-                .as_ref()
-                .ok_or_else(|| RepositoryError::InvalidRequest {
-                    reason: format!("snapshot '{id}' is not ready"),
-                })?;
+        let committed = snapshot
+            .committed
+            .as_ref()
+            .ok_or_else(|| snapshot_not_ready(&snapshot))?;
         let mut handles: Vec<CacheHandle> = Vec::new();
         let vm_state_path = self.vm_state_path(id, &mut handles).await?;
         let committed_manifest = self.load_firecracker_manifest(id).await?;

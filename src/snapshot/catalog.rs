@@ -141,9 +141,13 @@ pub trait SnapshotCatalog {
 
     /// Writes a record that is not finished yet: a waiting template build, or
     /// a sandbox capture whose layers are still uploading (`publication`
-    /// status `Publishing`). The alias is reserved in the same step, so the
-    /// name cannot be taken by another writer while the capture publishes.
-    /// Rejects a record that is already committed or is neither shape.
+    /// status `Publishing`). A waiting template build reserves its alias in
+    /// the same step, so the name cannot be taken by another writer while it
+    /// builds. A publishing sandbox capture does **not**: the name is bound by
+    /// the commit, so no reader can resolve an alias to a snapshot whose
+    /// layers are still uploading, and a failed publication cannot keep the
+    /// name against a later capture. Rejects a record that is already
+    /// committed or is neither shape.
     async fn create(&self, record: SnapshotRecord) -> RepositoryResult<SnapshotRecord>;
 
     /// Moves template `alias` from the build `old` to its replacement `new`,
@@ -201,7 +205,12 @@ impl<R: Repository + ?Sized> SnapshotCatalog for R {
                 reason: format!("snapshot '{}' already exists", record.id),
             });
         }
-        if let Some(alias) = record.alias.as_ref() {
+        // Only a waiting template build reserves its name now. A sandbox
+        // capture binds its alias in `commit`, so an alias never resolves to
+        // a record that has no committed artifacts to run.
+        if let (SnapshotSource::Template { .. }, Some(alias)) =
+            (&record.source, record.alias.as_ref())
+        {
             if let Err(error) = claim_alias(self, alias, &record.id).await {
                 if let Err(rollback) = self
                     .delete_document(DocumentKey::SnapshotRecord(record.id.clone()))
@@ -1250,6 +1259,59 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// A sandbox capture's alias must not resolve until its publication
+    /// commits: a start that races the upload would otherwise load a record
+    /// with no committed artifacts.
+    #[tokio::test]
+    async fn sandbox_publication_binds_its_alias_only_at_commit() {
+        let tempdir = TempDir::new().unwrap();
+        let repository = repository(tempdir.path());
+        let repository = repository.as_ref();
+        let metadata = metadata(
+            Some("still-publishing"),
+            SnapshotPublishSource::Sandbox {
+                source_sandbox_id: "sandbox-1".to_owned(),
+                source_sandbox_metadata: None,
+            },
+        );
+        repository
+            .create(SnapshotRecord::sandbox_publishing(&metadata, None))
+            .await
+            .unwrap();
+
+        // Mid-publication the record is readable by ID (polls need it), but
+        // its alias resolves to nothing.
+        let pending = repository
+            .get(&metadata.id.to_string())
+            .await
+            .unwrap()
+            .expect("pending record is readable by id");
+        assert!(pending.committed.is_none());
+        assert!(repository.get("still-publishing").await.unwrap().is_none());
+        assert_eq!(
+            repository.resolve_alias("still-publishing").await.unwrap(),
+            None
+        );
+
+        commit(repository, &metadata, CommittedSnapshot::mock())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repository.resolve_alias("still-publishing").await.unwrap(),
+            Some(metadata.id.clone())
+        );
+        assert_eq!(
+            repository
+                .get("still-publishing")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            metadata.id
+        );
     }
 
     #[tokio::test]

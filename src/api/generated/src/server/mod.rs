@@ -4383,19 +4383,22 @@ struct SandboxesSandboxIdSnapshotsPostBodyValidator<'a> {
 #[tracing::instrument(skip_all)]
 fn sandboxes_sandbox_id_snapshots_post_validation(
     path_params: models::SandboxesSandboxIdSnapshotsPostPathParams,
+    query_params: models::SandboxesSandboxIdSnapshotsPostQueryParams,
     body: models::SandboxSnapshotRequest,
 ) -> std::result::Result<
     (
         models::SandboxesSandboxIdSnapshotsPostPathParams,
+        models::SandboxesSandboxIdSnapshotsPostQueryParams,
         models::SandboxSnapshotRequest,
     ),
     ValidationErrors,
 > {
     path_params.validate()?;
+    query_params.validate()?;
     let b = SandboxesSandboxIdSnapshotsPostBodyValidator { body: &body };
     b.validate()?;
 
-    Ok((path_params, body))
+    Ok((path_params, query_params, body))
 }
 /// SandboxesSandboxIdSnapshotsPost - POST /sandboxes/{sandboxID}/snapshots
 #[tracing::instrument(skip_all)]
@@ -4405,6 +4408,7 @@ async fn sandboxes_sandbox_id_snapshots_post<I, A, E, C>(
     cookies: CookieJar,
     headers: HeaderMap,
     Path(path_params): Path<models::SandboxesSandboxIdSnapshotsPostPathParams>,
+    QueryExtra(query_params): QueryExtra<models::SandboxesSandboxIdSnapshotsPostQueryParams>,
     State(api_impl): State<I>,
     Json(body): Json<models::SandboxSnapshotRequest>,
 ) -> Result<Response, StatusCode>
@@ -4433,12 +4437,12 @@ where
 
     #[allow(clippy::redundant_closure)]
     let validation = tokio::task::spawn_blocking(move || {
-        sandboxes_sandbox_id_snapshots_post_validation(path_params, body)
+        sandboxes_sandbox_id_snapshots_post_validation(path_params, query_params, body)
     })
     .await
     .unwrap();
 
-    let Ok((path_params, body)) = validation else {
+    let Ok((path_params, query_params, body)) = validation else {
         return Response::builder()
             .status(StatusCode::BAD_REQUEST)
             .body(Body::from(validation.unwrap_err().to_string()))
@@ -4447,14 +4451,22 @@ where
 
     let result = api_impl
         .as_ref()
-        .sandboxes_sandbox_id_snapshots_post(&method, &host, &cookies, &claims, &path_params, &body)
+        .sandboxes_sandbox_id_snapshots_post(
+            &method,
+            &host,
+            &cookies,
+            &claims,
+            &path_params,
+            &query_params,
+            &body,
+        )
         .await;
 
     let mut response = Response::builder();
 
     let resp = match result {
                                             Ok(rsp) => match rsp {
-                                                apis::sandboxes::SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotRecordCreated
+                                                apis::sandboxes::SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedAndCommitted
                                                     (body)
                                                 => {
                                                   let mut response = response.status(201);

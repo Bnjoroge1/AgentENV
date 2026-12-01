@@ -12,8 +12,9 @@ use crate::snapshot::mock::write_mock_built_artifacts;
 use crate::snapshot::SandboxSnapshotManifest;
 use crate::snapshot::{
     CommittedSnapshot, ManagedLayer, OverlaybdLayerRef, SnapshotAlias, SnapshotCatalog, SnapshotId,
-    SnapshotPublishMetadata, SnapshotPublishSource, SnapshotRecord, SnapshotSource,
-    TemplateBuildErrorReason, SNAPSHOT_ARTIFACT_LAYOUT,
+    SnapshotPublicationInfo, SnapshotPublicationStatus, SnapshotPublishMetadata,
+    SnapshotPublishSource, SnapshotRecord, SnapshotSource, TemplateBuildErrorReason,
+    SNAPSHOT_ARTIFACT_LAYOUT,
 };
 use crate::types::ExtraDrive;
 
@@ -511,6 +512,77 @@ async fn resolve_rejects_missing_artifact_paths() {
         .await
         .expect_err("resolve should fail");
     assert!(matches!(err, RepositoryError::ArtifactNotFound { .. }));
+}
+
+/// A record whose publication has not committed must say so; "invalid
+/// repository request" reads as caller error and hides that the caller can
+/// simply wait.
+#[tokio::test]
+async fn resolve_reports_a_publishing_snapshot_as_still_publishing() {
+    let tempdir = TempDir::new().expect("tempdir should exist");
+    let cache = LocalArtifactCache::new(tempdir.path().join("cache"), None).expect("local cache");
+    let resolver = test_resolver(tempdir.path(), tempdir.path().join("runtime-cache"), cache);
+    let mut metadata = sample_metadata(SnapshotId::generate(), None);
+    metadata.source = SnapshotPublishSource::Sandbox {
+        source_sandbox_id: "sandbox-1".to_owned(),
+        source_sandbox_metadata: None,
+    };
+    let pending = Arc::new(SnapshotRecord::sandbox_publishing(&metadata, None));
+
+    let err = resolver
+        .resolve(pending)
+        .await
+        .expect_err("a publishing snapshot has nothing to run");
+    assert!(
+        matches!(&err, RepositoryError::SnapshotNotReady { .. }),
+        "unexpected error: {err:?}"
+    );
+    let message = err.to_string();
+    assert!(message.contains("still in progress"), "{message}");
+    assert!(!message.contains("invalid repository request"), "{message}");
+}
+
+/// A snapshot that never committed and one whose publication failed each get
+/// their own honest message.
+#[tokio::test]
+async fn resolve_reports_an_uncommitted_or_failed_snapshot_honestly() {
+    let tempdir = TempDir::new().expect("tempdir should exist");
+    let cache = LocalArtifactCache::new(tempdir.path().join("cache"), None).expect("local cache");
+    let resolver = test_resolver(tempdir.path(), tempdir.path().join("runtime-cache"), cache);
+
+    let mut uncommitted = ready_record(
+        sample_metadata(SnapshotId::generate(), None),
+        CommittedSnapshot::mock(),
+    );
+    uncommitted.committed = None;
+    let err = resolver
+        .resolve(Arc::new(uncommitted))
+        .await
+        .expect_err("an uncommitted snapshot has nothing to run");
+    assert!(matches!(&err, RepositoryError::SnapshotNotReady { .. }));
+    assert!(err.to_string().contains("never committed"), "{err}");
+
+    let mut failed = ready_record(
+        sample_metadata(SnapshotId::generate(), None),
+        CommittedSnapshot::mock(),
+    );
+    failed.committed = None;
+    failed.publication = Some(SnapshotPublicationInfo {
+        status: SnapshotPublicationStatus::Failed,
+        publisher_node_id: None,
+        started_at_unix_ms: Some(0),
+        finished_at_unix_ms: Some(1),
+        error: Some("upload died".to_string()),
+    });
+    let err = resolver
+        .resolve(Arc::new(failed))
+        .await
+        .expect_err("a failed publication has nothing to run");
+    assert!(matches!(&err, RepositoryError::SnapshotNotReady { .. }));
+    assert!(
+        err.to_string().contains("publication failed: upload died"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

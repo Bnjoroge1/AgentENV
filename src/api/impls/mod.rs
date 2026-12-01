@@ -171,9 +171,12 @@ impl ApiImpl {
             | RepositoryError::AliasNotFound { .. }
             | RepositoryError::ArtifactNotFound { .. }
             | RepositoryError::ManagedLayerNotFound { .. } => Self::error(404, err.to_string()),
+            // A snapshot that exists but is still publishing (or failed to)
+            // is a conflict with its state, not a malformed request.
             RepositoryError::AliasConflict { .. }
             | RepositoryError::VolumeNameConflict { .. }
-            | RepositoryError::IntegrityMismatch { .. } => Self::error(409, err.to_string()),
+            | RepositoryError::IntegrityMismatch { .. }
+            | RepositoryError::SnapshotNotReady { .. } => Self::error(409, err.to_string()),
             RepositoryError::Unsupported { .. } => Self::error(500, err.to_string()),
             RepositoryError::StoreUnavailable { .. } | RepositoryError::Backend { .. } => {
                 Self::internal_error(err)

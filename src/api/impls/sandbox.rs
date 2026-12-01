@@ -1190,9 +1190,14 @@ impl ApiImpl {
             }
             Err(err) => {
                 warn!(error = ?err, template_id = %body.template_id, "failed to load runnable snapshot");
-                return Ok(SandboxesPostResponse::Status500_ServerError(
-                    Self::snapshot_manager_error(&err),
-                ));
+                let error = Self::snapshot_manager_error(&err);
+                // A snapshot whose publication has not committed is a state
+                // conflict the caller can wait out, not a server failure.
+                return Ok(if error.code == 409 {
+                    SandboxesPostResponse::Status409_Conflict(error)
+                } else {
+                    SandboxesPostResponse::Status500_ServerError(error)
+                });
             }
         };
 
@@ -1689,6 +1694,50 @@ impl ApiImpl {
             }
         }
     }
+    /// Runs one capture's publication to completion: counts its upload, runs
+    /// the publish, and records a failure on the durable record so polls see
+    /// it even when nobody reads the returned error.
+    pub(crate) async fn run_snapshot_publication<F, P>(
+        &self,
+        timer: SandboxStageTimer,
+        metadata: SnapshotPublishMetadata,
+        publish: F,
+    ) -> crate::repository::RepositoryResult<SnapshotRecord>
+    where
+        F: FnOnce(Arc<SnapshotManager>, SnapshotPublishMetadata) -> P,
+        P: Future<Output = crate::repository::RepositoryResult<SnapshotRecord>>,
+    {
+        let snapshot_id = metadata.id.clone();
+        let upload = self.snapshot_manager.track_publication(&snapshot_id);
+        // The publication's stage span joins the request's trace by context,
+        // not by tracing parenting: a tracing child would hold the request's
+        // span open in the registry until the upload finishes, long after the
+        // request answered `201`.
+        let publish_span = timer.detached_stage_span("publish");
+        let result = crate::operation::scope_upload(
+            upload,
+            timer.time_in_span(
+                "publish",
+                publish_span,
+                publish(Arc::clone(&self.snapshot_manager), metadata),
+            ),
+        )
+        .await;
+        if let Err(err) = &result {
+            warn!(snapshot_id = %snapshot_id, error = %err, "snapshot publication failed");
+            if let Err(mark) = self
+                .snapshot_manager
+                .fail_publication(&snapshot_id, err.to_string())
+                .await
+            {
+                warn!(snapshot_id = %snapshot_id, error = %mark, "failed to record snapshot publication failure");
+            }
+        }
+        self.snapshot_manager
+            .finish_publication_tracking(&snapshot_id);
+        result
+    }
+
     /// Runs one committed capture's publication in a task detached from the
     /// request: dropping the returned handle (or the HTTP connection behind
     /// it) never cancels the publish. Failures land on the durable record
@@ -1704,35 +1753,76 @@ impl ApiImpl {
         F: FnOnce(Arc<SnapshotManager>, SnapshotPublishMetadata) -> P + Send + 'static,
         P: Future<Output = crate::repository::RepositoryResult<SnapshotRecord>> + Send + 'static,
     {
-        let snapshot_manager = Arc::clone(&self.snapshot_manager);
-        let snapshot_id = metadata.id.clone();
-        let upload = snapshot_manager.track_publication(&snapshot_id);
-        // The publication's stage span joins the request's trace by context,
-        // not by tracing parenting: a tracing child would hold the request's
-        // span open in the registry until the upload finishes, long after the
-        // request answered `201`.
-        let publish_span = timer.detached_stage_span("publish");
+        let api = self.clone();
         tokio::spawn(async move {
-            let result = crate::operation::scope_upload(
-                upload,
-                timer.time_in_span(
-                    "publish",
-                    publish_span,
-                    publish(Arc::clone(&snapshot_manager), metadata),
-                ),
-            )
-            .await;
-            if let Err(err) = result {
-                warn!(snapshot_id = %snapshot_id, error = %err, "snapshot publication failed");
-                if let Err(mark) = snapshot_manager
-                    .fail_publication(&snapshot_id, err.to_string())
+            let _ = api.run_snapshot_publication(timer, metadata, publish).await;
+        })
+    }
+
+    /// Runs a publication in a task and waits for it. A client that
+    /// disconnects stops waiting, but the upload and its commit still finish:
+    /// the default "publish then use" request never cancels work it started.
+    async fn publish_snapshot_before_answering<F, P>(
+        &self,
+        timer: SandboxStageTimer,
+        metadata: SnapshotPublishMetadata,
+        publish: F,
+    ) -> crate::repository::RepositoryResult<SnapshotRecord>
+    where
+        F: FnOnce(Arc<SnapshotManager>, SnapshotPublishMetadata) -> P + Send + 'static,
+        P: Future<Output = crate::repository::RepositoryResult<SnapshotRecord>> + Send + 'static,
+    {
+        let snapshot_id = metadata.id.clone();
+        let api = self.clone();
+        let publication =
+            tokio::spawn(
+                async move { api.run_snapshot_publication(timer, metadata, publish).await },
+            );
+        match publication.await {
+            Ok(result) => result,
+            Err(join) => {
+                let error =
+                    crate::repository::RepositoryError::backend("join snapshot publication", join);
+                warn!(snapshot_id = %snapshot_id, error = %error, "snapshot publication task ended without a result");
+                if let Err(mark) = self
+                    .snapshot_manager
+                    .fail_publication(&snapshot_id, error.to_string())
                     .await
                 {
                     warn!(snapshot_id = %snapshot_id, error = %mark, "failed to record snapshot publication failure");
                 }
+                Err(error)
             }
-            snapshot_manager.finish_publication_tracking(&snapshot_id);
-        })
+        }
+    }
+
+    /// Writes the durable pending record a capture's publication is tracked
+    /// by, before any layer uploads. Polls answer `publishing` from it, and a
+    /// failure lands on it; the alias is bound only when the publication
+    /// commits.
+    async fn begin_snapshot_publication(
+        &self,
+        timer: &SandboxStageTimer,
+        sandbox_id: &SandboxId,
+        metadata: &SnapshotPublishMetadata,
+    ) -> Result<SnapshotRecord, models::Error> {
+        match timer
+            .time(
+                "begin_publication",
+                self.snapshot_manager.begin_publication(metadata),
+            )
+            .await
+        {
+            Ok(record) => Ok(record),
+            Err(err) => {
+                let error =
+                    Self::bad_request_for_repository_build_error(&err).unwrap_or_else(|| {
+                        warn!(error = ?err, %sandbox_id, "failed to open snapshot publication");
+                        Self::error(500, err.to_string())
+                    });
+                Err(error)
+            }
+        }
     }
 }
 
@@ -2872,6 +2962,7 @@ impl Sandboxes<()> for ApiImpl {
         _cookies: &CookieJar,
         _claims: &Self::Claims,
         path_params: &models::SandboxesSandboxIdSnapshotsPostPathParams,
+        query_params: &models::SandboxesSandboxIdSnapshotsPostQueryParams,
         body: &models::SandboxSnapshotRequest,
     ) -> Result<SandboxesSandboxIdSnapshotsPostResponse, ()> {
         let timer = SandboxStageTimer::new("snapshot");
@@ -2961,46 +3052,80 @@ impl Sandboxes<()> for ApiImpl {
             custom_extension_params: capture.metadata.custom_extension_params.clone(),
         };
 
-        // Write the durable record the publication is tracked by before it
-        // starts, then detach the upload: the request answers `publishing`
-        // while the publish task runs to completion regardless of whether the
-        // client is still connected.
-        let pending = match timer
-            .time(
-                "begin_publication",
-                self.snapshot_manager.begin_publication(&publish_metadata),
-            )
+        let captured_snapshot = capture.captured_snapshot;
+        if query_params.r#async == Some(true) {
+            // Write the durable record the publication is tracked by before it
+            // starts, then detach the upload: the request answers `publishing`
+            // while the publish task runs to completion regardless of whether
+            // the client is still connected.
+            let pending = match self
+                .begin_snapshot_publication(&timer, &sandbox_id, &publish_metadata)
+                .await
+            {
+                Ok(record) => record,
+                Err(error) => {
+                    return Ok(Self::client_or_server_response(
+                        error,
+                        SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest,
+                        SandboxesSandboxIdSnapshotsPostResponse::Status500_ServerError,
+                    ));
+                }
+            };
+            self.spawn_snapshot_publication(
+                timer,
+                publish_metadata,
+                move |snapshot_manager, metadata| async move {
+                    crate::sandbox::publish_captured(&snapshot_manager, metadata, captured_snapshot)
+                        .await
+                },
+            );
+            return Ok(
+                SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedAndCommitted(
+                    models::SnapshotInfo::from(pending),
+                ),
+            );
+        }
+
+        // Default: publish then use. The caller may start a sandbox from the
+        // snapshot, or from its alias, as soon as this answers, so wait for
+        // the commit instead of handing back a record whose layers are still
+        // uploading. `async=true` opts into the publishing record above.
+        if let Err(error) = self
+            .begin_snapshot_publication(&timer, &sandbox_id, &publish_metadata)
             .await
         {
-            Ok(record) => record,
+            return Ok(Self::client_or_server_response(
+                error,
+                SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest,
+                SandboxesSandboxIdSnapshotsPostResponse::Status500_ServerError,
+            ));
+        }
+        let published = self
+            .publish_snapshot_before_answering(
+                timer,
+                publish_metadata,
+                move |snapshot_manager, metadata| async move {
+                    crate::sandbox::publish_captured(&snapshot_manager, metadata, captured_snapshot)
+                        .await
+                },
+            )
+            .await;
+        match published {
+            Ok(record) => Ok(
+                SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedAndCommitted(
+                    models::SnapshotInfo::from(record),
+                ),
+            ),
             Err(err) => {
-                let error =
-                    Self::bad_request_for_repository_build_error(&err).unwrap_or_else(|| {
-                        warn!(error = ?err, %sandbox_id, "failed to open snapshot publication");
-                        Self::error(500, err.to_string())
-                    });
-                return Ok(Self::client_or_server_response(
+                let error = Self::bad_request_for_repository_build_error(&err)
+                    .unwrap_or_else(|| Self::error(500, err.to_string()));
+                Ok(Self::client_or_server_response(
                     error,
                     SandboxesSandboxIdSnapshotsPostResponse::Status400_BadRequest,
                     SandboxesSandboxIdSnapshotsPostResponse::Status500_ServerError,
-                ));
+                ))
             }
-        };
-        let captured_snapshot = capture.captured_snapshot;
-        self.spawn_snapshot_publication(
-            timer,
-            publish_metadata,
-            move |snapshot_manager, metadata| async move {
-                crate::sandbox::publish_captured(&snapshot_manager, metadata, captured_snapshot)
-                    .await
-            },
-        );
-
-        Ok(
-            SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotRecordCreated(
-                models::SnapshotInfo::from(pending),
-            ),
-        )
+        }
     }
 
     async fn sandboxes_sandbox_id_refreshes_post(
@@ -4842,17 +4967,19 @@ mod async_operation_tests {
                 &models::SandboxesSandboxIdSnapshotsPostPathParams {
                     sandbox_id: operation.sandbox_id.clone(),
                 },
+                &models::SandboxesSandboxIdSnapshotsPostQueryParams { r#async: None },
                 &models::SandboxSnapshotRequest { name: None },
             )
             .await
             .expect("handler");
-        let SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotRecordCreated(info) =
+        let SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedAndCommitted(info) =
             response
         else {
             panic!("expected the snapshot record to be created");
         };
 
-        // The pending record is written before the 201 answers, so it is readable now.
+        // The default publication commits before the 201 answers, so the
+        // snapshot is readable and resolvable now.
         let record = api
             .snapshot_manager
             .get(&info.snapshot_id)
@@ -4886,6 +5013,53 @@ mod async_operation_tests {
                 .map(String::as_str),
             Some("run-1")
         );
+        Ok(())
+    }
+
+    /// The default snapshot publication answers only after the commit, so the
+    /// caller can start the snapshot (or its alias) immediately with no poll.
+    #[tokio::test]
+    async fn snapshot_create_commits_before_it_answers() -> Result<()> {
+        let (_root, api) = api_with(Arc::new(MockBehavior::new())).await?;
+        let operation = accepted(create_async(&api, &template_body(None)).await);
+        until_finished(&api, &operation.sandbox_id).await;
+
+        let response = api
+            .sandboxes_sandbox_id_snapshots_post(
+                &Method::POST,
+                &host(),
+                &CookieJar::new(),
+                &Claims,
+                &models::SandboxesSandboxIdSnapshotsPostPathParams {
+                    sandbox_id: operation.sandbox_id.clone(),
+                },
+                &models::SandboxesSandboxIdSnapshotsPostQueryParams { r#async: None },
+                &models::SandboxSnapshotRequest {
+                    name: Some("ready-now".to_string()),
+                },
+            )
+            .await
+            .expect("handler");
+        let SandboxesSandboxIdSnapshotsPostResponse::Status201_SnapshotCreatedAndCommitted(info) =
+            response
+        else {
+            panic!("expected the snapshot to be created");
+        };
+        assert_eq!(info.status, models::SnapshotStatus::Ready);
+        assert_eq!(info.names, vec!["ready-now".to_string()]);
+        let snapshot_id = SnapshotId::parse(&info.snapshot_id).expect("snapshot ids are UUIDs");
+        assert_eq!(
+            api.snapshot_manager
+                .resolve_committed_alias("ready-now")
+                .await?,
+            Some(snapshot_id.clone())
+        );
+        let runnable = api
+            .snapshot_manager
+            .load_runnable("ready-now")
+            .await?
+            .expect("the committed snapshot resolves without waiting");
+        assert_eq!(runnable.record().id, snapshot_id);
         Ok(())
     }
 

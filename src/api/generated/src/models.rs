@@ -263,6 +263,15 @@ pub struct SandboxesSandboxIdSnapshotsPostPathParams {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct SandboxesSandboxIdSnapshotsPostQueryParams {
+    /// Opt in to an asynchronous snapshot publication. With `async=true` the request returns `201` with the snapshot record in `publishing` as soon as the capture is recorded, while the layers upload in the background; poll `GET /snapshots/{snapshotID}` until `status` is `ready` or `failed`. Without the flag the request blocks until the publication commits, and the alias is bound only then, so the snapshot it returns can be started immediately.
+    #[serde(rename = "async")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#async: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct SandboxesSandboxIdTimeoutPostPathParams {
     pub sandbox_id: String,
 }

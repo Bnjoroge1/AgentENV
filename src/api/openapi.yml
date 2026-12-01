@@ -47,6 +47,21 @@ components:
         it. Without the flag the request blocks until the sandbox is up, as
         before. A request that has nothing to wait for (a connect to a sandbox
         that is already running) answers as it always did.
+    asyncSnapshotPublication:
+      name: async
+      in: query
+      required: false
+      schema:
+        type: boolean
+        default: false
+      description: >
+        Opt in to an asynchronous snapshot publication. With `async=true` the
+        request returns `201` with the snapshot record in `publishing` as soon
+        as the capture is recorded, while the layers upload in the background;
+        poll `GET /snapshots/{snapshotID}` until `status` is `ready` or
+        `failed`. Without the flag the request blocks until the publication
+        commits, and the alias is bound only then, so the snapshot it returns
+        can be started immediately.
     templateID:
       name: templateID
       in: path
@@ -3759,7 +3774,17 @@ paths:
   /sandboxes/{sandboxID}/snapshots:
     post:
       summary: Create snapshot
-      description: Create a persistent snapshot from the sandbox's current state. Snapshots can be used to create new sandboxes and persist beyond the original sandbox's lifetime. The response returns as soon as the snapshot record is created, while layers upload in the background; the returned `status` is `publishing`. Poll `GET /snapshots/{snapshotID}` until `status` becomes `ready` or `failed`.
+      description: >
+        Create a persistent snapshot from the sandbox's current state.
+        Snapshots can be used to create new sandboxes and persist beyond the
+        original sandbox's lifetime. Without `async=true` the request blocks
+        until the publication commits, so the returned snapshot (and its
+        alias) can be started immediately. With `async=true` it returns as
+        soon as the snapshot record is created, while layers upload in the
+        background; the returned `status` is `publishing`, and the alias is
+        bound only when the publication commits. Poll
+        `GET /snapshots/{snapshotID}` until `status` becomes `ready` or
+        `failed`.
       tags: [sandboxes]
       security:
         - ApiKeyAuth: []
@@ -3769,6 +3794,7 @@ paths:
           AdminTeamAuth: []
       parameters:
         - $ref: "#/components/parameters/sandboxID"
+        - $ref: "#/components/parameters/asyncSnapshotPublication"
       requestBody:
         required: true
         content:
@@ -3777,7 +3803,7 @@ paths:
               $ref: "#/components/schemas/SandboxSnapshotRequest"
       responses:
         "201":
-          description: Snapshot record created; publication runs in the background (status `publishing`). Poll GET /snapshots/{snapshotID} until `ready` or `failed`.
+          description: Snapshot created and committed, or (with `async=true`) its record created with the publication running in the background (status `publishing`). Poll GET /snapshots/{snapshotID} until `ready` or `failed`.
           content:
             application/json:
               schema:
