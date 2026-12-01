@@ -890,9 +890,12 @@ mod tests {
     async fn vmm_rss_reads_the_identified_process() -> Result<()> {
         let temp = tempdir()?;
         let mut instance = FirecrackerInstance::new(temp.path().to_path_buf());
+        // The trailing `:` keeps `sh` from exec'ing `sleep`: an exec would
+        // replace the child's command line, dropping `--api-sock` and with it
+        // the attribution this test measures.
         let child = Command::new("sh")
             .arg("-c")
-            .arg("sleep 60")
+            .arg("sleep 60; :")
             .arg("--api-sock")
             .arg(&instance.socket_path)
             .kill_on_drop(true)
