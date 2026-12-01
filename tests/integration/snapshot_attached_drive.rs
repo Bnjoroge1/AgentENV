@@ -206,6 +206,7 @@ async fn publish_capture(
         custom_extension_params: None,
     };
 
+    snapshot_manager.begin_publication(&metadata).await?;
     Ok(agentenv::sandbox::publish_captured(snapshot_manager, metadata, captured).await?)
 }
 

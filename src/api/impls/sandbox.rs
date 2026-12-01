@@ -8,7 +8,7 @@ use axum_extra::extract::CookieJar;
 use headers::Host;
 use http::Method;
 
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
 use uuid::Uuid;
 
 use crate::cfg::ConfigManager;
@@ -1754,9 +1754,16 @@ impl ApiImpl {
         P: Future<Output = crate::repository::RepositoryResult<SnapshotRecord>> + Send + 'static,
     {
         let api = self.clone();
-        tokio::spawn(async move {
-            let _ = api.run_snapshot_publication(timer, metadata, publish).await;
-        })
+        // `tokio::spawn` does not carry the tracing context. Without it the
+        // detached publish span adopts no parent, so the sampler treats it as
+        // a root and drops it even when the request's trace is sampled.
+        let parent = tracing::Span::current();
+        tokio::spawn(
+            async move {
+                let _ = api.run_snapshot_publication(timer, metadata, publish).await;
+            }
+            .instrument(parent),
+        )
     }
 
     /// Runs a publication in a task and waits for it. A client that
@@ -1774,10 +1781,13 @@ impl ApiImpl {
     {
         let snapshot_id = metadata.id.clone();
         let api = self.clone();
-        let publication =
-            tokio::spawn(
-                async move { api.run_snapshot_publication(timer, metadata, publish).await },
-            );
+        // See `spawn_snapshot_publication`: the spawned task must inherit the
+        // handler's tracing context for the publish span to join the trace.
+        let parent = tracing::Span::current();
+        let publication = tokio::spawn(
+            async move { api.run_snapshot_publication(timer, metadata, publish).await }
+                .instrument(parent),
+        );
         match publication.await {
             Ok(result) => result,
             Err(join) => {

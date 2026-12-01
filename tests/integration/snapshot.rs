@@ -79,9 +79,7 @@ async fn publish_captured_snapshot_for_test(
     source_sandbox_id: SandboxId,
     captured_snapshot: CapturedSandboxSnapshot,
 ) -> Result<SnapshotRecord> {
-    Ok(agentenv::sandbox::publish_captured(
-        snapshot_manager,
-        SnapshotPublishMetadata {
+    let metadata = SnapshotPublishMetadata {
             build_source: None,
             id: SnapshotId::generate(),
             alias: Some(SnapshotAlias::parse(alias)?),
@@ -101,10 +99,9 @@ async fn publish_captured_snapshot_for_test(
             image_configs: agentenv::types::ImageConfigs::new(),
             volume_snapshots: Vec::new(),
             custom_extension_params: None,
-        },
-        captured_snapshot,
-    )
-    .await?)
+    };
+    snapshot_manager.begin_publication(&metadata).await?;
+    Ok(agentenv::sandbox::publish_captured(snapshot_manager, metadata, captured_snapshot).await?)
 }
 
 struct DeterministicRng {
