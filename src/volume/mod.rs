@@ -1531,6 +1531,13 @@ impl VolumeManager {
         reference: &str,
     ) -> Result<VolumeRecord, VolumeError> {
         let mut parent = self.get(reference).await?;
+        // A read-only volume's backing is already published and shared: a
+        // snapshot references those layers as they are. Publishing here tried
+        // to replace an immutable backing and failed the whole snapshot with
+        // "must enter uploading state before replacing its backing".
+        if parent.mode == VolumeMode::ReadOnly {
+            return Ok(parent);
+        }
         // A running sandbox restacks its volume upper into this same local
         // image config before capture. Publish that latest state before making
         // the logical volume snapshot.
