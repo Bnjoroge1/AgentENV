@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use overlaybd::layer_metadata::read_overlaybd_layer_uuid;
 use serde_json::Value;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tracing::{debug, info, warn};
 
 use super::gc::{
@@ -25,8 +25,8 @@ use super::graph::{
 };
 use super::source_config::{
     read_source_image_metadata, source_image_config_filename, source_image_config_is_usable,
-    source_image_metadata_path_for_config_path, write_json_atomic, ImageCacheSourceImageKey,
-    SourceImageCache, SourceImageLock,
+    source_image_metadata_path_for_config_path, write_bytes_atomic, write_json_atomic,
+    ImageCacheSourceImageKey, SourceImageCache, SourceImageLock,
 };
 use super::store::{CachedImageConfig, OverlaybdLayerLocation};
 use crate::cfg::{AppConfig, ResolvedImageCacheConfig};
@@ -196,28 +196,70 @@ impl ImageCacheService {
         Ok(())
     }
 
-    async fn commit_store_hard_commits_from_config_paths(
+    /// Source-image config id when `path` names a config in the cache config
+    /// directory. Runtime-materialized configs (snapshot images, volume
+    /// backings) live elsewhere and are owned by their materializer, not the
+    /// source-config metadata graph.
+    fn source_config_id_for_path(&self, path: &Path) -> Option<ImageCacheConfigId> {
+        if !path_is_inside(path, &self.config_dir) {
+            return None;
+        }
+        ImageCacheConfigId::from_config_path(path).ok()
+    }
+
+    /// Cache-owned commit refs of runtime-materialized configs. These paths are
+    /// not part of the metadata graph, so the only source is the config itself.
+    async fn runtime_config_hard_commits(
         &self,
-        config_paths: impl IntoIterator<Item = PathBuf>,
+        config_paths: Vec<PathBuf>,
         context: &'static str,
     ) -> Result<BTreeSet<HardCommitId>> {
+        if config_paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
         let commit_store = self.commit_store.clone();
-        let config_paths = config_paths.into_iter().collect::<Vec<_>>();
         tokio::task::spawn_blocking(move || {
             let mut objects = BTreeSet::new();
             for config_path in config_paths {
-                objects.extend(
+                for digest in
                     ImageCacheMetadataStore::commit_store_hard_commit_digests_from_config_path(
                         &config_path,
                         &commit_store,
                     )
-                    .with_context(|| format!("{context} {}", config_path.display()))?,
-                );
+                    .with_context(|| format!("{context} {}", config_path.display()))?
+                {
+                    objects.insert(digest);
+                }
             }
             Ok(objects)
         })
         .await
         .context("join image-cache config parse")?
+    }
+
+    /// Cache-owned commit refs for a set of config paths: source configs are
+    /// answered from metadata, runtime configs by parsing their file.
+    async fn hard_commit_refs_for_config_paths(
+        &self,
+        config_paths: impl IntoIterator<Item = PathBuf>,
+        context: &'static str,
+    ) -> Result<BTreeSet<HardCommitId>> {
+        let (source_paths, runtime_paths): (Vec<_>, Vec<_>) = config_paths
+            .into_iter()
+            .partition(|path| self.source_config_id_for_path(path).is_some());
+        let mut refs = BTreeSet::new();
+        if !source_paths.is_empty() {
+            let metadata = self.metadata_store().await?;
+            for path in source_paths {
+                let config_id = ImageCacheConfigId::from_config_path(&path)?;
+                refs.extend(metadata.config_refs(&config_id).await?);
+            }
+        }
+        refs.extend(
+            self.runtime_config_hard_commits(runtime_paths, context)
+                .await?,
+        );
+        Ok(refs)
     }
 
     async fn record_source_config_refs_from_config_path(
@@ -379,10 +421,11 @@ impl ImageCacheService {
         &self,
         owner: ImageCacheHoldOwner,
         refs: BTreeSet<HardCommitId>,
+        configs: BTreeSet<ImageCacheConfigId>,
     ) -> Result<()> {
         self.metadata_store()
             .await?
-            .create_or_replace_hold(&owner, &refs)
+            .create_or_replace_hold(&owner, &refs, &configs)
             .await
     }
 
@@ -448,24 +491,35 @@ impl ImageCacheService {
             .into_iter()
             .map(HardCommitId::new)
             .collect::<Result<BTreeSet<_>>>()?;
-        image_cache
-            .create_or_replace_hold(owner.clone(), digests.clone())
-            .await?;
-        Ok(ImageCacheOperationHold {
-            image_cache,
-            owner,
-            digests,
+        let mutation = Arc::new(AsyncMutex::new(()));
+        let hold = ImageCacheOperationHold {
+            image_cache: Arc::clone(&image_cache),
+            owner: owner.clone(),
+            digests: digests.clone(),
+            configs: BTreeSet::new(),
             attempted_p2p_lookups: BTreeSet::new(),
             materialized: true,
             released: false,
+            mutation: Arc::clone(&mutation),
+        };
+        // The guard exists before the write is awaited, so a cancelled caller
+        // drops it and its Drop releases whatever the spawned write persists,
+        // ordered behind the write by `mutation`.
+        tokio::spawn(async move {
+            let _guard = mutation.lock_owned().await;
+            image_cache
+                .create_or_replace_hold(owner, digests, BTreeSet::new())
+                .await
         })
+        .await
+        .context("join image-cache hold task")??;
+        Ok(hold)
     }
 
-    /// Protect every cache-owned commit an in-flight build still needs. The
-    /// build's conversion hold covers the window before its source config is
-    /// published; this hold covers the rest, including capacity eviction of
-    /// that config while the build runs. Callers keep the returned hold until
-    /// the build publishes or fails.
+    /// Protect every cache-owned commit an in-flight build still needs, and
+    /// lease its source config so capacity eviction cannot remove the file the
+    /// build mounts. Callers keep the returned hold until the build publishes
+    /// or fails.
     pub(crate) async fn begin_build_image_hold(
         self: &Arc<Self>,
         build_id: &str,
@@ -485,46 +539,153 @@ impl ImageCacheService {
             image_cache: Arc::clone(self),
             owner: Self::next_operation_hold_owner(operation)?,
             digests: BTreeSet::new(),
+            configs: BTreeSet::new(),
             attempted_p2p_lookups: BTreeSet::new(),
             materialized: false,
             released: false,
+            mutation: Arc::new(AsyncMutex::new(())),
         })
     }
 
-    /// Hold cache-owned commit-store `file=` commits from these configs; skip
-    /// recoverable `dir=` layers and runtime-owned local files. Callers fail
-    /// closed on commit-store descriptor errors.
-    async fn acquire_hold_for_config_paths(
+    /// Hold the protection for these config paths: their cache-owned commits
+    /// and, for source configs, the config file itself. Source config refs and
+    /// bytes come from metadata; the file is rebuilt for the mount window when
+    /// eviction or an out-of-band delete removed it. Runtime-materialized
+    /// configs outside the cache are read from their file, which no cache
+    /// eviction touches. Callers fail closed on commit-store descriptor errors
+    /// in a runtime config.
+    async fn acquire_protection(
+        self: &Arc<Self>,
+        owner: &ImageCacheHoldOwner,
+        config_paths: Vec<PathBuf>,
+    ) -> Result<(BTreeSet<HardCommitId>, BTreeSet<ImageCacheConfigId>)> {
+        let mut paths = config_paths;
+        paths.sort_by_key(|path| stable_path_identity(path));
+        paths.dedup();
+
+        // Locks are taken in stable order and held across the metadata lease
+        // write, so eviction cannot remove a config between the lease and the
+        // mount that uses it.
+        let mut locks = Vec::new();
+        let mut configs = BTreeSet::new();
+        let mut runtime_paths = Vec::new();
+        for path in paths {
+            match self.source_config_id_for_path(&path) {
+                Some(config_id) => {
+                    locks.push(self.source_images.acquire_lock(&path).await);
+                    configs.insert(config_id);
+                }
+                None => runtime_paths.push(path),
+            }
+        }
+
+        let metadata = self.metadata_store().await?;
+        let mut refs = self
+            .runtime_config_hard_commits(runtime_paths, "parse image-cache hold config")
+            .await?;
+        for config_id in &configs {
+            let config_path = self.config_dir.join(config_id.as_str());
+            if !tokio::fs::metadata(&config_path)
+                .await
+                .is_ok_and(|file| file.is_file())
+            {
+                // Eviction removed the file after the caller resolved it. Its
+                // recorded bytes are authoritative; rebuild the file and re-root
+                // its refs before taking the lease, all under the config lock.
+                self.restore_source_config_file(config_id, metadata).await?;
+                self.record_source_config_refs_from_config_path(&config_path)
+                    .await?;
+            } else {
+                metadata.ensure_config_blob(config_id, &config_path).await?;
+            }
+            refs.extend(metadata.config_refs(config_id).await?);
+        }
+        metadata
+            .create_or_replace_hold(owner, &refs, &configs)
+            .await?;
+        drop(locks);
+        Ok((refs, configs))
+    }
+
+    /// Rebuild a source config file from its recorded metadata copy. Holding
+    /// the per-config lock keeps eviction from racing the rewrite.
+    async fn restore_source_config_file(
         &self,
+        config_id: &ImageCacheConfigId,
+        metadata: &ImageCacheMetadataStore,
+    ) -> Result<()> {
+        let config_path = self.config_dir.join(config_id.as_str());
+        match tokio::fs::metadata(&config_path).await {
+            Ok(file) if file.is_file() => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("stat image config {}", config_path.display()))
+            }
+        }
+        let Some(bytes) = metadata.config_blob(config_id).await? else {
+            bail!(
+                "image config {} is missing and has no recorded copy",
+                config_path.display()
+            );
+        };
+        self.ensure_layout().await?;
+        write_bytes_atomic(&config_path, &bytes, "image config").await?;
+        debug!(
+            config = %config_path.display(),
+            "restored image cache source config from metadata"
+        );
+        Ok(())
+    }
+
+    /// Hold config paths directly, without the guard `protect` wraps around
+    /// the write.
+    #[cfg(test)]
+    async fn acquire_hold_for_config_paths(
+        self: &Arc<Self>,
         owner: ImageCacheHoldOwner,
         config_paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<()> {
-        let refs = self
-            .commit_store_hard_commits_from_config_paths(
-                config_paths,
-                "parse image-cache hold config",
-            )
-            .await?;
-        if refs.is_empty() {
-            return Ok(());
-        }
-        self.create_or_replace_hold(owner, refs).await
+        self.acquire_protection(&owner, config_paths.into_iter().collect())
+            .await
+            .map(|_| ())
     }
 
     // --- Liveness-facing facade: hold owner/key encoding stays internal here, so
     // callers describe only a namespace, an opaque owner id, and the neutral
     // image config paths whose cache-owned commit-store refs should be protected.
 
-    /// Protect the cache-owned commit-store refs an owner opens, in `namespace`.
+    /// Lease the cache-owned commits and source config files an owner opens, in
+    /// `namespace`. Cancelling this future releases a partially written lease.
     pub(crate) async fn protect(
-        &self,
+        self: &Arc<Self>,
         namespace: HoldNamespace,
         owner_id: &str,
         image_config_paths: Vec<PathBuf>,
     ) -> Result<()> {
         let owner = ImageCacheHoldOwner::new(namespace.as_str(), owner_id.to_string())?;
-        self.acquire_hold_for_config_paths(owner, image_config_paths)
-            .await
+        if image_config_paths.is_empty() {
+            return Ok(());
+        }
+        let mutation = Arc::new(AsyncMutex::new(()));
+        let completion = HoldWriteCompletion {
+            mutation: Arc::clone(&mutation),
+            image_cache: Arc::clone(self),
+            owner: owner.clone(),
+            armed: true,
+        };
+        let image_cache = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = mutation.lock_owned().await;
+            image_cache
+                .acquire_protection(&owner, image_config_paths)
+                .await
+        })
+        .await
+        .context("join image-cache protection task")??;
+        completion.disarm();
+        Ok(())
     }
 
     pub(crate) async fn release_protection_best_effort(
@@ -706,7 +867,7 @@ impl ImageCacheService {
         for (sandbox_id, image_config_paths) in running {
             let owner = ImageCacheHoldOwner::new(RUNTIME_HOLD_NAMESPACE, sandbox_id)?;
             for object in self
-                .commit_store_hard_commits_from_config_paths(
+                .hard_commit_refs_for_config_paths(
                     image_config_paths,
                     "parse live runtime image config",
                 )
@@ -1126,6 +1287,31 @@ impl ImageCacheService {
                 return;
             }
         }
+        // A runtime, paused or build hold leases the config itself; deleting
+        // it here would break a mount that already resolved the path. Pins
+        // take the same per-config lock, so this check cannot race one.
+        match metadata.config_hold_referrers(config_id).await {
+            Ok(holders) if !holders.is_empty() => {
+                debug!(
+                    config = %config_path.display(),
+                    holders = holders.len(),
+                    "skipping held source image config eviction"
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    config = %config_path.display(),
+                    error = %error,
+                    "failed to check source image config holds"
+                );
+                return;
+            }
+        }
+        // Remove the file before its metadata: if this process dies between
+        // the two steps, the next rebuild drops the stale refs instead of
+        // leaving commits rooted by a config that can never be mounted.
         if let Err(error) = tokio::fs::remove_file(&config_path).await {
             if error.kind() != std::io::ErrorKind::NotFound {
                 warn!(
@@ -1346,9 +1532,14 @@ pub(crate) struct ImageCacheOperationHold {
     image_cache: Arc<ImageCacheService>,
     owner: ImageCacheHoldOwner,
     digests: BTreeSet<HardCommitId>,
+    configs: BTreeSet<ImageCacheConfigId>,
     attempted_p2p_lookups: BTreeSet<P2pArtifactKey>,
     materialized: bool,
     released: bool,
+    /// Serializes this hold's metadata mutations with its release, so a
+    /// cancelled acquisition cannot have its release overtaken by the write
+    /// it was waiting on.
+    mutation: Arc<AsyncMutex<()>>,
 }
 
 impl ImageCacheOperationHold {
@@ -1357,47 +1548,52 @@ impl ImageCacheOperationHold {
     }
 
     /// Extend the hold with every cache-owned commit these image configs
-    /// reference. Configs without cache-owned lowers (repository-backed or
-    /// registry-backed layers) add nothing and leave the hold unmaterialized.
+    /// reference and lease the source configs themselves. Configs without
+    /// cache-owned lowers still lease their file so capacity eviction cannot
+    /// remove it before the mount.
     ///
-    /// Not cancellation-safe: `materialized` is only set after the awaited
-    /// metadata write returns, so dropping this future mid-write can persist a
-    /// hold that the guard still believes is unmaterialized and therefore never
-    /// releases. The current wiring has no cancellation path that aborts it
-    /// while the server keeps running; a stranded hold is removed by the next
-    /// startup reconcile.
+    /// Cancellation-safe: the lease is marked materialized and written from a
+    /// spawned task before the guard is awaited. A cancelled caller drops the
+    /// guard, which releases the owner after the still-running write, in
+    /// `mutation` order.
     pub(crate) async fn hold_config_paths(
         &mut self,
         image_config_paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<()> {
-        let refs = self
-            .image_cache
-            .commit_store_hard_commits_from_config_paths(
-                image_config_paths,
-                "parse image-cache hold config",
-            )
-            .await?;
-        let mut changed = false;
-        for digest in refs {
-            changed |= self.digests.insert(digest);
+        let config_paths: Vec<PathBuf> = image_config_paths.into_iter().collect();
+        if config_paths.is_empty() {
+            return Ok(());
         }
-        if changed {
-            self.image_cache
-                .create_or_replace_hold(self.owner.clone(), self.digests.clone())
-                .await?;
-            self.materialized = true;
-        }
+        self.materialized = true;
+        let image_cache = Arc::clone(&self.image_cache);
+        let owner = self.owner.clone();
+        let mutation = Arc::clone(&self.mutation);
+        let (digests, configs) = tokio::spawn(async move {
+            let _guard = mutation.lock_owned().await;
+            image_cache.acquire_protection(&owner, config_paths).await
+        })
+        .await
+        .context("join image-cache protection task")??;
+        self.digests.extend(digests);
+        self.configs.extend(configs);
         Ok(())
     }
 
-    pub(crate) async fn release_best_effort(mut self, reason: &str) {
+    pub(crate) async fn release_best_effort(mut self, reason: &'static str) {
         self.released = true;
         if !self.materialized {
             return;
         }
-        self.image_cache
-            .release_hold_best_effort(&self.owner, reason)
-            .await;
+        let image_cache = Arc::clone(&self.image_cache);
+        let owner = self.owner.clone();
+        let mutation = Arc::clone(&self.mutation);
+        // Ordered behind any in-flight lease write, and it keeps running when
+        // the caller is cancelled while awaiting.
+        let _ = tokio::spawn(async move {
+            let _guard = mutation.lock_owned().await;
+            image_cache.release_hold_best_effort(&owner, reason).await;
+        })
+        .await;
     }
 
     fn commit_dir(&self, commit_digest: &str) -> PathBuf {
@@ -1428,12 +1624,23 @@ impl ImageCacheOperationHold {
 
     async fn protect_hard_commit(&mut self, digest: &str) -> Result<()> {
         let digest = HardCommitId::new(digest)?;
-        if self.digests.insert(digest) {
-            self.image_cache
-                .create_or_replace_hold(self.owner.clone(), self.digests.clone())
-                .await?;
-            self.materialized = true;
+        if !self.digests.insert(digest) {
+            return Ok(());
         }
+        self.materialized = true;
+        let image_cache = Arc::clone(&self.image_cache);
+        let owner = self.owner.clone();
+        let digests = self.digests.clone();
+        let configs = self.configs.clone();
+        let mutation = Arc::clone(&self.mutation);
+        tokio::spawn(async move {
+            let _guard = mutation.lock_owned().await;
+            image_cache
+                .create_or_replace_hold(owner, digests, configs)
+                .await
+        })
+        .await
+        .context("join image-cache hold task")??;
         Ok(())
     }
 
@@ -1716,23 +1923,28 @@ impl Drop for ImageCacheOperationHold {
         if self.released || !self.materialized {
             return;
         }
-        release_operation_hold_best_effort(
+        spawn_ordered_hold_release(
             Arc::clone(&self.image_cache),
             self.owner.clone(),
+            Arc::clone(&self.mutation),
             "operation_hold_drop",
         );
     }
 }
 
-fn release_operation_hold_best_effort(
+/// Release a hold in its own task, ordered behind any in-flight lease write
+/// by `mutation`. Dropping the caller (e.g. a cancelled acquisition) still
+/// runs this, so a persisted lease is never left without a releaser.
+fn spawn_ordered_hold_release(
     image_cache: Arc<ImageCacheService>,
     owner: ImageCacheHoldOwner,
+    mutation: Arc<AsyncMutex<()>>,
     reason: &'static str,
 ) {
-    // Operation holds are created and dropped inside async resolver/import/GC
-    // paths, so a drop with no current runtime means the hold outlived its
-    // normal lifecycle. Best-effort release favors keeping over mis-deleting,
-    // and the transient `operation` namespace is reclaimed by the startup
+    // Holds are created and dropped inside async resolver/import/GC paths, so
+    // a drop with no current runtime means the hold outlived its normal
+    // lifecycle. Best-effort release favors keeping over mis-deleting, and the
+    // transient `operation` namespace is reclaimed by the startup
     // `cleanup_stale_runtime_holds` pass, so skipping release here is safe.
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         warn!(
@@ -1742,9 +1954,39 @@ fn release_operation_hold_best_effort(
         );
         return;
     };
-    let _release_task = handle.spawn(async move {
+    handle.spawn(async move {
+        let _guard = mutation.lock_owned().await;
         image_cache.release_hold_best_effort(&owner, reason).await;
     });
+}
+
+/// Releases a protection lease if `protect` is cancelled before its write
+/// completes. Disarmed on success, where the lease must outlive the call.
+struct HoldWriteCompletion {
+    mutation: Arc<AsyncMutex<()>>,
+    image_cache: Arc<ImageCacheService>,
+    owner: ImageCacheHoldOwner,
+    armed: bool,
+}
+
+impl HoldWriteCompletion {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HoldWriteCompletion {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        spawn_ordered_hold_release(
+            Arc::clone(&self.image_cache),
+            self.owner.clone(),
+            Arc::clone(&self.mutation),
+            "protection_cancelled",
+        );
+    }
 }
 
 #[derive(Default)]
@@ -2482,7 +2724,11 @@ mod tests {
         let paused_owner =
             ImageCacheHoldOwner::new("paused", "sandbox-paused").expect("paused owner");
         service
-            .create_or_replace_hold(paused_owner.clone(), hard_refs(["sha256:held"]))
+            .create_or_replace_hold(
+                paused_owner.clone(),
+                hard_refs(["sha256:held"]),
+                BTreeSet::new(),
+            )
             .await
             .expect("record paused hold");
 
@@ -2728,7 +2974,7 @@ mod tests {
             .expect("source config root");
         for owner in [&runtime_owner, &paused_owner, &operation_owner] {
             service
-                .create_or_replace_hold(owner.clone(), hard_refs(["sha256:held"]))
+                .create_or_replace_hold(owner.clone(), hard_refs(["sha256:held"]), BTreeSet::new())
                 .await
                 .expect("runtime hold");
         }
@@ -2841,7 +3087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_image_hold_survives_capacity_eviction_until_release() {
+    async fn build_image_hold_keeps_the_config_until_release() {
         let temp = TempDir::new().expect("tempdir");
         let service = Arc::new(test_service(&temp));
         let payload = b"inflight-layer";
@@ -2901,25 +3147,191 @@ mod tests {
             .await
             .expect("maintenance pass");
         assert!(
-            !config.exists(),
-            "capacity eviction should unroot the config"
+            config.exists(),
+            "a config leased by the in-flight build must not be evicted"
         );
         assert_eq!(summary.collected, 0);
         assert_eq!(summary.retained, 1);
         assert!(commit.exists(), "held in-flight commit must survive");
         assert!(index_path.exists(), "held commit's index must survive");
 
-        // The build finished (or failed): releasing the hold makes the
-        // orphaned commit and its index collectable on the next pass.
+        // The build finished (or failed): releasing the lease makes the
+        // config, its commit and its index collectable on the next pass.
         hold.release_best_effort("build_release").await;
 
         let summary = service
-            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
             .await
             .expect("maintenance pass after release");
         assert_eq!(summary.collected, 1);
+        assert!(!config.exists());
         assert!(!commit.exists());
         assert!(!index_path.exists(), "stale index is reclaimed");
+    }
+
+    #[tokio::test]
+    async fn source_config_pin_wins_the_race_against_eviction_without_leaking() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        let payload = b"racer-layer";
+        let commit = write_commit_file(&service, "sha256:racer", payload);
+        service
+            .record_hard_commit_object(
+                "sha256:racer",
+                Some(commit.clone()),
+                Some(payload.len() as u64),
+                &[],
+            )
+            .await
+            .expect("record racer commit");
+        let config = service.config_dir.join("racer-image.json");
+        write_inflight_source_config(
+            &service,
+            &config,
+            &commit,
+            "sha256:racer",
+            payload.len() as u64,
+        )
+        .await;
+
+        for round in 0..8 {
+            // Pin and eviction race for the same config. Whichever takes the
+            // per-config lock first, the pin must succeed and leave the config
+            // and its commits rooted.
+            let pin = service.protect(
+                HoldNamespace::Runtime,
+                "sandbox-racer",
+                vec![config.clone()],
+            );
+            let evict = service.evict_source_configs_over_capacity(0, 0, Duration::ZERO);
+            let (pin, evict) = tokio::join!(pin, evict);
+            pin.unwrap_or_else(|error| panic!("round {round}: pin failed: {error:#}"));
+            evict.unwrap_or_else(|error| panic!("round {round}: eviction failed: {error:#}"));
+            assert!(
+                config.exists(),
+                "round {round}: a leased config must survive eviction"
+            );
+            assert_eq!(
+                service
+                    .metadata_store()
+                    .await
+                    .expect("metadata store")
+                    .config_refs(&ImageCacheConfigId::from_config_path(&config).expect("config id"))
+                    .await
+                    .expect("config refs"),
+                hard_refs(["sha256:racer"]),
+                "round {round}: the pin re-roots the config's commits"
+            );
+
+            service
+                .release_protection_best_effort(HoldNamespace::Runtime, "sandbox-racer")
+                .await;
+            assert!(
+                service
+                    .list_hold_keys_in_namespace("runtime")
+                    .await
+                    .expect("runtime holds")
+                    .is_empty(),
+                "round {round}: the released pin must not leak a hold"
+            );
+
+            service
+                .evict_source_configs_over_capacity(0, 0, Duration::ZERO)
+                .await
+                .expect("eviction after release");
+            assert!(
+                !config.exists(),
+                "round {round}: a released config is evictable"
+            );
+            write_inflight_source_config(
+                &service,
+                &config,
+                &commit,
+                "sha256:racer",
+                payload.len() as u64,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pin_restores_an_evicted_source_config_from_recorded_bytes() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        let commit = write_commit_file(&service, "sha256:restore", b"restore");
+        service
+            .record_hard_commit_object("sha256:restore", Some(commit.clone()), Some(7), &[])
+            .await
+            .expect("record restore commit");
+        let config = service.config_dir.join("restore-image.json");
+        write_inflight_source_config(&service, &config, &commit, "sha256:restore", 7).await;
+        let recorded = std::fs::read(&config).expect("read recorded config");
+
+        // Simulate eviction that raced a resolve: the file and its refs are
+        // gone, only the recorded bytes remain.
+        service
+            .evict_source_configs_over_capacity(0, 0, Duration::ZERO)
+            .await
+            .expect("eviction");
+        assert!(!config.exists());
+
+        service
+            .protect(
+                HoldNamespace::Runtime,
+                "sandbox-restore",
+                vec![config.clone()],
+            )
+            .await
+            .expect("pin restores the evicted config");
+        assert_eq!(std::fs::read(&config).expect("restored config"), recorded);
+        assert_eq!(
+            service
+                .metadata_store()
+                .await
+                .expect("metadata store")
+                .config_refs(&ImageCacheConfigId::from_config_path(&config).expect("config id"))
+                .await
+                .expect("config refs"),
+            hard_refs(["sha256:restore"])
+        );
+        service
+            .release_protection_best_effort(HoldNamespace::Runtime, "sandbox-restore")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_hold_acquisition_does_not_leak_the_persisted_hold() {
+        let temp = TempDir::new().expect("tempdir");
+        let service = Arc::new(test_service(&temp));
+        let commit = write_commit_file(&service, "sha256:cancel", b"cancel");
+        service
+            .record_hard_commit_object("sha256:cancel", Some(commit.clone()), Some(6), &[])
+            .await
+            .expect("record cancel commit");
+        let config = service.config_dir.join("cancel-image.json");
+        write_inflight_source_config(&service, &config, &commit, "sha256:cancel", 6).await;
+
+        let mut hold = service
+            .begin_hard_commit_operation("cancel-test")
+            .expect("lazy hold");
+        // Poll the acquisition once so the write task is spawned, then drop
+        // the future: the guard must release whatever the write persisted.
+        let _ =
+            tokio::time::timeout(Duration::ZERO, hold.hold_config_paths([config.clone()])).await;
+        drop(hold);
+
+        for _ in 0..200 {
+            if service
+                .list_hold_keys_in_namespace("operation")
+                .await
+                .expect("operation holds")
+                .is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("operation hold leaked after a cancelled acquisition");
     }
 
     #[tokio::test]
@@ -3011,26 +3423,25 @@ mod tests {
             .await
             .expect("second build hold");
 
-        // One build finishing must not unprotect the other build's commits.
+        // One build finishing must not unprotect the other build's commits or
+        // release its lease on the source config the other build still mounts.
         first.release_best_effort("build_release").await;
         let summary = service
             .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
             .await
             .expect("maintenance pass with one build still running");
-        assert!(
-            !config.exists(),
-            "capacity eviction should unroot the config"
-        );
+        assert!(config.exists(), "the remaining build leases the config");
         assert_eq!(summary.collected, 0);
         assert_eq!(summary.retained, 1);
         assert!(commit.exists());
 
         second.release_best_effort("build_release").await;
         let summary = service
-            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
             .await
             .expect("maintenance pass after both builds released");
         assert_eq!(summary.collected, 1);
+        assert!(!config.exists());
         assert!(!commit.exists());
     }
 
@@ -3060,7 +3471,7 @@ mod tests {
         .await;
 
         // The build's durable hold outlives its process; capacity eviction
-        // removes the config root while the hold still exists.
+        // leaves its leased config root in place.
         let hold = service
             .begin_build_image_hold("crashed-build", [config.clone()])
             .await
@@ -3069,7 +3480,10 @@ mod tests {
             .evict_source_configs_over_capacity(0, 0, Duration::ZERO)
             .await
             .expect("capacity eviction");
-        assert!(!config.exists());
+        assert!(
+            config.exists(),
+            "the crashed build's lease still protects it"
+        );
         let summary = service
             .run_maintenance(Vec::new(), None, Duration::ZERO)
             .await
@@ -3087,10 +3501,11 @@ mod tests {
         hold.release_best_effort("test_cleanup").await;
 
         let summary = service
-            .run_maintenance(Vec::new(), None, Duration::ZERO)
+            .run_maintenance(Vec::new(), Some((0, 0)), Duration::ZERO)
             .await
             .expect("maintenance pass after startup cleanup");
         assert_eq!(summary.collected, 1);
+        assert!(!config.exists());
         assert!(!commit.exists());
     }
 

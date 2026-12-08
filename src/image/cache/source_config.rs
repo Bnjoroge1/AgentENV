@@ -217,6 +217,10 @@ pub(super) async fn write_json_atomic<T: Serialize>(
     value: &T,
     label: &str,
 ) -> Result<()> {
+    write_bytes_atomic(path, &serde_json::to_vec_pretty(value)?, label).await
+}
+
+pub(super) async fn write_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("{label} path has no parent: {}", path.display()))?;
@@ -230,7 +234,7 @@ pub(super) async fn write_json_atomic<T: Serialize>(
         .unwrap_or_else(|| OsString::from(label));
     tmp_name.push(".tmp");
     tmp_path.set_file_name(tmp_name);
-    tokio::fs::write(&tmp_path, serde_json::to_vec_pretty(value)?)
+    tokio::fs::write(&tmp_path, bytes)
         .await
         .with_context(|| format!("write temp {label} {}", tmp_path.display()))?;
     tokio::fs::rename(&tmp_path, path)

@@ -20,7 +20,10 @@ const HOLD_RECORD_PREFIX: &[u8] = b"hold/";
 const CONFIG_TO_HARD_PREFIX: &[u8] = b"ref/config-to-hard/";
 const HOLD_TO_HARD_PREFIX: &[u8] = b"ref/hold-to-hard/";
 const HARD_TO_HOLD_PREFIX: &[u8] = b"ref/hard-to-hold/";
+const CONFIG_TO_HOLD_PREFIX: &[u8] = b"ref/config-to-hold/";
+const HOLD_TO_CONFIG_PREFIX: &[u8] = b"ref/hold-to-config/";
 const CONFIG_LAST_USED_PREFIX: &[u8] = b"config-last-used/";
+const CONFIG_BLOB_PREFIX: &[u8] = b"config-blob/";
 const IMAGE_CONFIG_SUFFIX: &str = "-image.json";
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -190,6 +193,15 @@ struct HoldHardCommitReferenceRecord {
     digest: HardCommitId,
 }
 
+/// A hold that leases a source config itself (not just its commits) so the
+/// config file cannot be evicted while a runtime still needs to mount it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct HoldConfigReferenceRecord {
+    namespace: String,
+    key: String,
+    config_id: ImageCacheConfigId,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ParsedHardCommitRef {
     digest: HardCommitId,
@@ -249,9 +261,16 @@ impl ImageCacheMetadataStore {
             .iter()
             .map(|reference| reference.digest.clone())
             .collect::<BTreeSet<_>>();
+        // Record the config bytes themselves the first time this config is
+        // rooted. Pins then reconstruct the file from metadata instead of
+        // trusting the on-disk copy, which eviction may have removed.
+        let pending_blob = self.pending_config_blob(&config_id, config_path).await?;
         let _guard = self.object_update_lock.lock().await;
-        let existing = self.config_refs_set(&config_id).await?;
+        let existing = self.config_refs(&config_id).await?;
         let mut ops = config_ref_replacement_ops(&config_id, &existing, &new_refs)?;
+        if let Some(bytes) = pending_blob {
+            ops.push(LocalKvBatchOp::put(config_blob_key(&config_id), bytes));
+        }
         for reference in &hard_refs {
             let p2p_keys = self
                 .get_hard_commit_object(&reference.digest)
@@ -278,6 +297,52 @@ impl ImageCacheMetadataStore {
             .write_batch(ops)
             .await
             .with_context(|| format!("record image cache refs for config {config_id}"))
+    }
+
+    /// Config bytes to record, or `None` when a copy is already stored.
+    async fn pending_config_blob(
+        &self,
+        config_id: &ImageCacheConfigId,
+        config_path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.config_blob(config_id).await?.is_some() {
+            return Ok(None);
+        }
+        match tokio::fs::read(config_path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(error).with_context(|| format!("read image config {}", config_path.display()))
+            }
+        }
+    }
+
+    /// Recorded copy of a source config's bytes, used to rebuild the file for
+    /// a mount when eviction or an out-of-band delete removed it.
+    pub(crate) async fn config_blob(
+        &self,
+        config_id: &ImageCacheConfigId,
+    ) -> Result<Option<Vec<u8>>> {
+        self.store
+            .get(config_blob_key(config_id))
+            .await
+            .with_context(|| format!("read recorded image config {config_id}"))
+    }
+
+    /// Adopt an existing config file as the recorded copy when metadata
+    /// predates blob recording (upgrade path).
+    pub(crate) async fn ensure_config_blob(
+        &self,
+        config_id: &ImageCacheConfigId,
+        config_path: &Path,
+    ) -> Result<()> {
+        let Some(bytes) = self.pending_config_blob(config_id, config_path).await? else {
+            return Ok(());
+        };
+        self.store
+            .put(config_blob_key(config_id), bytes)
+            .await
+            .with_context(|| format!("record image config {config_id}"))
     }
 
     /// Cache-owned `file=` lowers inside the commit store; remote-recoverable
@@ -364,9 +429,16 @@ impl ImageCacheMetadataStore {
         &self,
         owner: &ImageCacheHoldOwner,
         refs: &BTreeSet<HardCommitId>,
+        configs: &BTreeSet<ImageCacheConfigId>,
     ) -> Result<()> {
         let existing = self.hold_refs_set(owner).await?;
+        let existing_configs = self.hold_configs_set(owner).await?;
         let mut ops = hold_ref_replacement_ops(owner, &existing, refs)?;
+        ops.extend(hold_config_replacement_ops(
+            owner,
+            &existing_configs,
+            configs,
+        )?);
         ops.push(hold_record_put_op(owner)?);
 
         self.store
@@ -377,7 +449,9 @@ impl ImageCacheMetadataStore {
 
     pub(crate) async fn release_hold(&self, owner: &ImageCacheHoldOwner) -> Result<()> {
         let existing = self.hold_refs_set(owner).await?;
-        let ops = hold_ref_removal_ops(owner, &existing);
+        let existing_configs = self.hold_configs_set(owner).await?;
+        let mut ops = hold_ref_removal_ops(owner, &existing);
+        ops.extend(hold_config_removal_ops(owner, &existing_configs));
         self.store
             .write_batch(ops)
             .await
@@ -411,6 +485,10 @@ impl ImageCacheMetadataStore {
             ops.extend(hold_ref_removal_ops(
                 owner,
                 &self.hold_refs_set(owner).await?,
+            ));
+            ops.extend(hold_config_removal_ops(
+                owner,
+                &self.hold_configs_set(owner).await?,
             ));
         }
         if !ops.is_empty() {
@@ -467,7 +545,7 @@ impl ImageCacheMetadataStore {
     }
 
     pub(crate) async fn remove_config_refs(&self, config_id: &ImageCacheConfigId) -> Result<()> {
-        let existing = self.config_refs_set(config_id).await?;
+        let existing = self.config_refs(config_id).await?;
         self.store
             .write_batch(config_ref_removal_ops(config_id, &existing))
             .await
@@ -490,10 +568,17 @@ impl ImageCacheMetadataStore {
         let _guard = self.object_update_lock.lock().await;
         let existing = self.config_ref_map().await?;
         let existing_last_used = self.config_last_used_map().await?;
+        let held_configs = self.config_hold_referrer_map().await?;
         let now = unix_now_secs();
         let mut ops = Vec::new();
 
-        for stale_config in existing.keys().filter(|id| !parsed.contains_key(*id)) {
+        // A config leased by a live owner is authoritative even when its
+        // materialized file is briefly absent (a pin may be rebuilding it), so
+        // a scan never un-roots it.
+        for stale_config in existing
+            .keys()
+            .filter(|id| !parsed.contains_key(*id) && !held_configs.contains_key(*id))
+        {
             ops.extend(config_ref_removal_ops(
                 stale_config,
                 existing.get(stale_config).expect("iterated existing key"),
@@ -591,7 +676,9 @@ impl ImageCacheMetadataStore {
             .with_context(|| format!("reset image cache metadata store: {reason}"))
     }
 
-    async fn config_refs_set(
+    /// Commit digests the metadata records for a source config. This is the
+    /// authoritative pin source; the config file itself is only a cache.
+    pub(crate) async fn config_refs(
         &self,
         config_id: &ImageCacheConfigId,
     ) -> Result<BTreeSet<HardCommitId>> {
@@ -604,6 +691,57 @@ impl ImageCacheMetadataStore {
             refs.insert(record.digest);
         }
         Ok(refs)
+    }
+
+    async fn hold_configs_set(
+        &self,
+        owner: &ImageCacheHoldOwner,
+    ) -> Result<BTreeSet<ImageCacheConfigId>> {
+        let prefix = hold_to_config_prefix_for_owner(owner);
+        let mut configs = BTreeSet::new();
+        for record in self
+            .scan_decode::<HoldConfigReferenceRecord>(&prefix, "hold-to-config reference")
+            .await?
+        {
+            configs.insert(record.config_id);
+        }
+        Ok(configs)
+    }
+
+    /// Owners holding a live lease on a source config. Eviction must not
+    /// remove a config file while this is non-empty.
+    pub(crate) async fn config_hold_referrers(
+        &self,
+        config_id: &ImageCacheConfigId,
+    ) -> Result<Vec<ImageCacheHoldOwner>> {
+        let prefix = config_to_hold_prefix_for_config(config_id);
+        let mut owners = BTreeSet::new();
+        for record in self
+            .scan_decode::<HoldConfigReferenceRecord>(&prefix, "config-to-hold reference")
+            .await?
+        {
+            owners.insert(ImageCacheHoldOwner::new(record.namespace, record.key)?);
+        }
+        Ok(owners.into_iter().collect())
+    }
+
+    async fn config_hold_referrer_map(
+        &self,
+    ) -> Result<BTreeMap<ImageCacheConfigId, BTreeSet<ImageCacheHoldOwner>>> {
+        let mut referrers = BTreeMap::new();
+        for record in self
+            .scan_decode::<HoldConfigReferenceRecord>(
+                CONFIG_TO_HOLD_PREFIX,
+                "config-to-hold reference",
+            )
+            .await?
+        {
+            referrers
+                .entry(record.config_id)
+                .or_insert_with(BTreeSet::new)
+                .insert(ImageCacheHoldOwner::new(record.namespace, record.key)?);
+        }
+        Ok(referrers)
     }
 
     async fn config_ref_map(&self) -> Result<BTreeMap<ImageCacheConfigId, BTreeSet<HardCommitId>>> {
@@ -648,8 +786,9 @@ impl ImageCacheMetadataStore {
         Ok(Some(record.last_used))
     }
 
-    /// LRU source-config eviction plan. The freed estimate ignores holds, so any
-    /// shortfall is retried next pass by hard-commit GC.
+    /// LRU source-config eviction plan. Configs leased by a live hold are
+    /// never candidates, and their commits are not counted as freed until the
+    /// lease is released; any shortfall is retried next pass by hard-commit GC.
     pub(crate) async fn plan_capacity_eviction(
         &self,
         high_watermark_bytes: u64,
@@ -657,6 +796,7 @@ impl ImageCacheMetadataStore {
         evictable_before: u64,
     ) -> Result<CapacityEvictionPlan> {
         let config_refs = self.config_ref_map().await?;
+        let held_configs = self.config_hold_referrer_map().await?;
         let sizes: BTreeMap<HardCommitId, u64> = self
             .list_hard_commit_objects()
             .await?
@@ -684,6 +824,7 @@ impl ImageCacheMetadataStore {
         let last_used = self.config_last_used_map().await?;
         let mut evictable: Vec<(u64, ImageCacheConfigId)> = config_refs
             .keys()
+            .filter(|config_id| !held_configs.contains_key(*config_id))
             .filter_map(|config_id| {
                 last_used
                     .get(config_id)
@@ -805,6 +946,53 @@ fn config_ref_removal_ops(
         )));
     }
     ops.push(LocalKvBatchOp::delete(config_last_used_key(config_id)));
+    // The recorded config bytes are deliberately kept: they are the durable
+    // source a pin rebuilds the file and its refs from after eviction, and
+    // they are a few KiB against the commit bytes eviction reclaims.
+    ops
+}
+
+fn hold_config_replacement_ops(
+    owner: &ImageCacheHoldOwner,
+    existing: &BTreeSet<ImageCacheConfigId>,
+    configs: &BTreeSet<ImageCacheConfigId>,
+) -> Result<Vec<LocalKvBatchOp>> {
+    let mut ops = Vec::new();
+    for config_id in existing.difference(configs) {
+        push_mirrored_delete(
+            &mut ops,
+            hold_to_config_key(owner, config_id),
+            config_to_hold_key(config_id, owner),
+        );
+    }
+    for config_id in configs.difference(existing) {
+        push_mirrored_put_json(
+            &mut ops,
+            hold_to_config_key(owner, config_id),
+            config_to_hold_key(config_id, owner),
+            &HoldConfigReferenceRecord {
+                namespace: owner.namespace().to_string(),
+                key: owner.key().to_string(),
+                config_id: config_id.clone(),
+            },
+            "serialize image cache config lease",
+        )?;
+    }
+    Ok(ops)
+}
+
+fn hold_config_removal_ops(
+    owner: &ImageCacheHoldOwner,
+    existing: &BTreeSet<ImageCacheConfigId>,
+) -> Vec<LocalKvBatchOp> {
+    let mut ops = Vec::new();
+    for config_id in existing {
+        push_mirrored_delete(
+            &mut ops,
+            hold_to_config_key(owner, config_id),
+            config_to_hold_key(config_id, owner),
+        );
+    }
     ops
 }
 
@@ -1104,6 +1292,44 @@ fn hard_to_hold_prefix_for_digest(digest: &HardCommitId) -> Vec<u8> {
     prefix
 }
 
+fn config_blob_key(config_id: &ImageCacheConfigId) -> Vec<u8> {
+    key_with_components(CONFIG_BLOB_PREFIX, [config_id.as_str()])
+}
+
+fn hold_to_config_key(owner: &ImageCacheHoldOwner, config_id: &ImageCacheConfigId) -> Vec<u8> {
+    key_with_components(
+        HOLD_TO_CONFIG_PREFIX,
+        [
+            owner.namespace().to_string(),
+            owner.key().to_string(),
+            config_id.as_str().to_string(),
+        ],
+    )
+}
+
+fn config_to_hold_key(config_id: &ImageCacheConfigId, owner: &ImageCacheHoldOwner) -> Vec<u8> {
+    key_with_components(
+        CONFIG_TO_HOLD_PREFIX,
+        [
+            config_id.as_str().to_string(),
+            owner.namespace().to_string(),
+            owner.key().to_string(),
+        ],
+    )
+}
+
+fn hold_to_config_prefix_for_owner(owner: &ImageCacheHoldOwner) -> Vec<u8> {
+    let mut prefix = key_with_components(HOLD_TO_CONFIG_PREFIX, [owner.namespace(), owner.key()]);
+    prefix.push(b'/');
+    prefix
+}
+
+fn config_to_hold_prefix_for_config(config_id: &ImageCacheConfigId) -> Vec<u8> {
+    let mut prefix = key_with_components(CONFIG_TO_HOLD_PREFIX, [config_id.as_str()]);
+    prefix.push(b'/');
+    prefix
+}
+
 fn key_with_components<S>(prefix: &'static [u8], components: impl IntoIterator<Item = S>) -> Vec<u8>
 where
     S: AsRef<str>,
@@ -1282,11 +1508,19 @@ mod tests {
         // Replacing {digest1, digest2} with {digest2, digest3} drops digest1's
         // reverse ref and keeps digest2/digest3 pointing at the owner.
         store
-            .create_or_replace_hold(&owner, &refs_of([digest1.clone(), digest2.clone()]))
+            .create_or_replace_hold(
+                &owner,
+                &refs_of([digest1.clone(), digest2.clone()]),
+                &BTreeSet::new(),
+            )
             .await
             .expect("record initial hold");
         store
-            .create_or_replace_hold(&owner, &refs_of([digest2.clone(), digest3.clone()]))
+            .create_or_replace_hold(
+                &owner,
+                &refs_of([digest2.clone(), digest3.clone()]),
+                &BTreeSet::new(),
+            )
             .await
             .expect("replace hold");
 
@@ -1529,6 +1763,77 @@ mod tests {
                 .map(|candidate| candidate.config_id.clone())
                 .collect::<Vec<_>>(),
             vec![a, b]
+        );
+    }
+
+    #[tokio::test]
+    async fn held_config_is_not_an_eviction_candidate_and_release_clears_the_lease() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = test_store(&temp).await;
+        let leased = config_id("leased-image.json");
+        let free = config_id("free-image.json");
+        for (id, digest, size) in [
+            (&leased, "sha256:leased", 400u64),
+            (&free, "sha256:free", 300u64),
+        ] {
+            record_config(
+                &store,
+                &temp.path().join("configs").join(id.as_str()),
+                json!([{
+                    "file": format!("../commits/sha256-{digest}/overlaybd.commit"),
+                    "digest": digest,
+                    "size": size
+                }]),
+            )
+            .await;
+            let expected =
+                std::fs::read(temp.path().join("configs").join(id.as_str())).expect("read config");
+            assert_eq!(
+                store.config_blob(id).await.expect("config blob").as_deref(),
+                Some(expected.as_slice()),
+                "the config bytes are recorded with the refs"
+            );
+        }
+
+        let owner = hold_owner("runtime", "sandbox-1");
+        store
+            .create_or_replace_hold(&owner, &BTreeSet::new(), &BTreeSet::from([leased.clone()]))
+            .await
+            .expect("lease config");
+
+        let plan = store
+            .plan_capacity_eviction(0, 0, u64::MAX)
+            .await
+            .expect("plan");
+        assert_eq!(
+            plan.candidates
+                .iter()
+                .map(|candidate| candidate.config_id.clone())
+                .collect::<Vec<_>>(),
+            vec![free]
+        );
+        assert_eq!(
+            store
+                .config_hold_referrers(&leased)
+                .await
+                .expect("config referrers"),
+            vec![owner.clone()]
+        );
+
+        store.release_hold(&owner).await.expect("release hold");
+        assert!(store
+            .config_hold_referrers(&leased)
+            .await
+            .expect("released referrers")
+            .is_empty());
+        assert_eq!(
+            store
+                .plan_capacity_eviction(0, 0, u64::MAX)
+                .await
+                .expect("plan after release")
+                .candidates
+                .len(),
+            2
         );
     }
 }
