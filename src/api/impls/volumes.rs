@@ -123,13 +123,42 @@ async fn resolve_volume_mounts_inner(
             .map_err(|error| error_response(error).1)?;
         reserved.push(volume.id.clone());
 
-        let volume = manager
+        let mut volume = manager
             .materialize_backing(&volume.id)
             .await
             .map_err(|error| error_response(error).1)?;
+        if !volume
+            .backing_image_config
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+        {
+            // A cache sweep may have removed the backing between reservation
+            // and materialization. The volume is reserved now, so rebuild it
+            // once before failing the launch with a missing config.
+            volume = manager
+                .materialize_backing(&volume.id)
+                .await
+                .map_err(|error| error_response(error).1)?;
+        }
         let image_config_path = volume.backing_image_config.clone().ok_or_else(|| {
-            ApiImpl::error(500, format!("volume {} has no backing image", volume.id))
+            ApiImpl::error(
+                409,
+                format!(
+                    "volume {} has no backing image; create the volume from an image or snapshot and retry",
+                    volume.id
+                ),
+            )
         })?;
+        if !image_config_path.is_file() {
+            return Err(ApiImpl::error(
+                409,
+                format!(
+                    "volume {} backing image {} is missing; retry the create",
+                    volume.id,
+                    image_config_path.display()
+                ),
+            ));
+        }
 
         let drive = ExtraDrive::try_new_volume(
             volume.id.clone(),

@@ -534,9 +534,12 @@ impl VolumeManager {
             .cloned()
             .map(|mut record| {
                 let image_config = self.local_volume_image_config_path(&record.id);
-                if image_config.exists() {
-                    record.backing_image_config = Some(image_config);
-                }
+                record.backing_image_config = if image_config.exists() {
+                    Some(image_config)
+                } else {
+                    // Never hand a caller a path a cache sweep already removed.
+                    record.backing_image_config.filter(|path| path.exists())
+                };
                 record
             })
     }
@@ -694,11 +697,18 @@ impl VolumeManager {
 
     pub async fn materialize_backing(&self, reference: &str) -> Result<VolumeRecord, VolumeError> {
         let mut record = self.get(reference).await?;
+        if record.backing_layers.is_empty() {
+            // Nothing can be re-materialized for an empty chain: the node-local
+            // backing *is* the volume. Keep a live path, but never advertise a
+            // stale one; callers then fail with a clear "no backing image"
+            // instead of launching against a file that no longer exists.
+            record.backing_image_config = record.backing_image_config.filter(|path| path.exists());
+            return Ok(record);
+        }
         if record
             .backing_image_config
             .as_ref()
             .is_some_and(|path| path.exists())
-            || record.backing_layers.is_empty()
         {
             return Ok(record);
         }
@@ -821,30 +831,9 @@ impl VolumeManager {
             if total <= budget {
                 break;
             }
-            match tokio::fs::remove_dir_all(&candidate.path).await {
-                Ok(()) => {
-                    total = total.saturating_sub(candidate.size);
-                    freed = freed.saturating_add(candidate.size);
-                    self.forget_local_backing(&candidate.volume_id, &candidate.path)
-                        .await;
-                    debug!(
-                        volume_id = %candidate.volume_id,
-                        bytes = candidate.size,
-                        "evicted node-local volume data"
-                    );
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    total = total.saturating_sub(candidate.size);
-                }
-                Err(error) => {
-                    warn!(
-                        volume_id = %candidate.volume_id,
-                        path = %candidate.path.display(),
-                        %error,
-                        "failed to evict node-local volume data"
-                    );
-                }
-            }
+            let reclaimed = self.evict_local_data_candidate(&candidate).await;
+            total = total.saturating_sub(reclaimed);
+            freed = freed.saturating_add(reclaimed);
         }
         if freed > 0 {
             info!(
@@ -861,6 +850,55 @@ impl VolumeManager {
             );
         }
         Ok(freed)
+    }
+
+    /// Whether a volume's node-local data must survive the sweep right now.
+    /// Read from the shared in-memory catalog so a reservation made after the
+    /// sweep snapshot is honored.
+    async fn local_volume_data_pinned(&self, volume_id: &str) -> bool {
+        self.records
+            .read()
+            .await
+            .get(volume_id)
+            .is_some_and(|record| {
+                record.reserved_by_sandbox_id.is_some()
+                    || !record.read_only_mounts.is_empty()
+                    || record.status == VolumeStatus::Uploading
+                    || record.publish_state != VolumePublishState::Published
+                    || record.backing_layers.is_empty()
+            })
+    }
+
+    /// Removes one candidate's node-local data unless the pre-delete recheck
+    /// finds it pinned (a create may have reserved and materialized the volume
+    /// after the sweep snapshot was taken). Returns the bytes no longer
+    /// resident; a candidate already gone also counts as reclaimed.
+    async fn evict_local_data_candidate(&self, candidate: &LocalDataCandidate) -> u64 {
+        if self.local_volume_data_pinned(&candidate.volume_id).await {
+            return 0;
+        }
+        match tokio::fs::remove_dir_all(&candidate.path).await {
+            Ok(()) => {
+                self.forget_local_backing(&candidate.volume_id, &candidate.path)
+                    .await;
+                debug!(
+                    volume_id = %candidate.volume_id,
+                    bytes = candidate.size,
+                    "evicted node-local volume data"
+                );
+                candidate.size
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => candidate.size,
+            Err(error) => {
+                warn!(
+                    volume_id = %candidate.volume_id,
+                    path = %candidate.path.display(),
+                    %error,
+                    "failed to evict node-local volume data"
+                );
+                0
+            }
+        }
     }
 
     /// Collects the volume ids and layer file names whose node-local data must
@@ -2342,6 +2380,11 @@ impl VolumeManager {
 
     /// Drops the writable upper of an exclusive volume without uploading —
     /// the `volumes=discard` sandbox-delete policy.
+    ///
+    /// A read-only volume's backing is a shared, immutable base: other
+    /// sandboxes may be mounting it right now, so the delete policy only
+    /// releases this owner's share and leaves the node-local backing (and the
+    /// next create's materialized config) in place.
     pub async fn discard_volumes(
         &self,
         owner: &str,
@@ -2359,18 +2402,23 @@ impl VolumeManager {
                 self.release_local_owner(volume_id, owner).await?;
                 continue;
             }
-            let data_dir = self.data_dir(volume_id);
-            if let Err(error) = tokio::fs::remove_dir_all(&data_dir).await {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(VolumeError::Storage(error.to_string()));
+            let discard_backing = record.mode == VolumeMode::Exclusive
+                && record.reserved_by_sandbox_id.as_deref() == Some(owner)
+                && record.read_only_mounts.is_empty();
+            if discard_backing {
+                let data_dir = self.data_dir(volume_id);
+                if let Err(error) = tokio::fs::remove_dir_all(&data_dir).await {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(VolumeError::Storage(error.to_string()));
+                    }
                 }
+                self.records.write().await.remove(volume_id);
             }
             // The published record's layers stay: they describe the chain the
             // volume was cloned from and may pin shared ancestors. The store
             // reservation is released here (the commit path does it through
             // replace_owner_for); on outage it lingers until reconcile.
             self.release_local_owner(volume_id, owner).await?;
-            self.records.write().await.remove(volume_id);
             match self
                 .repository
                 .replace_volume_owner_for(volume_id, owner, None)
@@ -2384,7 +2432,11 @@ impl VolumeManager {
                     }
                 }
             }
-            info!(volume_id = %volume_id, "volume backing discarded without upload");
+            if discard_backing {
+                info!(volume_id = %volume_id, "volume backing discarded without upload");
+            } else {
+                info!(volume_id = %volume_id, "volume mount released without discarding shared backing");
+            }
         }
         Ok(())
     }
@@ -3650,6 +3702,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discard_of_a_read_only_volume_keeps_the_shared_backing() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        let source = published_volume(temp.path(), &manager).await;
+        let source_config = source.backing_image_config.expect("source backing");
+        let shared = manager
+            .create(
+                "shared-read-only".to_owned(),
+                VolumeMode::ReadOnly,
+                None,
+                Some(source_config),
+                1024,
+            )
+            .await
+            .expect("create read-only volume");
+        let backing = manager.data_dir(&shared.id).join("image.json");
+        assert!(backing.exists(), "read-only volume has a backing config");
+
+        manager
+            .reserve(&shared.id, "sandbox-a")
+            .await
+            .expect("reserve a");
+        manager
+            .reserve(&shared.id, "sandbox-b")
+            .await
+            .expect("reserve b");
+
+        // The delete policy must not yank a shared read-only base out from
+        // under another sandbox (or the next create) that mounts it.
+        manager
+            .discard_volumes("sandbox-a", std::slice::from_ref(&shared.id))
+            .await
+            .expect("discard sandbox-a");
+        assert!(
+            backing.exists(),
+            "shared read-only backing survives discard"
+        );
+        let stored = manager.get(&shared.id).await.expect("volume record");
+        assert!(!stored
+            .read_only_mounts
+            .iter()
+            .any(|owner| owner == "sandbox-a"));
+        assert!(stored
+            .read_only_mounts
+            .iter()
+            .any(|owner| owner == "sandbox-b"));
+
+        manager
+            .discard_volumes("sandbox-b", std::slice::from_ref(&shared.id))
+            .await
+            .expect("discard sandbox-b");
+        assert!(
+            backing.exists(),
+            "a read-only backing is never discarded by the delete policy"
+        );
+    }
+
+    #[tokio::test]
+    async fn materialize_backing_rebuilds_a_missing_published_config() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        let config = volume.backing_image_config.clone().expect("backing config");
+        // Simulate a sweep that removed the backing while the record stayed
+        // cached: the next use must rebuild it instead of handing out the
+        // vanished path.
+        std::fs::remove_file(&config).expect("remove backing config");
+        let rebuilt = manager
+            .materialize_backing(&volume.id)
+            .await
+            .expect("rematerialize backing");
+        let path = rebuilt.backing_image_config.expect("rebuilt config");
+        assert!(path.exists());
+        assert_eq!(path.parent(), Some(manager.data_dir(&volume.id).as_path()));
+    }
+
+    #[tokio::test]
+    async fn empty_volume_keeps_its_live_node_local_backing() {
+        let temp = tempfile::tempdir().expect("temporary volume repository");
+        let manager = manager_at(temp.path()).await;
+        let empty = manager
+            .create(
+                "empty-volume".to_owned(),
+                VolumeMode::Exclusive,
+                None,
+                None,
+                64,
+            )
+            .await
+            .expect("create empty volume");
+        let backing = manager.data_dir(&empty.id).join("image.json");
+        assert!(backing.exists());
+        // The node-local backing *is* an empty volume's data; materializing it
+        // again must keep the live path rather than clearing the record.
+        let live = manager.materialize_backing(&empty.id).await.expect("live");
+        assert_eq!(
+            live.backing_image_config.as_deref(),
+            Some(backing.as_path())
+        );
+        assert!(backing.exists());
+    }
+
+    #[tokio::test]
     async fn create_from_snapshot_preserves_read_only_mode() {
         let temp = tempfile::tempdir().expect("temporary volume repository");
         let manager = manager_at(temp.path()).await;
@@ -3819,6 +3974,36 @@ mod tests {
         assert!(manager.data_dir(&volume.id).exists());
         assert_eq!(manager.evict_local_data().await.unwrap(), 0);
         assert!(manager.data_dir(&volume.id).exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_pre_delete_recheck_keeps_a_volume_reserved_after_the_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager_with_budget(temp.path(), 1).await;
+        let volume = published_volume(temp.path(), &manager).await;
+        let data_dir = manager.data_dir(&volume.id);
+        assert!(data_dir.exists());
+        // The sweep's candidate snapshot predates the reservation; the
+        // reservation must still win at delete time.
+        let candidate = super::LocalDataCandidate {
+            volume_id: volume.id.clone(),
+            size: 64,
+            path: data_dir.clone(),
+            modified: None,
+        };
+        manager
+            .reserve(&volume.id, "sandbox-race")
+            .await
+            .expect("reserve");
+        assert_eq!(manager.evict_local_data_candidate(&candidate).await, 0);
+        assert!(data_dir.exists(), "a reserved volume keeps its data");
+
+        manager
+            .replace_owner_for("sandbox-race", None, std::slice::from_ref(&volume.id))
+            .await
+            .expect("release reservation");
+        assert!(manager.evict_local_data_candidate(&candidate).await > 0);
+        assert!(!data_dir.exists(), "an unleased volume is evictable");
     }
 
     #[tokio::test]
